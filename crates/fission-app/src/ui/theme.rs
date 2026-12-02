@@ -128,6 +128,10 @@ pub fn muted() -> Color32 {
 pub fn error() -> Color32 {
     palette().error
 }
+/// Built, but worth a look: amber, readable on either theme.
+pub fn warning() -> Color32 {
+    if is_dark() { Color32::from_rgb(232, 174, 64) } else { Color32::from_rgb(176, 112, 8) }
+}
 pub fn icon() -> Color32 {
     palette().icon
 }

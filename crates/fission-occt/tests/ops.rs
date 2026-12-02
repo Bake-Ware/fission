@@ -696,3 +696,29 @@ fn sweep_follows_an_edge_of_a_body() {
     let straight = mesh.edges.iter().filter_map(|e| EdgeHint::from_polyline(e)).next().unwrap();
     assert_eq!(k.edge_points(&bar, &straight).unwrap().len(), 2);
 }
+
+#[test]
+fn a_join_that_touches_nothing_is_flagged() {
+    use fission_model::{Document, FeatureKind, FeatureStatus, Operation, OriginPlane, Sketch};
+    let block = |at: f64, operation| FeatureKind::Extrude {
+        sketch: Sketch::Rect { plane: OriginPlane::XY, offset: 0.0, center: [at, 0.0], size: [10.0, 10.0] },
+        distance: 5.0,
+        symmetric: false,
+        operation,
+    };
+    let mut doc = Document::default();
+    doc.push(block(0.0, Operation::NewBody));
+    doc.push(block(8.0, Operation::Join));
+    let far = doc.push(block(40.0, Operation::Join));
+    let regen = doc.regenerate(&Occt);
+    assert_eq!(regen.status[1], FeatureStatus::Ok, "an overlapping join is fine");
+    // The far block is still built, as its own body, but the feature says so.
+    assert_eq!(regen.bodies.len(), 2);
+    assert_eq!(regen.bodies[1].created_by, far);
+    let FeatureStatus::Warning(message) = &regen.status[far] else { panic!("{:?}", regen.status[far]) };
+    assert!(message.contains("touched nothing") && message.contains("Body1"), "{message}");
+    // Asked for as a new body, nothing is flagged.
+    let FeatureKind::Extrude { operation, .. } = &mut doc.features[far].kind else { unreachable!() };
+    *operation = Operation::NewBody;
+    assert_eq!(doc.regenerate(&Occt).status[far], FeatureStatus::Ok);
+}

@@ -108,6 +108,7 @@ fn chips(app: &mut FissionApp, ui: &mut egui::Ui) {
         let selected = app.selected_feature == Some(i) || app.editing.as_ref().is_some_and(|e| e.index == i);
         let (fill, stroke) = match (&status, selected) {
             (FeatureStatus::Error(_), _) => (theme::palette().chip_error, Stroke::new(1.5, theme::error())),
+            (FeatureStatus::Warning(_), _) => (theme::palette().surface, Stroke::new(1.5, theme::warning())),
             (_, true) => (theme::palette().chip_selected, Stroke::new(1.5, theme::accent())),
             _ if response.hovered() => (theme::palette().surface, Stroke::new(1.0, theme::accent().linear_multiply(0.6))),
             _ => (theme::palette().surface, Stroke::new(1.0, theme::border())),
@@ -121,7 +122,7 @@ fn chips(app: &mut FissionApp, ui: &mut egui::Ui) {
         }
 
         let tip = match &status {
-            FeatureStatus::Error(message) => format!("{}\n⚠ {message}", feature.name),
+            FeatureStatus::Error(message) | FeatureStatus::Warning(message) => format!("{}\n⚠ {message}", feature.name),
             FeatureStatus::Suppressed => format!("{} (suppressed)", feature.name),
             FeatureStatus::RolledBack => format!("{} (rolled back)", feature.name),
             FeatureStatus::Ok => feature.name.clone(),

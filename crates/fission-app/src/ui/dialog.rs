@@ -86,9 +86,14 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
             ui.add_space(4.0);
             changed |= expressions(app, ui, index);
 
-            if let Some(FeatureStatus::Error(message)) = app.status.get(index) {
+            let problem = match app.status.get(index) {
+                Some(FeatureStatus::Error(message)) => Some((message, theme::error())),
+                Some(FeatureStatus::Warning(message)) => Some((message, theme::warning())),
+                _ => None,
+            };
+            if let Some((message, color)) = problem {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("⚠ {message}")).color(theme::error()));
+                ui.label(RichText::new(format!("⚠ {message}")).color(color));
             }
 
             ui.add_space(6.0);

@@ -101,7 +101,7 @@ fission-app export part.fission       out/part.step
 fission-app export design.f3d         out/design.3mf    # replays the .f3d timeline, no window
 ```
 
-Exit codes are `0` for OK, `1` for failure, and `3` when the file exported but some features had errors. The errors are listed on stderr, so an agent can tell which feature broke.
+Exit codes are `0` for OK, `1` for failure, and `3` when the file exported but some features had errors. The errors are listed on stderr, so an agent can tell which feature broke. Warnings (a Join that touched nothing and so made a new body) are listed there too, as `fission: warning: …`, without changing the exit code.
 
 Joints can be swept without a window, too:
 
@@ -453,7 +453,9 @@ Commands (hotkeys follow Fusion):
 Timeline: double-click a chip to edit it, or right-click for Edit, Suppress,
 Roll History Marker Here, Move Earlier/Later and Delete. Drag the dark marker
 to roll the model back. A chip turns red when its feature fails; the model
-keeps everything before it, and the dialog says why.
+keeps everything before it, and the dialog says why. A chip outlined in
+amber built, but probably not as meant: a Join that touched nothing makes
+a new body, as in Fusion, and says so instead of doing it silently.
 
 Other keys: Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z), Ctrl+S / Ctrl+Shift+S, Ctrl+O,
 Ctrl+N, Enter = OK, Esc = Cancel, Del = delete the selected feature.

@@ -1405,10 +1405,13 @@ impl Document {
                 Some(Err(e)) => FeatureStatus::Error(e),
                 None => unreachable!(),
             },
-            _ => match apply(kernel, self, bodies, sketches, tally, i) {
-                Ok(()) => FeatureStatus::Ok,
-                Err(message) => FeatureStatus::Error(message),
-            },
+            _ => {
+                let mut warning = None;
+                match apply(kernel, self, bodies, sketches, tally, i, &mut warning) {
+                    Ok(()) => warning.map_or(FeatureStatus::Ok, FeatureStatus::Warning),
+                    Err(message) => FeatureStatus::Error(message),
+                }
+            }
         }
     }
 }
@@ -1494,6 +1497,7 @@ fn apply<K: Kernel>(
     sketches: &[Option<SketchOutput>],
     (part_counts, part_faces): PartTally<'_>,
     index: usize,
+    warning: &mut Option<String>,
 ) -> Result<(), String> {
     let feature = &doc.features[index];
     let err = |e: fission_kernel::KernelError| e.to_string();
@@ -1515,7 +1519,7 @@ fn apply<K: Kernel>(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let tool = union_all(kernel, tools)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Hole { plane, offset, center, flip, diameter, depth, through, kind, tip_angle } => {
             let depth = if *through { THROUGH_DEPTH } else { *depth };
@@ -1530,7 +1534,7 @@ fn apply<K: Kernel>(
             let origin = p.to_world(*center);
             let profile = Profile::Polygon { plane: Plane { origin, normal, x_dir: u }, points: section };
             let tool = kernel.revolve(&profile, origin, up, 360.0).map_err(err)?;
-            combine(kernel, bodies, tool, Operation::Cut, target, index)
+            combine(kernel, bodies, tool, Operation::Cut, target, index, warning)
         }
         FeatureKind::Revolve { sketch, axis, degrees, operation } => {
             if *degrees == 0.0 {
@@ -1545,7 +1549,7 @@ fn apply<K: Kernel>(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let tool = union_all(kernel, tools)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Sphere { plane, offset, center, diameter, operation } => {
             if *diameter <= 0.0 {
@@ -1555,7 +1559,7 @@ fn apply<K: Kernel>(
             // A half disc standing on the axis, turned all the way round.
             let half = vec![Seg2::Arc { start: [0.0, -r], mid: [r, 0.0], end: [0.0, r] }, Seg2::Line([0.0, r], [0.0, -r])];
             let tool = revolve_about_normal(kernel, plane.plane(*offset), *center, half)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Torus { plane, offset, center, diameter, section, operation } => {
             let (big, small) = (diameter / 2.0, section / 2.0);
@@ -1564,7 +1568,7 @@ fn apply<K: Kernel>(
             }
             let tube = vec![Seg2::Circle { center: [big, 0.0], radius: small }];
             let tool = revolve_about_normal(kernel, plane.plane(*offset), *center, tube)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Loft { sections, operation } => {
             if sections.len() < 2 {
@@ -1579,7 +1583,7 @@ fn apply<K: Kernel>(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let tool = kernel.loft(&profiles).map_err(err)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Sweep { profile, path, path3d, operation } => {
             let path = resolve_path(kernel, doc, index, bodies, sketches, *path, path3d.as_ref())?;
@@ -1589,7 +1593,7 @@ fn apply<K: Kernel>(
                 .map(|p| kernel.sweep(p, &path.segs, path.frame()).map_err(err))
                 .collect::<Result<Vec<_>, _>>()?;
             let tool = union_all(kernel, tools)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Fillet { radius, edges } => {
             for_edges(bodies, edges, "fillet", |solid, sel| kernel.fillet(solid, sel, *radius).map_err(err))
@@ -1608,7 +1612,7 @@ fn apply<K: Kernel>(
                 1 => shown.into_iter().next().unwrap(),
                 _ => kernel.compound(&shown),
             };
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::Sketch { .. }
         | FeatureKind::Plane { .. }
@@ -1633,7 +1637,7 @@ fn apply<K: Kernel>(
             let tool = kernel
                 .coil(p.to_world(*center), p.normal, p.x_dir, diameter / 2.0, end / 2.0, *pitch, *turns, *left_hand, *section)
                 .map_err(err)?;
-            combine(kernel, bodies, tool, *operation, target, index)
+            combine(kernel, bodies, tool, *operation, target, index, warning)
         }
         FeatureKind::DeleteFace { faces } => {
             let owner = faces.first().ok_or("select faces to delete")?.body;
@@ -1961,6 +1965,7 @@ fn combine<K: Kernel>(
     operation: Operation,
     target: Option<usize>,
     index: usize,
+    warning: &mut Option<String>,
 ) -> Result<(), String> {
     let body = match target {
         Some(t) => Some(bodies.iter_mut().find(|b| b.created_by == t).ok_or("the target body no longer exists")?),
@@ -1974,7 +1979,12 @@ fn combine<K: Kernel>(
         (Some(op), Some(target)) => {
             let result = kernel.boolean(&target.solid, &tool, op).map_err(|e| e.to_string())?;
             // As in Fusion, a join that touches nothing makes a new body.
+            // That is rarely what was meant, so it's built but flagged.
             if operation == Operation::Join && kernel.solid_count(&result) >= kernel.solid_count(&target.solid) + kernel.solid_count(&tool) {
+                *warning = Some(format!(
+                    "Join touched nothing, so this made a new body. Move it to meet {}, or set the operation to New Body",
+                    target.name
+                ));
                 bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: tool, created_by: index });
                 return Ok(());
             }
@@ -1996,6 +2006,8 @@ pub struct Body<S> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FeatureStatus {
     Ok,
+    /// Built, but probably not as meant (a join that touched nothing).
+    Warning(String),
     Error(String),
     Suppressed,
     RolledBack,

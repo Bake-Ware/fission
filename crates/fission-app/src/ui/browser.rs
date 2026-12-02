@@ -224,8 +224,10 @@ fn tree(app: &mut FissionApp, ui: &mut egui::Ui) {
                         if i >= app.doc.marker || feature.suppressed {
                             text = text.color(theme::muted());
                         }
-                        if matches!(app.status.get(i), Some(fission_model::FeatureStatus::Error(_))) {
-                            text = text.color(theme::error());
+                        match app.status.get(i) {
+                            Some(fission_model::FeatureStatus::Error(_)) => text = text.color(theme::error()),
+                            Some(fission_model::FeatureStatus::Warning(_)) => text = text.color(theme::warning()),
+                            _ => {}
                         }
                         let response = ui.selectable_label(selected, text);
                         if response.clicked() {

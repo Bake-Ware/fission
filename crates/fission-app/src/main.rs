@@ -292,6 +292,22 @@ fn animate_cli(args: &[String]) -> ExitCode {
     run().unwrap_or_else(fail)
 }
 
+/// Print each feature's error or warning; true if any feature failed.
+pub(crate) fn report_problems(doc: &fission_model::Document, status: &[fission_model::FeatureStatus]) -> bool {
+    let mut failed = false;
+    for (feature, status) in doc.features.iter().zip(status) {
+        match status {
+            fission_model::FeatureStatus::Error(message) => {
+                eprintln!("fission: {}: {message}", feature.name);
+                failed = true;
+            }
+            fission_model::FeatureStatus::Warning(message) => eprintln!("fission: warning: {}: {message}", feature.name),
+            _ => {}
+        }
+    }
+    failed
+}
+
 fn export_cli(input: &str, output: &Path) -> ExitCode {
     // All kernel work goes through the worker process, so a design that
     // crashes OpenCascade loses only the crashing feature, as in the editor.
@@ -307,13 +323,7 @@ fn export_cli(input: &str, output: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut failed = false;
-    for (feature, status) in doc.features.iter().zip(&regen.status) {
-        if let fission_model::FeatureStatus::Error(message) = status {
-            eprintln!("fission: {}: {message}", feature.name);
-            failed = true;
-        }
-    }
+    let failed = report_problems(&doc, &regen.status);
     match kernel.export(&doc, &[], output) {
         Ok(()) => {
             println!("exported {} bodies to {}", regen.bodies.len(), output.display());
