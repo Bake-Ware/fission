@@ -273,7 +273,7 @@ Fission is young and moving fast. What's next:
 
 - **f3d:** extrudes from model faces and Shell (these need face naming), feature patterns, threads, drafts, chamfers, and component transforms and body visibility.
 - **Sketch:** splines; projected edges that follow the model.
-- **Modeling:** loft and sweep rails and twist, rib / web, thicken, split face, cosmetic threads, materials, components and joint chains (joints that move other joints), contact sets, drawings.
+- **Modeling:** loft and sweep rails and twist, flat spiral coils (a tapered coil needs some pitch), dragging a spline's points in the viewport, rib / web, thicken, split face, cosmetic threads, materials, components and joint chains (joints that move other joints), contact sets, drawings.
 - **Kernel:** a pure-Rust backend behind the same `Kernel` trait.
 - **Agents:** an MCP / JSON-RPC surface over the timeline, so an agent can add features, query faces and measure without the UI at all.
 
@@ -301,6 +301,8 @@ Commands (hotkeys follow Fusion):
   Sweep, Loft, Box, Cylinder, Sphere, Torus, Mirror, and Pattern ▸
   Rectangular/Circular, Coil, and Thread. Sphere, Torus and Coil sit at the
   origin, or on the selected face where you clicked it (joining that body).
+  Coil winds a round wire (kept round: its section is square to the helix);
+  tick **Taper** to wind it round a cone, from Diameter to an End diameter.
   Thread cuts a modeled ISO metric thread into a cylindrical face: outside a
   shaft, inside a hole. The size (M10x1.5) is picked from the face's diameter
   (a hole's is taken as the tap drill); change the size, pitch or hand in the
@@ -311,7 +313,12 @@ Commands (hotkeys follow Fusion):
   Loft starts with every unused single-profile sketch, in timeline order
   (click profiles to add/remove). Sweep takes the newest profile and a path
   sketch's chain (click any sketch line/arc to change it); the profile stays
-  square to the path and is mitred at sharp corners. Extrude and
+  square to the path and is mitred at sharp corners. The path needn't lie in
+  a plane: pick a construction Helix or Spline under **Follow curve**, or
+  click edges of existing bodies that join end to end. Along a spline or
+  edges the profile stays square to the path with as little twist as
+  possible; round a helix it is carried as drawn and keeps facing the axis
+  (draw it in a plane through the axis, like a thread's section). Extrude and
   Revolve use the newest unused sketch's profiles (click regions to pick), or
   otherwise a rectangle on the selected planar face. Revolve turns about a
   sketch line (a construction line by default) or an origin axis.
@@ -353,6 +360,10 @@ Commands (hotkeys follow Fusion):
   them. Points: at Vertex, Through Two Edges, Through Three Planes, at Center
   of a circular edge, at Edge and Plane. A "point" pick is an edge selected
   near the end you mean, since vertices aren't picked on their own.
+  Curves in space, for Sweep to follow: Helix (a coil's centerline, straight
+  or tapered, at the origin or on the selected face) and Spline Through
+  Points (through the selected corners and face clicks in order, or type
+  coordinates in its dialog; Add point, Closed loop).
 - **INSPECT**: Measure. Click one edge for its length, one face for its exact
   area plus the body's volume and surface area, or two faces/edges for
   distance, ΔX/ΔY/ΔZ, angle and (parallel faces) face-to-face distance.

@@ -66,13 +66,32 @@ impl FeatureKind {
                 ("offset", "Plane offset", Length, offset),
             ],
             FeatureKind::Thread { pitch, .. } => vec![("pitch", "Pitch", Length, pitch)],
-            FeatureKind::Coil { diameter, pitch, turns, section, offset, .. } => vec![
-                ("diameter", "Diameter", Length, diameter),
+            FeatureKind::Coil { diameter, end_diameter, pitch, turns, section, offset, .. } => {
+                let mut v = vec![("diameter", "Diameter", Length, diameter)];
+                if let Some(end) = end_diameter {
+                    v.push(("end_diameter", "End diameter", Length, end));
+                }
+                v.extend([
                 ("pitch", "Pitch", Length, pitch),
                 ("turns", "Revolutions", crate::Quantity::Count, turns),
                 ("section", "Section size", Length, section),
                 ("offset", "Plane offset", Length, offset),
-            ],
+                ]);
+                v
+            }
+            FeatureKind::Curve { curve: crate::Curve3::Helix { diameter, end_diameter, pitch, turns, offset, .. } } => {
+                let mut v = vec![("diameter", "Diameter", Length, diameter)];
+                if let Some(end) = end_diameter {
+                    v.push(("end_diameter", "End diameter", Length, end));
+                }
+                v.extend([
+                    ("pitch", "Pitch", Length, pitch),
+                    ("turns", "Revolutions", crate::Quantity::Count, turns),
+                    ("offset", "Plane offset", Length, offset),
+                ]);
+                v
+            }
+            FeatureKind::Curve { curve: crate::Curve3::Spline { .. } } => Vec::new(),
             FeatureKind::OffsetFace { distance, .. } => vec![("distance", "Distance", Length, distance)],
             FeatureKind::Draft { degrees, offset, .. } => vec![("degrees", "Angle", Angle, degrees), ("offset", "Plane offset", Length, offset)],
             FeatureKind::Split { offset, .. } => vec![("offset", "Plane offset", Length, offset)],

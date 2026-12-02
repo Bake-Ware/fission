@@ -116,9 +116,10 @@ pub mod ffi {
         /// faces around them extend to close the gap.
         fn remove_faces_shape(solid: &TopoDS_Shape, faces: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
 
-        /// A circular section of diameter `section` swept along a helix of
-        /// `radius` around the axis through (ox, oy, oz) along (dx, dy, dz),
-        /// starting toward (xx, xy, xz), for `turns` turns of `pitch`.
+        /// A round wire of diameter `section` wound along a helix around the
+        /// axis through (ox, oy, oz) along (dx, dy, dz), starting toward
+        /// (xx, xy, xz) at `radius` and ending at `end_radius`, for `turns`
+        /// turns of `pitch`.
         #[allow(clippy::too_many_arguments)]
         fn coil_shape(
             ox: f64,
@@ -131,6 +132,7 @@ pub mod ffi {
             xy: f64,
             xz: f64,
             radius: f64,
+            end_radius: f64,
             pitch: f64,
             turns: f64,
             left: bool,
@@ -146,8 +148,19 @@ pub mod ffi {
 
         /// Sweep a profile along a wire: `profile` is a compound of wires,
         /// the outer boundary first, then holes. The profile is kept square
-        /// to the path (corrected Frenet frame) and mitred at sharp corners.
-        fn pipe_shape(profile: &TopoDS_Shape, spine: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
+        /// to the path (corrected Frenet frame) and mitred at sharp corners;
+        /// or, with `about`, carried as drawn round the axis (ax, ay, az).
+        fn pipe_shape(profile: &TopoDS_Shape, spine: &TopoDS_Shape, about: bool, ax: f64, ay: f64, az: f64) -> Result<UniquePtr<TopoDS_Shape>>;
+
+        /// An edge on the smooth curve through points (x, y, z each); a last
+        /// point on the first closes it.
+        fn spline_edge(xyz: &[f64]) -> Result<UniquePtr<TopoDS_Shape>>;
+
+        /// A wire from `edges` (a compound, in order, end to end).
+        fn wire_from_edges(edges: &TopoDS_Shape) -> Result<UniquePtr<TopoDS_Shape>>;
+
+        /// Points along an edge (x, y, z each), closer where it bends more.
+        fn edge_points(edge: &TopoDS_Shape) -> Result<Vec<f64>>;
 
         /// Solids inside a shape (an assembly's parts), counted and fetched.
         fn solid_count(shape: &TopoDS_Shape) -> usize;

@@ -59,6 +59,7 @@ pub enum Icon {
     Measure,
     Parameters,
     Sweep,
+    Spline,
     Loft,
     Section,
     Appearance,
@@ -386,6 +387,21 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line(path.to_vec(), Stroke::new(s.width, theme::accent()));
             painter.circle_stroke(p(0.20, 0.82), rect.width() * 0.13, s);
             painter.circle_stroke(p(0.82, 0.18), rect.width() * 0.13, s);
+        }
+        Icon::Spline => {
+            // A smooth curve through three dots.
+            let dots = [p(0.12, 0.75), p(0.50, 0.30), p(0.88, 0.62)];
+            let pts: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let t = i as f32 / 24.0;
+                    let y = 0.75 - 1.45 * t + 1.32 * t * t;
+                    p(0.12 + 0.76 * t, y - 0.38 * (t * std::f32::consts::PI).sin() * (0.5 - t))
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(s.width, theme::accent())));
+            for d in [dots[0], dots[2]] {
+                painter.circle_filled(d, rect.width() * 0.07, color);
+            }
         }
         Icon::Loft => {
             // A big section blending into a small one.

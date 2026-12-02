@@ -11,10 +11,15 @@ std::unique_ptr<TopoDS_Shape> draft_shape(const TopoDS_Shape &solid, const TopoD
 std::unique_ptr<TopoDS_Shape> offset_faces_shape(const TopoDS_Shape &solid, const TopoDS_Shape &faces, double distance);
 std::unique_ptr<TopoDS_Shape> remove_faces_shape(const TopoDS_Shape &solid, const TopoDS_Shape &faces);
 std::unique_ptr<TopoDS_Shape> coil_shape(double ox, double oy, double oz, double dx, double dy, double dz, double xx, double xy,
-                                         double xz, double radius, double pitch, double turns, bool left, double section);
+                                         double xz, double radius, double end_radius, double pitch, double turns, bool left,
+                                         double section);
 std::unique_ptr<TopoDS_Shape> thread_shape(const TopoDS_Shape &solid, const TopoDS_Shape &faces, double pitch, bool left);
 std::unique_ptr<TopoDS_Shape> loft_shape(const TopoDS_Shape &sections, bool ruled);
-std::unique_ptr<TopoDS_Shape> pipe_shape(const TopoDS_Shape &profile, const TopoDS_Shape &spine);
+std::unique_ptr<TopoDS_Shape> pipe_shape(const TopoDS_Shape &profile, const TopoDS_Shape &spine, bool about, double ax, double ay,
+                                         double az);
+std::unique_ptr<TopoDS_Shape> spline_edge(rust::Slice<const double> xyz);
+std::unique_ptr<TopoDS_Shape> wire_from_edges(const TopoDS_Shape &edges);
+rust::Vec<double> edge_points(const TopoDS_Shape &edge);
 size_t solid_count(const TopoDS_Shape &shape);
 std::unique_ptr<TopoDS_Shape> solid_at(const TopoDS_Shape &shape, size_t index);
 std::unique_ptr<TopoDS_Shape> build_asm_body(const AsmBody &body, BuildStats &stats);

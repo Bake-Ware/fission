@@ -37,11 +37,50 @@ impl Plane {
 }
 
 /// A piece of a 3D path (for sweeps): end to end, in order.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Seg3 {
     Line(Vec3, Vec3),
     /// Through `mid`.
     Arc { start: Vec3, mid: Vec3, end: Vec3 },
+    /// A smooth curve through every point, in order (a helix or a spline in
+    /// space, sampled closely). Closed when the last point repeats the first.
+    Spline(Vec<Vec3>),
+}
+
+impl Seg3 {
+    pub fn start(&self) -> Vec3 {
+        match self {
+            Seg3::Line(a, _) => *a,
+            Seg3::Arc { start, .. } => *start,
+            Seg3::Spline(points) => points.first().copied().unwrap_or([0.0; 3]),
+        }
+    }
+
+    pub fn end(&self) -> Vec3 {
+        match self {
+            Seg3::Line(_, b) => *b,
+            Seg3::Arc { end, .. } => *end,
+            Seg3::Spline(points) => points.last().copied().unwrap_or([0.0; 3]),
+        }
+    }
+
+    pub fn reversed(&self) -> Seg3 {
+        match self {
+            Seg3::Line(a, b) => Seg3::Line(*b, *a),
+            Seg3::Arc { start, mid, end } => Seg3::Arc { start: *end, mid: *mid, end: *start },
+            Seg3::Spline(points) => Seg3::Spline(points.iter().rev().copied().collect()),
+        }
+    }
+}
+
+/// How a swept profile turns as it follows its path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SweepFrame {
+    /// Square to the path, twisting as little as the path allows.
+    Square,
+    /// As drawn, turning only about this direction (a helix's axis), so a
+    /// spring or thread section keeps facing the axis.
+    About(Vec3),
 }
 
 /// A closed 2D region on a plane, the input to extrude/revolve.
@@ -308,9 +347,10 @@ pub trait Kernel {
         Err(KernelError::Operation { op: "loft", reason: "not supported by this kernel".into() })
     }
 
-    /// Sweep a profile along a connected path (Fusion's Sweep).
-    fn sweep(&self, profile: &Profile, path: &[Seg3]) -> Result<Self::Solid> {
-        let _ = (profile, path);
+    /// Sweep a profile along a connected path (Fusion's Sweep), which need
+    /// not lie in a plane.
+    fn sweep(&self, profile: &Profile, path: &[Seg3], frame: SweepFrame) -> Result<Self::Solid> {
+        let _ = (profile, path, frame);
         Err(KernelError::Operation { op: "sweep", reason: "not supported by this kernel".into() })
     }
     fn revolve(&self, profile: &Profile, axis_origin: Vec3, axis_dir: Vec3, degrees: f64) -> Result<Self::Solid>;
@@ -333,11 +373,18 @@ pub trait Kernel {
     /// Cut an ISO metric thread of `pitch` into a cylindrical face: outside
     /// for a shaft, inside for a hole, along the face's length.
     fn thread(&self, solid: &Self::Solid, face: &FaceHint, pitch: f64, left_hand: bool) -> Result<Self::Solid>;
-    /// A spring: a round section of diameter `section` swept `turns` times
-    /// round a helix of `radius` about the axis through `origin` along
-    /// `axis`, starting toward `x_dir` and rising `pitch` per turn.
+    /// A spring: a round wire of diameter `section` wound `turns` times
+    /// round the axis through `origin` along `axis`, starting toward `x_dir`
+    /// at `radius` and rising `pitch` per turn. The radius changes evenly to
+    /// `end_radius` at the far end (a cone; equal radii make a cylinder).
     #[allow(clippy::too_many_arguments)]
-    fn coil(&self, origin: Vec3, axis: Vec3, x_dir: Vec3, radius: f64, pitch: f64, turns: f64, left_hand: bool, section: f64) -> Result<Self::Solid>;
+    fn coil(&self, origin: Vec3, axis: Vec3, x_dir: Vec3, radius: f64, end_radius: f64, pitch: f64, turns: f64, left_hand: bool, section: f64) -> Result<Self::Solid>;
+    /// Points along the edge nearest `edge`, in order and close enough
+    /// together to rebuild its curve (for sweeping or patterning along it).
+    fn edge_points(&self, solid: &Self::Solid, edge: &EdgeHint) -> Result<Vec<Vec3>> {
+        let _ = (solid, edge);
+        Err(KernelError::Operation { op: "edge", reason: "not supported by this kernel".into() })
+    }
     fn translate(&self, solid: &Self::Solid, by: Vec3) -> Self::Solid;
     /// Grow or shrink evenly about `center`.
     fn scale(&self, solid: &Self::Solid, center: Vec3, factor: f64) -> Self::Solid;

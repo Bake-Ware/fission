@@ -19,8 +19,16 @@ impl Kernel for Fake {
         let zs: Vec<String> = sections.iter().map(|p| format!("{}", p.plane().origin[2])).collect();
         Ok(format!("loft({})", zs.join(",")))
     }
-    fn sweep(&self, _: &Profile, path: &[fission_kernel::Seg3]) -> Result<String> {
-        Ok(format!("sweep({})", path.len()))
+    fn sweep(&self, _: &Profile, path: &[fission_kernel::Seg3], frame: fission_kernel::SweepFrame) -> Result<String> {
+        Ok(match frame {
+            fission_kernel::SweepFrame::Square => format!("sweep({})", path.len()),
+            fission_kernel::SweepFrame::About(axis) => format!("sweep({} about {axis:?})", path.len()),
+        })
+    }
+    fn edge_points(&self, s: &String, e: &fission_kernel::EdgeHint) -> Result<Vec<Vec3>> {
+        // An edge of length 2 along its direction, on the body it was asked of.
+        assert!(!s.is_empty());
+        Ok(vec![std::array::from_fn(|k| e.mid[k] - e.dir[k]), std::array::from_fn(|k| e.mid[k] + e.dir[k])])
     }
     fn boolean(&self, a: &String, b: &String, op: BooleanOp) -> Result<String> {
         Ok(format!("{op:?}({a},{b})"))
@@ -49,7 +57,10 @@ impl Kernel for Fake {
     fn thread(&self, s: &String, _: &fission_kernel::FaceHint, pitch: f64, left: bool) -> Result<String> {
         Ok(format!("thread{pitch}{}({s})", if left { "L" } else { "" }))
     }
-    fn coil(&self, _: Vec3, _: Vec3, _: Vec3, radius: f64, pitch: f64, turns: f64, _: bool, section: f64) -> Result<String> {
+    fn coil(&self, _: Vec3, _: Vec3, _: Vec3, radius: f64, end_radius: f64, pitch: f64, turns: f64, _: bool, section: f64) -> Result<String> {
+        if end_radius != radius {
+            return Ok(format!("coil{radius}-{end_radius}/{pitch}/{turns}/{section}"));
+        }
         Ok(format!("coil{radius}/{pitch}/{turns}/{section}"))
     }
     fn delete_faces(&self, s: &String, faces: &[fission_kernel::FaceHint]) -> Result<String> {
@@ -549,6 +560,7 @@ fn sweep_follows_the_chain_through_a_curve() {
     doc.push(FeatureKind::Sweep {
         profile: Sketch::Profiles { sketch: profile, points: vec![[0.0, 0.0]] },
         path: Some(PathRef { sketch: ps, curve: 1 }),
+        path3d: None,
         operation: Operation::NewBody,
     });
     let regen = doc.regenerate(&Fake);
@@ -869,3 +881,139 @@ fn cached_regeneration_matches_a_fresh_one() {
     assert_eq!(doc.regenerate_cached(&Fake, &mut cache).bodies[0].name, "Base");
 }
 
+
+fn helix_curve(end_diameter: Option<f64>) -> FeatureKind {
+    FeatureKind::Curve {
+        curve: Curve3::Helix { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], diameter: 20.0, end_diameter, pitch: 5.0, turns: 2.0, left_hand: false },
+    }
+}
+
+fn circle_sweep(path3d: Option<Path3d>) -> FeatureKind {
+    FeatureKind::Sweep {
+        profile: Sketch::Circle { plane: OriginPlane::XZ, offset: 0.0, center: [10.0, 0.0], radius: 1.0 },
+        path: None,
+        path3d,
+        operation: Operation::NewBody,
+    }
+}
+
+#[test]
+fn coil_tapers_to_its_end_diameter() {
+    let coil = |end_diameter| FeatureKind::Coil {
+        plane: OriginPlane::XY,
+        offset: 0.0,
+        center: [0.0, 0.0],
+        diameter: 20.0,
+        end_diameter,
+        pitch: 5.0,
+        turns: 3.0,
+        section: 2.0,
+        left_hand: false,
+        operation: Operation::NewBody,
+    };
+    let mut doc = Document::default();
+    doc.push(coil(None));
+    doc.push(coil(Some(30.0)));
+    doc.push(coil(Some(0.0)));
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[0].solid, "coil10/5/3/2");
+    assert_eq!(regen.bodies[1].solid, "coil10-15/5/3/2");
+    assert!(matches!(regen.status[2], FeatureStatus::Error(_)));
+    // The end diameter follows a parameter like any other value.
+    doc.parameters.push(param("mouth", "44 mm"));
+    doc.features[1].exprs.insert("end_diameter".into(), "mouth".into());
+    assert!(doc.apply_expressions().is_empty());
+    assert_eq!(doc.regenerate(&Fake).bodies[1].solid, "coil10-22/5/3/2");
+    // Coils saved before tapers existed are cylinders.
+    doc.features[1].exprs.clear();
+    let text = doc.to_ron().unwrap();
+    let old: String = text.lines().filter(|l| !l.contains("end_diameter")).collect::<Vec<_>>().join("\n");
+    assert_eq!(text.lines().count() - old.lines().count(), 2, "only tapered coils write the field");
+    let old = Document::from_ron(&old).unwrap();
+    assert_eq!(old.regenerate(&Fake).bodies[1].solid, "coil10/5/3/2");
+}
+
+#[test]
+fn sweep_follows_curves_in_space() {
+    let mut doc = Document::default();
+    let helix = doc.push(helix_curve(Some(30.0)));
+    let spline = doc.push(FeatureKind::Curve {
+        curve: Curve3::Spline { points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 5.0], [10.0, 10.0, 10.0], [0.0, 10.0, 20.0]], closed: false },
+    });
+    doc.push(circle_sweep(Some(Path3d::Curve(helix))));
+    doc.push(circle_sweep(Some(Path3d::Curve(spline))));
+    let regen = doc.regenerate(&Fake);
+    assert!(regen.status.iter().all(|s| *s == FeatureStatus::Ok), "{:?}", regen.status);
+    // Round a helix the profile keeps facing its axis; along a spline it
+    // stays square to the path.
+    assert_eq!(regen.bodies[0].solid, "sweep(1 about [0.0, 0.0, 1.0])");
+    assert_eq!(regen.bodies[1].solid, "sweep(1)");
+    assert_eq!(doc.construction_curves().len(), 2);
+
+    // A curve that's suppressed, or made after the sweep, is an error.
+    doc.features[helix].suppressed = true;
+    assert!(matches!(doc.regenerate(&Fake).status[2], FeatureStatus::Error(_)));
+    doc.features[helix].suppressed = false;
+    doc.reorder(helix, 3);
+    let regen = doc.regenerate(&Fake);
+    assert!(matches!(&doc.features[1].kind, FeatureKind::Sweep { path3d: Some(Path3d::Curve(3)), .. }), "the reference follows the move");
+    assert!(matches!(regen.status[1], FeatureStatus::Error(_)));
+
+    // A spline needs two different points.
+    let mut bad = Document::default();
+    bad.push(FeatureKind::Curve { curve: Curve3::Spline { points: vec![[1.0; 3], [1.0; 3]], closed: false } });
+    assert!(matches!(bad.regenerate(&Fake).status[0], FeatureStatus::Error(_)));
+}
+
+#[test]
+fn sweep_follows_body_edges_joined_end_to_end() {
+    let mut doc = two_boxes();
+    let body = doc.features.len() - 1;
+    // Two edges meeting at (2, 0, 0), picked out of order and one backwards.
+    let edges = vec![
+        EdgeRef { body, mid: [3.0, 0.0, 0.0], dir: [-1.0, 0.0, 0.0] },
+        EdgeRef { body, mid: [1.0, 0.0, 0.0], dir: [1.0, 0.0, 0.0] },
+    ];
+    let sweep = doc.push(circle_sweep(Some(Path3d::Edges(edges))));
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.status[sweep], FeatureStatus::Ok);
+    assert_eq!(regen.bodies.last().unwrap().solid, "sweep(2)");
+    // Edges that don't meet aren't a path.
+    let FeatureKind::Sweep { path3d: Some(Path3d::Edges(edges)), .. } = &mut doc.features[sweep].kind else { unreachable!() };
+    edges[1].mid = [9.0, 0.0, 0.0];
+    assert!(matches!(doc.regenerate(&Fake).status[sweep], FeatureStatus::Error(_)));
+}
+
+#[test]
+fn helix_and_spline_geometry() {
+    use crate::curve::{spline_points, Helix};
+    let helix = Helix { origin: [1.0, 2.0, 3.0], axis: [0.0, 0.0, 1.0], x_dir: [1.0, 0.0, 0.0], radius: 10.0, end_radius: 20.0, pitch: 4.0, turns: 2.0, left_hand: false };
+    let near = |a: [f64; 3], b: [f64; 3]| fission_kernel::dist(a, b) < 1e-9;
+    assert!(near(helix.point(0.0), [11.0, 2.0, 3.0]));
+    // A quarter turn on: toward +Y, an eighth of the way out and up.
+    assert!(near(helix.point(0.25), [1.0, 2.0 + 11.25, 4.0]), "{:?}", helix.point(0.25));
+    assert!(near(helix.point(2.0), [21.0, 2.0, 11.0]));
+    let left = Helix { left_hand: true, ..helix };
+    assert!(near(left.point(0.25), [1.0, 2.0 - 11.25, 4.0]));
+
+    // A spline goes through its points, and stays close to a circle it samples.
+    let ring: Vec<[f64; 3]> = (0..12).map(|i| {
+        let a = std::f64::consts::TAU * i as f64 / 12.0;
+        [10.0 * a.cos(), 10.0 * a.sin(), 0.0]
+    }).collect();
+    let fine = spline_points(&ring, true, 8).unwrap();
+    assert_eq!(fine.len(), 12 * 8 + 1);
+    assert!(near(fine[8], ring[1]) && near(fine[0], fine[96]));
+    let worst = fine.iter().map(|p| (p[0].hypot(p[1]) - 10.0).abs()).fold(0.0, f64::max);
+    assert!(worst < 3e-3, "{worst}");
+    let open = spline_points(&[[0.0; 3], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0]], false, 4).unwrap();
+    assert!(near(open[4], [1.0, 1.0, 0.0]) && near(open[8], [2.0, 0.0, 0.0]));
+    assert!(spline_points(&[[0.0; 3]], false, 4).is_err());
+
+    // A path's samples measure it: a half circle of radius 5.
+    let path = curve::Path { segs: vec![fission_kernel::Seg3::Arc { start: [5.0, 0.0, 0.0], mid: [0.0, 5.0, 0.0], end: [-5.0, 0.0, 0.0] }], about: None };
+    let samples = path.samples();
+    assert!((samples.length() - std::f64::consts::PI * 5.0).abs() < 1e-3, "{}", samples.length());
+    let (mid, tangent) = samples.at(samples.length() / 2.0);
+    assert!(fission_kernel::dist(mid, [0.0, 5.0, 0.0]) < 1e-3 && fission_kernel::dist(tangent, [-1.0, 0.0, 0.0]) < 1e-3, "{mid:?} {tangent:?}");
+}

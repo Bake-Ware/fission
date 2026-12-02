@@ -2,7 +2,7 @@
 //! immediately so the model previews live; Cancel restores the snapshot.
 
 use eframe::egui::{self, Rect, RichText};
-use fission_model::{Axis, EdgeRef, FeatureKind, FeatureStatus, HoleKind, JointMotion, Operation, OriginPlane, PatternKind, Sketch};
+use fission_model::{Axis, Curve3, EdgeRef, FeatureKind, FeatureStatus, HoleKind, JointMotion, Operation, OriginPlane, Path3d, PatternKind, Sketch};
 
 use super::theme;
 use crate::app::FissionApp;
@@ -35,6 +35,9 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                 .filter(|(i, ..)| *i < index)
                 .map(|(i, origin, dir)| (Axis::Line { feature: i, origin, dir }, app.doc.features[i].name.clone()))
                 .collect();
+            // Construction curves made before this feature (paths to follow).
+            let curves: Vec<(usize, String)> =
+                app.doc.construction_curves().into_iter().filter(|(i, _)| *i < index).map(|(i, _)| (i, app.doc.features[i].name.clone())).collect();
             let feature = &mut app.doc.features[index];
             egui::Grid::new("feature_fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Name");
@@ -48,7 +51,7 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                     .filter(|(k, ..)| feature.exprs.contains_key(*k))
                     .map(|(k, _, _, v)| (k.to_string(), *v))
                     .collect();
-                changed |= fields(ui, &mut feature.kind, &mut app.edit_preview, &app.edit_base, &axis_lines, &axes);
+                changed |= fields(ui, &mut feature.kind, &mut app.edit_preview, &app.edit_base, &axis_lines, &axes, &curves);
                 // Dragging or typing a plain number into one of them unlinks it.
                 for (k, old) in bound {
                     let now = feature.kind.values_mut().into_iter().find(|(key, ..)| *key == k).map(|v| *v.3);
@@ -56,6 +59,10 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                         feature.exprs.remove(&k);
                     }
                 }
+                // A value the dialog took away (a taper switched off) takes
+                // its expression with it.
+                let keys: Vec<&str> = feature.kind.values_mut().into_iter().map(|v| v.0).collect();
+                feature.exprs.retain(|k, _| k.starts_with("dim:") || keys.contains(&k.as_str()));
                 for (k, e) in feature.exprs.iter().filter(|(k, _)| !k.starts_with("dim:")) {
                     ui.label(RichText::new("fx").small().color(theme::accent()));
                     ui.label(RichText::new(format!("{k} = {e}")).small());
@@ -228,6 +235,7 @@ fn fields(
     bases: &[(String, usize)],
     axis_lines: &[(usize, usize, bool)],
     axes: &[(Axis, String)],
+    curves: &[(usize, String)],
 ) -> bool {
     let mut changed = false;
     match kind {
@@ -283,27 +291,46 @@ fn fields(
             });
             ui.end_row();
         }
-        FeatureKind::Coil { plane, offset, center, diameter, pitch, turns, section, left_hand, operation } => {
+        FeatureKind::Coil { plane, offset, center, diameter, end_diameter, pitch, turns, section, left_hand, operation } => {
             changed |= placement_fields(ui, plane, offset, center);
-            ui.label("Diameter");
-            changed |= length(ui, diameter, Some(0.01));
-            ui.end_row();
-            ui.label("Pitch");
-            changed |= length(ui, pitch, Some(0.01));
-            ui.end_row();
-            ui.label("Revolutions");
-            changed |= ui.add(egui::DragValue::new(turns).speed(0.05).range(0.1..=500.0).max_decimals(3)).changed();
-            ui.end_row();
-            ui.label("Section size");
-            changed |= length(ui, section, Some(0.01));
-            ui.end_row();
-            ui.label("Rotation");
-            ui.horizontal(|ui| {
-                changed |= ui.selectable_value(left_hand, false, "Clockwise").changed();
-                changed |= ui.selectable_value(left_hand, true, "Counter-clockwise").changed();
-            });
-            ui.end_row();
+            changed |= helix_fields(ui, diameter, end_diameter, pitch, turns, left_hand, Some(section));
             changed |= operation_field(ui, operation);
+        }
+        FeatureKind::Curve { curve: Curve3::Helix { plane, offset, center, diameter, end_diameter, pitch, turns, left_hand } } => {
+            changed |= placement_fields(ui, plane, offset, center);
+            changed |= helix_fields(ui, diameter, end_diameter, pitch, turns, left_hand, None);
+        }
+        FeatureKind::Curve { curve: Curve3::Spline { points, closed } } => {
+            let mut remove = None;
+            let removable = points.len() > 2;
+            for (k, p) in points.iter_mut().enumerate() {
+                ui.label(format!("Point {}", k + 1));
+                ui.horizontal(|ui| {
+                    for c in p.iter_mut() {
+                        changed |= ui.add(egui::DragValue::new(c).speed(0.1).max_decimals(3)).changed();
+                    }
+                    if removable && ui.small_button("−").on_hover_text("Remove this point").clicked() {
+                        remove = Some(k);
+                    }
+                });
+                ui.end_row();
+            }
+            if let Some(k) = remove {
+                points.remove(k);
+                changed = true;
+            }
+            ui.label("");
+            if ui.button("Add point").on_hover_text("Continue the curve past its last point").clicked() {
+                // Carry on the way the curve was going.
+                let n = points.len();
+                let (a, b) = (points[n - 2], points[n - 1]);
+                points.push(std::array::from_fn(|k| b[k] + (b[k] - a[k])));
+                changed = true;
+            }
+            ui.end_row();
+            ui.label("");
+            changed |= ui.checkbox(closed, "Closed loop").changed();
+            ui.end_row();
         }
         FeatureKind::Unsupported { kind, note } => {
             ui.label("From Fusion");
@@ -622,22 +649,47 @@ fn fields(
             ui.end_row();
             changed |= operation_field(ui, operation);
         }
-        FeatureKind::Sweep { profile, path, operation } => {
+        FeatureKind::Sweep { profile, path, path3d, operation } => {
             changed |= sketch_fields(ui, profile);
             ui.label("Path");
-            ui.horizontal(|ui| match path {
-                Some(p) => {
-                    ui.label(format!("Sketch curve {}", p.curve + 1));
-                    if ui.small_button("Clear").clicked() {
-                        *path = None;
-                        changed = true;
+            ui.horizontal(|ui| {
+                let picked = match (&path3d, &path) {
+                    (Some(Path3d::Curve(c)), _) => Some(curves.iter().find(|(i, _)| i == c).map_or("(missing curve)".to_string(), |(_, n)| n.clone())),
+                    (Some(Path3d::Edges(edges)), _) => Some(format!("{} edge{}", edges.len(), if edges.len() == 1 { "" } else { "s" })),
+                    (None, Some(p)) => Some(format!("Sketch curve {}", p.curve + 1)),
+                    (None, None) => None,
+                };
+                match picked {
+                    Some(text) => {
+                        ui.label(text);
+                        if ui.small_button("Clear").clicked() {
+                            (*path, *path3d) = (None, None);
+                            changed = true;
+                        }
                     }
-                }
-                None => {
-                    ui.label(RichText::new("Click a sketch line or arc").color(theme::error()));
+                    None => {
+                        ui.label(RichText::new("Click a sketch curve or body edges").color(theme::error()));
+                    }
                 }
             });
             ui.end_row();
+            if !curves.is_empty() {
+                ui.label("Follow curve");
+                let current = match path3d {
+                    Some(Path3d::Curve(c)) => Some(*c),
+                    _ => None,
+                };
+                let name = current.and_then(|c| curves.iter().find(|(i, _)| *i == c)).map_or("—", |(_, n)| n.as_str());
+                egui::ComboBox::from_id_salt("sweep_curve").selected_text(name).show_ui(ui, |ui| {
+                    for (i, n) in curves {
+                        if ui.selectable_label(current == Some(*i), n).clicked() && current != Some(*i) {
+                            *path3d = Some(Path3d::Curve(*i));
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
+            }
             changed |= operation_field(ui, operation);
         }
         FeatureKind::Plane { base, offset, angle } => {
@@ -820,6 +872,52 @@ fn fields(
             ui.end_row();
         }
     }
+    changed
+}
+
+/// A helix's size: for a Coil (with its wire's `section`) or a construction Helix.
+fn helix_fields(
+    ui: &mut egui::Ui,
+    diameter: &mut f64,
+    end_diameter: &mut Option<f64>,
+    pitch: &mut f64,
+    turns: &mut f64,
+    left_hand: &mut bool,
+    section: Option<&mut f64>,
+) -> bool {
+    let mut changed = false;
+    ui.label("Diameter");
+    changed |= length(ui, diameter, Some(0.01));
+    ui.end_row();
+    ui.label("Taper");
+    let mut tapered = end_diameter.is_some();
+    if ui.checkbox(&mut tapered, "To an end diameter").on_hover_text("Wind round a cone: the diameter changes evenly from start to end").changed() {
+        *end_diameter = tapered.then_some(*diameter * 1.5);
+        changed = true;
+    }
+    ui.end_row();
+    if let Some(end) = end_diameter {
+        ui.label("End diameter");
+        changed |= length(ui, end, Some(0.01));
+        ui.end_row();
+    }
+    ui.label("Pitch");
+    changed |= length(ui, pitch, Some(0.01));
+    ui.end_row();
+    ui.label("Revolutions");
+    changed |= ui.add(egui::DragValue::new(turns).speed(0.05).range(0.01..=500.0).max_decimals(3)).changed();
+    ui.end_row();
+    if let Some(section) = section {
+        ui.label("Section size");
+        changed |= length(ui, section, Some(0.01));
+        ui.end_row();
+    }
+    ui.label("Rotation");
+    ui.horizontal(|ui| {
+        changed |= ui.selectable_value(left_hand, false, "Clockwise").changed();
+        changed |= ui.selectable_value(left_hand, true, "Counter-clockwise").changed();
+    });
+    ui.end_row();
     changed
 }
 

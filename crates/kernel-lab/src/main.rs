@@ -102,6 +102,7 @@ fn showcase() -> Document {
         offset: 0.0,
         center: [0.0, 40.0],
         diameter: 20.0,
+        end_diameter: None,
         pitch: 5.0,
         turns: 5.0,
         section: 2.0,

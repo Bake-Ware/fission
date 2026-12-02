@@ -15,6 +15,8 @@ pub fn icon_for(kind: &FeatureKind) -> Icon {
         FeatureKind::Plane { .. } => Icon::OffsetPlane,
         FeatureKind::Axis { .. } => Icon::Axis,
         FeatureKind::Point { .. } => Icon::Point,
+        FeatureKind::Curve { curve: fission_model::Curve3::Helix { .. } } => Icon::Coil,
+        FeatureKind::Curve { curve: fission_model::Curve3::Spline { .. } } => Icon::Spline,
         FeatureKind::Sphere { .. } => Icon::Sphere,
         FeatureKind::Torus { .. } => Icon::Torus,
         FeatureKind::Loft { .. } => Icon::Loft,

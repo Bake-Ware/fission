@@ -266,7 +266,7 @@ fn sweep_a_circle_along_an_l_shaped_path() {
         Seg3::Arc { start: [0.0, 0.0, 20.0], mid: [r - r * s, 0.0, 20.0 + r * s], end: [r, 0.0, 30.0] },
         Seg3::Line([r, 0.0, 30.0], [r + 15.0, 0.0, 30.0]),
     ];
-    let solid = k.sweep(&circle, &path).unwrap();
+    let solid = k.sweep(&circle, &path, fission_kernel::SweepFrame::Square).unwrap();
     // Tube volume = area * path length (Pappus holds for the bend too).
     let length = 20.0 + std::f64::consts::FRAC_PI_2 * r + 15.0;
     let expected = std::f64::consts::PI * 4.0 * length;
@@ -281,7 +281,7 @@ fn sweep_round_a_sharp_corner_stays_round() {
     let k = Occt;
     let circle = Profile::Circle { plane: Plane::XY, center: [0.0, 0.0], radius: 2.0 };
     let path = [Seg3::Line([0.0, 0.0, 0.0], [0.0, 0.0, 20.0]), Seg3::Line([0.0, 0.0, 20.0], [15.0, 0.0, 20.0])];
-    let solid = k.sweep(&circle, &path).unwrap();
+    let solid = k.sweep(&circle, &path, fission_kernel::SweepFrame::Square).unwrap();
     let area = std::f64::consts::PI * 4.0;
     let v = k.volume(&solid);
     assert!(v > area * 33.0 && v < area * 36.0, "{v} vs about {}", area * 35.0);
@@ -512,13 +512,13 @@ fn deleting_faces_fills_holes_and_sharpens_fillets() {
 fn coils_and_threads_follow_a_helix() {
     use std::f64::consts::PI;
     let k = Occt;
-    // A screw motion keeps volume like a revolve: turns · 2πR · section area.
-    let spring = k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0, 6.0, 3.0, false, 4.0).unwrap();
-    let expect = 3.0 * 2.0 * PI * 10.0 * PI * 4.0;
+    // Round wire, square to the helix: its length times the wire's area.
+    let spring = k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0, 10.0, 6.0, 3.0, false, 4.0).unwrap();
+    let expect = 3.0 * (2.0 * PI * 10.0).hypot(6.0) * PI * 4.0;
     assert!((k.volume(&spring) - expect).abs() < 1e-3 * expect, "{} vs {expect}", k.volume(&spring));
     let (lo, hi) = bounds(&k, &spring);
     assert!((hi[2] - lo[2] - (18.0 + 4.0)).abs() < 0.05, "{lo:?} {hi:?}");
-    assert!(k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0, 3.0, 3.0, false, 4.0).is_err(), "overlapping turns");
+    assert!(k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0, 10.0, 3.0, 3.0, false, 4.0).is_err(), "overlapping turns");
 
     // An M10 shaft, 20 long, pitch 1.5: the thread takes material from the
     // outside but leaves the core (the root diameter) and the far end alone.
@@ -599,4 +599,100 @@ fn joint_sweep_measures_overlap_with_the_kernel() {
     assert!(overlaps[..3].iter().all(|&v| v < 0.01), "{overlaps:?}");
     assert!((overlaps[3] - 500.0).abs() < 1e-6, "{overlaps:?}");
     assert_eq!(sweep.clear, Some((-10.0, 0.0)));
+}
+
+/// Length of a helix whose radius goes evenly from `r0` to `r1`.
+fn helix_length(r0: f64, r1: f64, pitch: f64, turns: f64) -> f64 {
+    let n = 20_000;
+    let per_turn = (r1 - r0) / turns;
+    (0..n)
+        .map(|i| {
+            let r = r0 + (r1 - r0) * (i as f64 + 0.5) / n as f64;
+            ((std::f64::consts::TAU * r).powi(2) + pitch * pitch + per_turn * per_turn).sqrt() * turns / n as f64
+        })
+        .sum()
+}
+
+#[test]
+fn tapered_coil_winds_round_a_cone() {
+    use std::f64::consts::PI;
+    let k = Occt;
+    // 10 mm radius at the bottom, 20 at the top, 3 turns of 8: a 2 mm wire.
+    let coil = k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0, 20.0, 8.0, 3.0, false, 2.0).unwrap();
+    let expect = PI * 1.0 * helix_length(10.0, 20.0, 8.0, 3.0);
+    assert!((k.volume(&coil) - expect).abs() < 2e-3 * expect, "{} vs {expect}", k.volume(&coil));
+    let (lo, hi) = bounds(&k, &coil);
+    // It ends on +X at the wide radius, 24 up; the wire adds its radius.
+    assert!((hi[0] - 21.0).abs() < 0.05 && (hi[2] - lo[2] - 24.0).abs() < 2.1, "{lo:?} {hi:?}");
+    assert!(lo[0] > -19.5, "half a turn before the end it is still narrower: {lo:?}");
+    // Narrowing works too, and a steep strand (most of a turn in 250 mm,
+    // like a braid's) keeps its wire round: volume is length times area.
+    let strand = k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 49.5, 32.0, 300.0, 0.8, true, 1.0).unwrap();
+    let expect = PI * 0.25 * helix_length(49.5, 32.0, 300.0, 0.8);
+    assert!((k.volume(&strand) - expect).abs() < 2e-3 * expect, "{} vs {expect}", k.volume(&strand));
+    // Turns that would run into each other are refused.
+    assert!(k.coil([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0, 10.5, 1.0, 3.0, false, 2.0).is_err());
+}
+
+#[test]
+fn sweep_follows_a_path_that_leaves_its_plane() {
+    use fission_kernel::{Seg3, SweepFrame};
+    use fission_model::curve::{Curve3, Helix};
+    use fission_model::OriginPlane;
+    use std::f64::consts::PI;
+    let k = Occt;
+    // A spline through four points that don't share a plane.
+    let spline = Curve3::Spline { points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 15.0], [10.0, 5.0, 25.0], [25.0, 20.0, 30.0]], closed: false };
+    let path = spline.path().unwrap();
+    let length = path.samples().length();
+    let circle = Profile::Circle { plane: Plane::XY, center: [0.0, 0.0], radius: 1.5 };
+    let tube = k.sweep(&circle, &path.segs, path.frame()).unwrap();
+    // Square to the path all the way: volume is the path's length times the
+    // circle's area (a profile that leaned over would sweep less).
+    let expect = PI * 2.25 * length;
+    assert!((k.volume(&tube) - expect).abs() < 5e-3 * expect, "{} vs {expect}", k.volume(&tube));
+
+    // A square bar round a tapered helix, drawn in the plane through the
+    // axis: it keeps facing the axis, so every turn sweeps area times the
+    // turn's circumference, as a revolve would.
+    let helix = Curve3::Helix { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], diameter: 30.0, end_diameter: Some(40.0), pitch: 6.0, turns: 2.0, left_hand: false };
+    let path = helix.path().unwrap();
+    assert_eq!(path.frame(), SweepFrame::About([0.0, 0.0, 1.0]));
+    let bar = Profile::rect(Plane::XZ, [14.0, -1.0], [16.0, 1.0]);
+    let spring = k.sweep(&bar, &path.segs, path.frame()).unwrap();
+    let expect = 4.0 * 2.0 * PI * 17.5 * 2.0;
+    assert!((k.volume(&spring) - expect).abs() < 5e-3 * expect, "{} vs {expect}", k.volume(&spring));
+    let (lo, hi) = bounds(&k, &spring);
+    assert!((hi[2] - 13.0).abs() < 0.05 && (lo[2] + 1.0).abs() < 0.05, "flat on top and bottom: {lo:?} {hi:?}");
+
+    // The kernel's curve through a helix's points stays on the helix.
+    let h = Helix { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], x_dir: [1.0, 0.0, 0.0], radius: 15.0, end_radius: 20.0, pitch: 6.0, turns: 2.0, left_hand: false };
+    let wire = k.sweep(&Profile::Circle { plane: Plane::XZ, center: [15.0, 0.0], radius: 0.5 }, &[Seg3::Spline(h.points(24.0))], SweepFrame::Square).unwrap();
+    let expect = PI * 0.25 * helix_length(15.0, 20.0, 6.0, 2.0);
+    assert!((k.volume(&wire) - expect).abs() < 5e-3 * expect, "{} vs {expect}", k.volume(&wire));
+}
+
+#[test]
+fn sweep_follows_an_edge_of_a_body() {
+    use fission_kernel::{EdgeHint, SweepFrame};
+    use std::f64::consts::PI;
+    let k = Occt;
+    // The rim of a 10 mm radius disc, 4 thick: a circle 4 up.
+    let disc = k.extrude(&Profile::Circle { plane: Plane::XY, center: [0.0, 0.0], radius: 10.0 }, 4.0).unwrap();
+    let mesh = k.tessellate(&disc, 0.05).unwrap();
+    let rim = mesh.edges.iter().filter_map(|e| EdgeHint::from_polyline(e)).find(|h| (h.mid[2] - 4.0).abs() < 1e-6).unwrap();
+    let points = k.edge_points(&disc, &rim).unwrap();
+    assert!(points.len() > 20 && points.iter().all(|p| (p[0].hypot(p[1]) - 10.0).abs() < 1e-6 && (p[2] - 4.0).abs() < 1e-6));
+    let segs = fission_model::curve::chain_edges(vec![points]).unwrap();
+    // A bead round the rim: a torus.
+    let start = segs[0].start();
+    let bead = Profile::Circle { plane: Plane { origin: start, normal: [0.0, 1.0, 0.0], x_dir: [1.0, 0.0, 0.0] }, center: [0.0, 0.0], radius: 1.0 };
+    let ring = k.sweep(&bead, &segs, SweepFrame::Square).unwrap();
+    let expect = 2.0 * PI * 10.0 * PI;
+    assert!((k.volume(&ring) - expect).abs() < 5e-3 * expect, "{} vs {expect}", k.volume(&ring));
+    // A straight edge comes back as its two ends.
+    let bar = plate(&k);
+    let mesh = k.tessellate(&bar, 0.05).unwrap();
+    let straight = mesh.edges.iter().filter_map(|e| EdgeHint::from_polyline(e)).next().unwrap();
+    assert_eq!(k.edge_points(&bar, &straight).unwrap().len(), 2);
 }

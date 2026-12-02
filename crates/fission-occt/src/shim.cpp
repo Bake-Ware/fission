@@ -1,4 +1,9 @@
 #include <BRepOffsetAPI_MakePipeShell.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <GCPnts_TangentialDeflection.hxx>
+#include <GeomAPI_Interpolate.hxx>
+#include <TColgp_HArray1OfPnt.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <GeomFill_Trihedron.hxx>
 #include <BRepOffsetAPI_MakePipe.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
@@ -629,36 +634,54 @@ std::unique_ptr<TopoDS_Shape> remove_faces_shape(const TopoDS_Shape &solid, cons
   });
 }
 
-// A profile swept along a helix of `radius` round `ax` (starting on its X
-// direction), `turns` times, rising `pitch` per turn. The profile lies in the
-// plane through the axis: (r, z) pairs, r outward from the helix and z along
-// the axis, or a circle of `circle_r` when there are none. Binormal mode keeps
-// it facing the axis all the way, as a thread or spring's section does.
-static TopoDS_Shape helix_solid(const gp_Ax3 &ax, double radius, double pitch, double turns, bool left,
+// A profile swept along a helix round `ax` (starting on its X direction),
+// `turns` times, rising `pitch` per turn, its radius going evenly from
+// `radius` to `end_radius` (a cone when they differ). With a `section`, the
+// profile lies in the plane through the axis: (r, z) pairs, r outward from
+// the helix and z along the axis, and binormal mode keeps it facing the axis
+// all the way, as a thread's section does. Without one it is a round wire of
+// radius `circle_r`, kept square to the helix so the wire stays round.
+static TopoDS_Shape helix_solid(const gp_Ax3 &ax, double radius, double end_radius, double pitch, double turns, bool left,
                                 const std::vector<std::pair<double, double>> &section, double circle_r) {
-  if (radius <= 0 || pitch <= 0 || turns <= 0) throw std::runtime_error("the helix needs a positive radius, pitch and turns");
-  Handle(Geom_CylindricalSurface) cyl = new Geom_CylindricalSurface(ax, radius);
+  if (radius <= 0 || end_radius <= 0 || pitch <= 0 || turns <= 0)
+    throw std::runtime_error("the helix needs a positive radius, pitch and turns");
   double du = left ? -2 * M_PI : 2 * M_PI;
-  Handle(Geom2d_Line) line = new Geom2d_Line(gp_Pnt2d(0, 0), gp_Dir2d(du, pitch));
-  double length = turns * std::sqrt(du * du + pitch * pitch);
-  TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(line, cyl, 0.0, length);
+  Handle(Geom_Surface) surface;
+  // How far the helix runs along the surface's v per turn.
+  double dv = pitch;
+  if (std::abs(end_radius - radius) < 1e-9) {
+    surface = new Geom_CylindricalSurface(ax, radius);
+  } else {
+    // A cone's v runs along its slant.
+    double half_angle = std::atan2(end_radius - radius, pitch * turns);
+    surface = new Geom_ConicalSurface(ax, half_angle, radius);
+    dv = pitch / std::cos(half_angle);
+  }
+  Handle(Geom2d_Line) line = new Geom2d_Line(gp_Pnt2d(0, 0), gp_Dir2d(du, dv));
+  double length = turns * std::sqrt(du * du + dv * dv);
+  TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(line, surface, 0.0, length);
   BRepLib::BuildCurves3d(edge, 1e-6, GeomAbs_C1, 14, int(turns * 16) + 32);
   TopoDS_Wire spine = BRepBuilderAPI_MakeWire(edge);
 
   gp_Dir x = ax.XDirection(), z = ax.Direction();
   gp_Pnt start = ax.Location().Translated(gp_Vec(x) * radius);
+  BRepOffsetAPI_MakePipeShell pipe(spine);
   TopoDS_Wire profile;
   if (section.empty()) {
-    gp_Circ circle(gp_Ax2(start, ax.YDirection(), x), circle_r);
+    BRepAdaptor_Curve curve(edge);
+    gp_Pnt p;
+    gp_Vec tangent;
+    curve.D1(curve.FirstParameter(), p, tangent);
+    gp_Circ circle(gp_Ax2(p, gp_Dir(tangent)), circle_r);
     profile = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(circle));
+    pipe.SetMode(Standard_False); // corrected Frenet: square to the helix
   } else {
     BRepBuilderAPI_MakePolygon poly;
     for (auto [r, h] : section) poly.Add(start.Translated(gp_Vec(x) * r + gp_Vec(z) * h));
     poly.Close();
     profile = poly.Wire();
+    pipe.SetMode(z);
   }
-  BRepOffsetAPI_MakePipeShell pipe(spine);
-  pipe.SetMode(z);
   pipe.Add(profile, Standard_False, Standard_False);
   pipe.Build();
   if (!pipe.IsDone()) throw std::runtime_error("the section couldn't follow the helix");
@@ -667,13 +690,18 @@ static TopoDS_Shape helix_solid(const gp_Ax3 &ax, double radius, double pitch, d
 }
 
 std::unique_ptr<TopoDS_Shape> coil_shape(double ox, double oy, double oz, double dx, double dy, double dz, double xx, double xy,
-                                         double xz, double radius, double pitch, double turns, bool left, double section) {
+                                         double xz, double radius, double end_radius, double pitch, double turns, bool left,
+                                         double section) {
   return guarded("coil", [&] {
     if (section <= 0) throw std::runtime_error("the section needs a positive size");
-    if (section >= pitch) throw std::runtime_error("the section is thicker than the pitch, so the turns would overlap");
-    if (section / 2 >= radius) throw std::runtime_error("the section is wider than the coil's radius");
+    // Neighbouring turns are a pitch apart along the axis and, on a cone,
+    // also further out.
+    double per_turn = turns > 0 ? (end_radius - radius) / turns : 0;
+    if (section >= std::sqrt(pitch * pitch + per_turn * per_turn))
+      throw std::runtime_error("the section is thicker than the pitch, so the turns would overlap");
+    if (section / 2 >= std::min(radius, end_radius)) throw std::runtime_error("the section is wider than the coil's radius");
     gp_Ax3 ax(gp_Pnt(ox, oy, oz), gp_Dir(dx, dy, dz), gp_Dir(xx, xy, xz));
-    return std::make_unique<TopoDS_Shape>(helix_solid(ax, radius, pitch, turns, left, {}, section / 2));
+    return std::make_unique<TopoDS_Shape>(helix_solid(ax, radius, end_radius, pitch, turns, left, {}, section / 2));
   });
 }
 
@@ -715,7 +743,7 @@ std::unique_ptr<TopoDS_Shape> thread_shape(const TopoDS_Shape &solid, const Topo
     // with no error), so check what was removed and retry a few variants.
     for (double lead : {1.0, 0.75, 0.5}) {
       gp_Ax3 start(ax.Location().Translated(z * (v0 - lead * pitch)), ax.Direction(), ax.XDirection());
-      TopoDS_Shape cutter = helix_solid(start, radius, pitch, (v1 - v0) / pitch + 1 + lead, left, groove, 0);
+      TopoDS_Shape cutter = helix_solid(start, radius, radius, pitch, (v1 - v0) / pitch + 1 + lead, left, groove, 0);
       BRepAlgoAPI_Common trim(cutter, limit);
       if (!trim.IsDone() || trim.HasErrors()) continue;
       double groove_volume = volume_of(trim.Shape());
@@ -749,19 +777,44 @@ std::unique_ptr<TopoDS_Shape> loft_shape(const TopoDS_Shape &sections, bool rule
   });
 }
 
-std::unique_ptr<TopoDS_Shape> pipe_shape(const TopoDS_Shape &profile, const TopoDS_Shape &spine) {
+std::unique_ptr<TopoDS_Shape> pipe_shape(const TopoDS_Shape &profile, const TopoDS_Shape &spine, bool about, double ax, double ay,
+                                         double az) {
   return guarded("sweep", [&] {
     if (spine.ShapeType() != TopAbs_WIRE) throw std::runtime_error("the path isn't a wire");
     const TopoDS_Wire &path = TopoDS::Wire(spine);
-    auto sweep_wire = [&](const TopoDS_Wire &w) {
+    // The corrected Frenet frame is exact, but OCCT's pipe builder gives up
+    // with it on some splines; a sampled parallel-transport frame (discrete
+    // mode) follows those.
+    auto attempt = [&](const TopoDS_Wire &w, bool discrete, TopoDS_Shape &out) {
       BRepOffsetAPI_MakePipeShell pipe(path);
-      pipe.SetMode(Standard_False); // corrected Frenet
-      pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
-      pipe.Add(w, Standard_False, Standard_True); // turn the profile square to the path
+      if (about) {
+        // Round an axis (a helix): the profile goes as drawn, facing the axis.
+        pipe.SetMode(gp_Dir(ax, ay, az));
+        pipe.Add(w, Standard_False, Standard_False);
+      } else {
+        if (discrete) {
+          pipe.SetDiscreteMode();
+        } else {
+          pipe.SetMode(Standard_False); // corrected Frenet
+        }
+        pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
+        pipe.Add(w, Standard_False, Standard_True); // turn the profile square to the path
+      }
       pipe.Build();
-      if (!pipe.IsDone()) throw std::runtime_error("the profile couldn't follow the path");
-      if (!pipe.MakeSolid()) throw std::runtime_error("the sweep didn't close into a solid");
-      return pipe.Shape();
+      if (!pipe.IsDone() || !pipe.MakeSolid()) return false;
+      out = pipe.Shape();
+      return true;
+    };
+    auto sweep_wire = [&](const TopoDS_Wire &w) {
+      TopoDS_Shape out;
+      for (bool discrete : {false, true}) {
+        if (discrete && about) break;
+        try {
+          if (attempt(w, discrete, out)) return out;
+        } catch (const Standard_Failure &) {
+        }
+      }
+      throw std::runtime_error("the profile couldn't follow the path");
     };
     TopoDS_Shape result;
     bool first = true;
@@ -778,6 +831,62 @@ std::unique_ptr<TopoDS_Shape> pipe_shape(const TopoDS_Shape &profile, const Topo
     }
     if (first) throw std::runtime_error("the profile has no boundary");
     return std::make_unique<TopoDS_Shape>(result);
+  });
+}
+
+std::unique_ptr<TopoDS_Shape> spline_edge(rust::Slice<const double> xyz) {
+  return guarded("spline", [&] {
+    int n = int(xyz.size() / 3);
+    auto at = [&](int i) { return gp_Pnt(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]); };
+    // A last point on the first closes the curve smoothly.
+    bool closed = n > 3 && at(0).Distance(at(n - 1)) < 1e-7;
+    if (closed) n -= 1;
+    if (n < 2) throw std::runtime_error("a curve needs at least two points");
+    Handle(TColgp_HArray1OfPnt) points = new TColgp_HArray1OfPnt(1, n);
+    for (int i = 0; i < n; i++) {
+      if (i > 0 && at(i).Distance(at(i - 1)) < 1e-7) throw std::runtime_error("two points of the curve coincide");
+      points->SetValue(i + 1, at(i));
+    }
+    GeomAPI_Interpolate interpolate(points, closed ? Standard_True : Standard_False, 1e-7);
+    interpolate.Perform();
+    if (!interpolate.IsDone()) throw std::runtime_error("no smooth curve goes through these points");
+    TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(interpolate.Curve());
+    return std::make_unique<TopoDS_Shape>(edge);
+  });
+}
+
+std::unique_ptr<TopoDS_Shape> wire_from_edges(const TopoDS_Shape &edges) {
+  return guarded("path", [&] {
+    BRepBuilderAPI_MakeWire wire;
+    for (TopoDS_Iterator it(edges); it.More(); it.Next()) {
+      if (it.Value().ShapeType() != TopAbs_EDGE) continue;
+      wire.Add(TopoDS::Edge(it.Value()));
+      if (!wire.IsDone()) throw std::runtime_error("the pieces of the path don't connect end to end");
+    }
+    if (!wire.IsDone()) throw std::runtime_error("the path is empty");
+    return std::make_unique<TopoDS_Shape>(wire.Wire());
+  });
+}
+
+rust::Vec<double> edge_points(const TopoDS_Shape &edge) {
+  return guarded("edge", [&] {
+    if (edge.ShapeType() != TopAbs_EDGE) throw std::runtime_error("not an edge");
+    BRepAdaptor_Curve curve(TopoDS::Edge(edge));
+    rust::Vec<double> out;
+    auto push = [&](const gp_Pnt &p) {
+      out.push_back(p.X());
+      out.push_back(p.Y());
+      out.push_back(p.Z());
+    };
+    if (curve.GetType() == GeomAbs_Line) {
+      push(curve.Value(curve.FirstParameter()));
+      push(curve.Value(curve.LastParameter()));
+      return out;
+    }
+    // Closer together where the edge bends more.
+    GCPnts_TangentialDeflection samples(curve, 0.1, 0.005, 5);
+    for (int i = 1; i <= samples.NbPoints(); i++) push(samples.Value(i));
+    return out;
   });
 }
 

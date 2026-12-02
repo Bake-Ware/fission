@@ -7,7 +7,7 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use eframe::egui_wgpu::RenderState;
 use fission_kernel::{EdgeHint, Kernel, Mesh, EDGE_MATCH_TOLERANCE};
 use fission_model::{
-    interior_point, Axis, Document, EdgeRef, FaceRef, FeatureKind, FeatureStatus, HoleKind, History, Operation, OriginPlane, PatternKind, Sketch,
+    interior_point, Axis, Curve3, Document, EdgeRef, FaceRef, FeatureKind, FeatureStatus, HoleKind, History, Operation, OriginPlane, PatternKind, Sketch,
 };
 use fission_occt::{Occt, Solid};
 
@@ -691,7 +691,10 @@ impl FissionApp {
         let Some(feature) = self.editing.as_ref().and_then(|e| self.doc.features.get(e.index)) else {
             return Vec::new();
         };
-        let (FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. }) = &feature.kind else {
+        let (FeatureKind::Fillet { edges, .. }
+        | FeatureKind::Chamfer { edges, .. }
+        | FeatureKind::Sweep { path3d: Some(fission_model::Path3d::Edges(edges)), .. }) = &feature.kind
+        else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -716,6 +719,10 @@ impl FissionApp {
             return;
         }
         if self.place_hole(pick) {
+            return;
+        }
+        if self.pick_sweep_edge(pick) {
+            self.changed();
             return;
         }
         if self.editing_pick_feature() && !self.edit_preview && self.pick_into_feature(pick) {
@@ -745,6 +752,30 @@ impl FissionApp {
             return;
         }
         self.viewport.select(pick, toggle);
+    }
+
+    /// While a Sweep is open, clicking an edge of a body made before it adds
+    /// that edge to (or takes it out of) the path the sweep follows.
+    fn pick_sweep_edge(&mut self, pick: Pick) -> bool {
+        let Pick::Edge(e) = pick else { return false };
+        let Some(index) = self.editing.as_ref().map(|e| e.index) else { return false };
+        if !matches!(self.doc.features.get(index).map(|f| &f.kind), Some(FeatureKind::Sweep { .. })) {
+            return false;
+        }
+        let Some(new) = self.edge_ref(e.body, e.edge).filter(|r| r.body < index) else { return false };
+        let FeatureKind::Sweep { path3d, .. } = &mut self.doc.features[index].kind else { return false };
+        let mut edges = match path3d.take() {
+            Some(fission_model::Path3d::Edges(edges)) => edges,
+            _ => Vec::new(),
+        };
+        match edges.iter().position(|r| fission_kernel::dist(r.mid, new.mid) < EDGE_MATCH_TOLERANCE) {
+            Some(i) => {
+                edges.remove(i);
+            }
+            None => edges.push(new),
+        }
+        *path3d = (!edges.is_empty()).then_some(fission_model::Path3d::Edges(edges));
+        true
     }
 
     /// Faces and bodies a dialog collects by clicking (edges are handled in
@@ -889,12 +920,48 @@ impl FissionApp {
             offset,
             center,
             diameter: 20.0,
+            end_diameter: None,
             pitch: 5.0,
             turns: 5.0,
             section: 2.0,
             left_hand: false,
             operation,
         });
+    }
+
+    /// CONSTRUCT ▸ Helix: a coil's centerline at the origin, or standing on
+    /// the selected face, for sweeps to follow.
+    pub fn new_helix(&mut self) {
+        let (plane, offset, center, _) = self.primitive_placement();
+        self.create(FeatureKind::Curve {
+            curve: Curve3::Helix { plane, offset, center, diameter: 20.0, end_diameter: None, pitch: 5.0, turns: 5.0, left_hand: false },
+        });
+    }
+
+    /// CONSTRUCT ▸ Spline Through Points: through the picked places in the
+    /// order they were selected (an edge gives its nearer corner, a face
+    /// where it was clicked), or a starter curve to edit by coordinates.
+    pub fn new_spline(&mut self) {
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        for pick in &self.viewport.selection {
+            let at = match pick {
+                Pick::Face(hit) => Some(hit.point.as_dvec3()),
+                Pick::Edge(e) => self
+                    .bodies
+                    .get(e.body)
+                    .and_then(|b| b.mesh.edges.get(e.edge as usize))
+                    .and_then(|pts| ui::construct::nearest_end(pts, e.point.as_dvec3())),
+            };
+            if let Some(p) = at.map(|p| p.to_array()) {
+                if points.last().is_none_or(|q| fission_kernel::dist(*q, p) > 1e-6) {
+                    points.push(p);
+                }
+            }
+        }
+        if points.len() < 2 {
+            points = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 20.0], [20.0, 0.0, 40.0]];
+        }
+        self.create(FeatureKind::Curve { curve: Curve3::Spline { points, closed: false } });
     }
 
     /// MODIFY ▸ Delete (faces): heal the selected faces away.
@@ -1921,6 +1988,7 @@ impl eframe::App for FissionApp {
                 if !self.picking_sketch_plane {
                     ui::sketch::draw_construction_planes(self, ui);
                     ui::construct::draw_construction_axes(self, ui);
+                    ui::construct::draw_construction_curves(self, ui);
                     ui::construct::draw_construction_points(self, ui);
                 }
                 if self.picking_sketch_plane {

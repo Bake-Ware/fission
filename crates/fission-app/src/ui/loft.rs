@@ -75,7 +75,7 @@ impl FissionApp {
             }
         };
         let operation = self.operation_for_new();
-        self.create(FeatureKind::Sweep { profile, path, operation });
+        self.create(FeatureKind::Sweep { profile, path, path3d: None, operation });
     }
 
     /// While a loft or sweep dialog is open: its sketches with the points to
@@ -91,8 +91,10 @@ impl FissionApp {
                 }
                 Some((out, None))
             }
-            FeatureKind::Sweep { profile: Sketch::Profiles { sketch, points }, path, .. } => {
+            FeatureKind::Sweep { profile: Sketch::Profiles { sketch, points }, path, path3d, .. } => {
                 let mut out = vec![(*sketch, points.clone())];
+                // A path in space takes over from the sketch one.
+                let path = if path3d.is_some() { &None } else { path };
                 if let Some(p) = path {
                     if p.sketch != *sketch {
                         out.push((p.sketch, Vec::new()));
@@ -139,10 +141,11 @@ impl FissionApp {
                     None => sections.push(Section { sketch: sk, point }),
                 }
             }
-            FeatureKind::Sweep { profile: Sketch::Profiles { sketch, points }, path, .. } => {
+            FeatureKind::Sweep { profile: Sketch::Profiles { sketch, points }, path, path3d, .. } => {
                 // A path curve near the pointer wins; else a profile region.
                 if let Some(hit) = path_hit {
                     *path = Some(hit);
+                    *path3d = None;
                 } else if let Some((_, point, region, _)) = region_hit.filter(|h| h.0 == *sketch) {
                     match points.iter().position(|q| region.contains(*q)) {
                         Some(i) => {

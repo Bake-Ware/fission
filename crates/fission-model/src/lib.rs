@@ -6,12 +6,14 @@ use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, Plane
 pub use fission_sketch as sketch2d;
 use serde::{Deserialize, Serialize};
 
+pub mod curve;
 mod expr;
 mod params;
 mod history;
 pub mod thread;
 pub mod f3d;
 pub mod motion;
+pub use curve::{Curve3, Path3d};
 pub use expr::{evaluate, evaluate_with, names_in, Quantity};
 pub use params::{dim_key, Parameter};
 pub use history::History;
@@ -381,12 +383,15 @@ pub enum FeatureKind {
         left_hand: bool,
     },
     /// A spring around the normal through `center` of a plane: `diameter`
-    /// across the coil's centerline, round wire of `section` diameter.
+    /// across the coil's centerline, round wire of `section` diameter. With
+    /// an `end_diameter` the coil tapers evenly to that at its far end.
     Coil {
         plane: OriginPlane,
         offset: f64,
         center: [f64; 2],
         diameter: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_diameter: Option<f64>,
         pitch: f64,
         turns: f64,
         section: f64,
@@ -432,6 +437,9 @@ pub enum FeatureKind {
     Torus { plane: OriginPlane, offset: f64, center: [f64; 2], diameter: f64, section: f64, operation: Operation },
     /// A construction point. Makes no body.
     Point { pos: [f64; 3] },
+    /// A construction curve in space: a helix or a spline through points.
+    /// Makes no body; sweeps can follow it.
+    Curve { curve: Curve3 },
     /// A reference image on a plane (Fusion's Canvas), for tracing over.
     /// Makes no body. `crop` keeps that part of the image (left, top,
     /// right, bottom as fractions of its width and height), shown `size` mm
@@ -541,8 +549,16 @@ pub enum FeatureKind {
     },
     /// A solid through two or more sketch regions, in order.
     Loft { sections: Vec<Section>, operation: Operation },
-    /// A sketch profile swept along the chain of sketch curves through `path`.
-    Sweep { profile: Sketch, path: Option<PathRef>, operation: Operation },
+    /// A sketch profile swept along the chain of sketch curves through
+    /// `path`, or along `path3d` (a construction curve or body edges, which
+    /// needn't lie in a plane) when that is set.
+    Sweep {
+        profile: Sketch,
+        path: Option<PathRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path3d: Option<Path3d>,
+        operation: Operation,
+    },
 }
 
 /// How a joint moves its bodies.
@@ -790,6 +806,16 @@ impl Axis {
     }
 }
 
+impl Path3d {
+    /// Rewrite the feature indices this path refers to (see `Document::remap`).
+    fn remap(&mut self, map: &impl Fn(&mut usize)) {
+        match self {
+            Path3d::Curve(feature) => map(feature),
+            Path3d::Edges(edges) => edges.iter_mut().for_each(|e| map(&mut e.body)),
+        }
+    }
+}
+
 impl FeatureKind {
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -799,6 +825,7 @@ impl FeatureKind {
             FeatureKind::Plane { .. } => "Plane",
             FeatureKind::Axis { .. } => "Axis",
             FeatureKind::Point { .. } => "Point",
+            FeatureKind::Curve { curve } => curve.label(),
             FeatureKind::Canvas { .. } => "Canvas",
             FeatureKind::Unsupported { .. } => "Unsupported",
             FeatureKind::Sphere { .. } => "Sphere",
@@ -996,12 +1023,15 @@ impl Document {
                 FeatureKind::Split { body: Some(b), .. } => map(b),
                 FeatureKind::Thread { face, .. } => map(&mut face.body),
                 FeatureKind::Loft { sections, .. } => sections.iter_mut().for_each(|s| map(&mut s.sketch)),
-                FeatureKind::Sweep { profile, path, .. } => {
+                FeatureKind::Sweep { profile, path, path3d, .. } => {
                     if let Sketch::Profiles { sketch, .. } = profile {
                         map(sketch);
                     }
                     if let Some(p) = path {
                         map(&mut p.sketch);
+                    }
+                    if let Some(p) = path3d {
+                        p.remap(&map);
                     }
                 }
                 _ => {}
@@ -1021,6 +1051,29 @@ impl Document {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Construction curves that are applied and unsuppressed: (feature, curve).
+    pub fn construction_curves(&self) -> Vec<(usize, &Curve3)> {
+        self.features
+            .iter()
+            .enumerate()
+            .take(self.marker)
+            .filter(|(_, f)| !f.suppressed)
+            .filter_map(|(i, f)| match &f.kind {
+                FeatureKind::Curve { curve } => Some((i, curve)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The construction curve made by feature `curve`, for feature `user`
+    /// later in the timeline.
+    fn curve_for(&self, curve: usize, user: usize) -> Result<&Curve3, String> {
+        match self.features.get(curve) {
+            Some(Feature { kind: FeatureKind::Curve { curve: c }, suppressed: false, .. }) if curve < user => Ok(c),
+            _ => Err("the path's curve is missing, suppressed, or comes later in the timeline".into()),
+        }
     }
 
     /// Construction axes that are applied and unsuppressed: (feature, origin, dir).
@@ -1109,6 +1162,7 @@ impl Document {
                     | FeatureKind::Plane { .. }
                     | FeatureKind::Axis { .. }
                     | FeatureKind::Point { .. }
+                    | FeatureKind::Curve { .. }
                     | FeatureKind::Canvas { .. } => true,
                     // Rigid motions of the same body don't commute.
                     FeatureKind::Joint { .. } => joints
@@ -1322,6 +1376,10 @@ impl Document {
         }
         match &feature.kind {
             FeatureKind::Plane { .. } | FeatureKind::Axis { .. } | FeatureKind::Point { .. } | FeatureKind::Canvas { .. } => FeatureStatus::Ok,
+            FeatureKind::Curve { curve } => match curve.path() {
+                Ok(_) => FeatureStatus::Ok,
+                Err(e) => FeatureStatus::Error(e),
+            },
             FeatureKind::Unsupported { kind, note } => {
                 let why = if note.is_empty() { String::new() } else { format!(": {note}") };
                 FeatureStatus::Error(format!("Fusion's {kind} isn't replayed yet{why}"))
@@ -1334,7 +1392,7 @@ impl Document {
                 Some(Err(e)) => FeatureStatus::Error(e),
                 None => unreachable!(),
             },
-            _ => match apply(kernel, feature, bodies, sketches, tally, i) {
+            _ => match apply(kernel, self, bodies, sketches, tally, i) {
                 Ok(()) => FeatureStatus::Ok,
                 Err(message) => FeatureStatus::Error(message),
             },
@@ -1418,12 +1476,13 @@ type PartTally<'a> = (&'a mut [usize], &'a mut [Vec<(usize, usize)>]);
 
 fn apply<K: Kernel>(
     kernel: &K,
-    feature: &Feature,
+    doc: &Document,
     bodies: &mut Vec<Body<K::Solid>>,
     sketches: &[Option<SketchOutput>],
     (part_counts, part_faces): PartTally<'_>,
     index: usize,
 ) -> Result<(), String> {
+    let feature = &doc.features[index];
     let err = |e: fission_kernel::KernelError| e.to_string();
     let target = feature.target;
     match &feature.kind {
@@ -1509,14 +1568,12 @@ fn apply<K: Kernel>(
             let tool = kernel.loft(&profiles).map_err(err)?;
             combine(kernel, bodies, tool, *operation, target, index)
         }
-        FeatureKind::Sweep { profile, path, operation } => {
-            let path = path.ok_or("pick a path: click a sketch line or arc")?;
-            let out = sketches.get(path.sketch).and_then(Option::as_ref).ok_or("the path's sketch is missing")?;
-            let segs = out.path(path.curve)?;
+        FeatureKind::Sweep { profile, path, path3d, operation } => {
+            let path = resolve_path(kernel, doc, index, bodies, sketches, *path, path3d.as_ref())?;
             let tools = profile
                 .profiles(sketches)?
                 .iter()
-                .map(|p| kernel.sweep(p, &segs).map_err(err))
+                .map(|p| kernel.sweep(p, &path.segs, path.frame()).map_err(err))
                 .collect::<Result<Vec<_>, _>>()?;
             let tool = union_all(kernel, tools)?;
             combine(kernel, bodies, tool, *operation, target, index)
@@ -1544,6 +1601,7 @@ fn apply<K: Kernel>(
         | FeatureKind::Plane { .. }
         | FeatureKind::Axis { .. }
         | FeatureKind::Point { .. }
+        | FeatureKind::Curve { .. }
         | FeatureKind::Canvas { .. }
         | FeatureKind::Unsupported { .. } => {
             unreachable!("handled in regenerate")
@@ -1553,10 +1611,14 @@ fn apply<K: Kernel>(
             body.solid = kernel.thread(&body.solid, &face.hint(), *pitch, *left_hand).map_err(err)?;
             Ok(())
         }
-        FeatureKind::Coil { plane, offset, center, diameter, pitch, turns, section, left_hand, operation } => {
+        FeatureKind::Coil { plane, offset, center, diameter, end_diameter, pitch, turns, section, left_hand, operation } => {
             let p = plane.plane(*offset);
+            let end = end_diameter.unwrap_or(*diameter);
+            if end <= 0.0 {
+                return Err("the end diameter must be positive".into());
+            }
             let tool = kernel
-                .coil(p.to_world(*center), p.normal, p.x_dir, diameter / 2.0, *pitch, *turns, *left_hand, *section)
+                .coil(p.to_world(*center), p.normal, p.x_dir, diameter / 2.0, end / 2.0, *pitch, *turns, *left_hand, *section)
                 .map_err(err)?;
             combine(kernel, bodies, tool, *operation, target, index)
         }
@@ -1741,6 +1803,37 @@ fn revolve_about_normal<K: Kernel>(kernel: &K, plane: Plane, center: [f64; 2], o
     let side = [u[1] * n[2] - u[2] * n[1], u[2] * n[0] - u[0] * n[2], u[0] * n[1] - u[1] * n[0]];
     let profile = Profile::Region { plane: Plane { origin, normal: side, x_dir: u }, outer, holes: Vec::new() };
     kernel.revolve(&profile, origin, n, 360.0).map_err(|e| e.to_string())
+}
+
+/// The path a sweep or path pattern follows: `path3d` when set, else the
+/// chain of sketch curves through `path`.
+fn resolve_path<K: Kernel>(
+    kernel: &K,
+    doc: &Document,
+    index: usize,
+    bodies: &[Body<K::Solid>],
+    sketches: &[Option<SketchOutput>],
+    path: Option<PathRef>,
+    path3d: Option<&Path3d>,
+) -> Result<curve::Path, String> {
+    match path3d {
+        Some(Path3d::Curve(feature)) => doc.curve_for(*feature, index)?.path(),
+        Some(Path3d::Edges(edges)) => {
+            let runs = edges
+                .iter()
+                .map(|e| {
+                    let body = bodies.iter().find(|b| b.created_by == e.body).ok_or("the body a path edge was on no longer exists")?;
+                    kernel.edge_points(&body.solid, &e.hint()).map_err(|e| e.to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(curve::Path { segs: curve::chain_edges(runs)?, about: None })
+        }
+        None => {
+            let path = path.ok_or("pick a path: click a sketch line or arc, or choose a curve")?;
+            let out = sketches.get(path.sketch).and_then(Option::as_ref).ok_or("the path's sketch is missing")?;
+            Ok(curve::Path { segs: out.path(path.curve)?, about: None })
+        }
+    }
 }
 
 fn find_body<S>(bodies: &mut [Body<S>], owner: usize) -> Result<&mut Body<S>, String> {

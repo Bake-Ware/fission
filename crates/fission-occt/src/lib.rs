@@ -326,10 +326,17 @@ impl Kernel for Occt {
         validated("thread", Shape::from_ffi(shape)).map(Rc::new)
     }
 
-    fn coil(&self, o: Vec3, d: Vec3, x: Vec3, radius: f64, pitch: f64, turns: f64, left_hand: bool, section: f64) -> Result<Solid> {
-        let shape = shim::ffi::coil_shape(o[0], o[1], o[2], d[0], d[1], d[2], x[0], x[1], x[2], radius, pitch, turns, left_hand, section)
+    fn coil(&self, o: Vec3, d: Vec3, x: Vec3, radius: f64, end_radius: f64, pitch: f64, turns: f64, left_hand: bool, section: f64) -> Result<Solid> {
+        let shape = shim::ffi::coil_shape(o[0], o[1], o[2], d[0], d[1], d[2], x[0], x[1], x[2], radius, end_radius, pitch, turns, left_hand, section)
             .map_err(|e| op_err("coil", e.what().to_string()))?;
         validated("coil", Shape::from_ffi(shape)).map(Rc::new)
+    }
+
+    fn edge_points(&self, solid: &Solid, edge: &EdgeHint) -> Result<Vec<Vec3>> {
+        let picked = select_edges("edge", solid, &EdgeSelection::Near(vec![*edge]))?;
+        let edge = picked.first().ok_or_else(|| op_err("edge", "the edge no longer exists".into()))?;
+        let flat = shim::ffi::edge_points(Shape::from(edge).ffi()).map_err(|e| op_err("edge", e.what().to_string()))?;
+        Ok(flat.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect())
     }
 
     fn delete_faces(&self, solid: &Solid, faces: &[FaceHint]) -> Result<Solid> {
@@ -438,7 +445,7 @@ impl Kernel for Occt {
         validated("loft", Shape::from_ffi(shape)).map(Rc::new)
     }
 
-    fn sweep(&self, profile: &Profile, path: &[fission_kernel::Seg3]) -> Result<Solid> {
+    fn sweep(&self, profile: &Profile, path: &[fission_kernel::Seg3], frame: fission_kernel::SweepFrame) -> Result<Solid> {
         // Outer boundary first, then the holes, as plain wires.
         let mut wires = vec![Shape::from(profile_outer_wire(profile)?)];
         if let Profile::Region { plane, holes, .. } = profile {
@@ -447,8 +454,16 @@ impl Kernel for Occt {
             }
         }
         let wires = Shape::from(opencascade::primitives::Compound::from_shapes(wires.iter()));
-        let spine = Shape::from(path_wire(path)?);
-        let shape = shim::ffi::pipe_shape(wires.ffi(), spine.ffi()).map_err(|e| op_err("sweep", e.what().to_string()))?;
+        let spine = path_wire(path)?;
+        let (about, axis) = match frame {
+            fission_kernel::SweepFrame::Square => (false, [0.0, 0.0, 1.0]),
+            fission_kernel::SweepFrame::About(axis) => (true, axis),
+        };
+        if about && !positive(fission_kernel::dist(axis, [0.0; 3])) {
+            return Err(op_err("sweep", "the path's axis has no direction".into()));
+        }
+        let shape = shim::ffi::pipe_shape(wires.ffi(), spine.ffi(), about, axis[0], axis[1], axis[2])
+            .map_err(|e| op_err("sweep", e.what().to_string()))?;
         validated("sweep", Shape::from_ffi(shape)).map(Rc::new)
     }
 
@@ -563,24 +578,29 @@ fn profile_outer_wire(profile: &Profile) -> Result<Wire> {
 }
 
 /// A connected path as a wire.
-fn path_wire(path: &[fission_kernel::Seg3]) -> Result<Wire> {
+fn path_wire(path: &[fission_kernel::Seg3]) -> Result<Shape> {
     use fission_kernel::Seg3;
     if path.is_empty() {
         return Err(op_err("sweep", "the path is empty".into()));
     }
-    let edges: Vec<Edge> = path
+    let edges: Vec<Shape> = path
         .iter()
-        .map(|s| match *s {
+        .map(|s| match s {
             Seg3::Line(a, b) => {
-                if fission_kernel::dist(a, b) < 1e-9 {
+                if fission_kernel::dist(*a, *b) < 1e-9 {
                     return Err(op_err("sweep", "zero-length line in the path".into()));
                 }
-                Ok(Edge::segment(v(a), v(b)))
+                Ok(Shape::from(Edge::segment(v(*a), v(*b))))
             }
-            Seg3::Arc { start, mid, end } => Ok(Edge::arc(v(start), v(mid), v(end))),
+            Seg3::Arc { start, mid, end } => Ok(Shape::from(Edge::arc(v(*start), v(*mid), v(*end)))),
+            Seg3::Spline(points) => {
+                let flat: Vec<f64> = points.iter().flatten().copied().collect();
+                shim::ffi::spline_edge(&flat).map(Shape::from_ffi).map_err(|e| op_err("sweep", e.what().to_string()))
+            }
         })
         .collect::<Result<_>>()?;
-    Ok(Wire::from_edges(edges.iter()))
+    let edges = Shape::from(opencascade::primitives::Compound::from_shapes(edges.iter()));
+    shim::ffi::wire_from_edges(edges.ffi()).map(Shape::from_ffi).map_err(|e| op_err("sweep", e.what().to_string()))
 }
 
 fn profile_face(profile: &Profile) -> Result<Face> {

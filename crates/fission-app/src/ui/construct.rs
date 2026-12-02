@@ -176,6 +176,37 @@ pub fn draw_construction_points(app: &FissionApp, ui: &egui::Ui) {
     }
 }
 
+/// Construction curves (helices, splines) in orange with their names. The
+/// one a dialog is editing, or a sweep is following, is drawn heavier, and a
+/// spline being edited shows its numbered points.
+pub fn draw_construction_curves(app: &FissionApp, ui: &egui::Ui) {
+    let painter = ui.painter_at(app.viewport.rect);
+    let orange = Color32::from_rgb(210, 140, 50);
+    let edited = app.editing.as_ref().map(|e| e.index);
+    let followed = edited.and_then(|i| match &app.doc.features.get(i)?.kind {
+        fission_model::FeatureKind::Sweep { path3d: Some(fission_model::Path3d::Curve(c)), .. } => Some(*c),
+        _ => None,
+    });
+    for (i, curve) in app.doc.construction_curves() {
+        let pts: Vec<egui::Pos2> =
+            curve.polyline().into_iter().filter_map(|p| app.viewport.to_screen(DVec3::from_array(p).as_vec3())).collect();
+        let strong = edited == Some(i) || followed == Some(i);
+        let stroke = if strong { Stroke::new(3.0, theme::accent()) } else { Stroke::new(1.5, orange) };
+        if let Some(first) = pts.first().copied() {
+            painter.text(first + egui::vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, &app.doc.features[i].name, egui::FontId::proportional(12.0), theme::text());
+        }
+        painter.line(pts, stroke);
+        if let (true, fission_model::Curve3::Spline { points, .. }) = (edited == Some(i), curve) {
+            for (k, p) in points.iter().enumerate() {
+                if let Some(at) = app.viewport.to_screen(DVec3::from_array(*p).as_vec3()) {
+                    painter.circle(at, 4.0, orange, Stroke::new(1.0, Color32::WHITE));
+                    painter.text(at + egui::vec2(6.0, 4.0), egui::Align2::LEFT_TOP, (k + 1).to_string(), egui::FontId::proportional(11.0), theme::text());
+                }
+            }
+        }
+    }
+}
+
 /// Construction axes, dashed orange with their names, as Fusion draws them.
 pub fn draw_construction_axes(app: &FissionApp, ui: &egui::Ui) {
     let painter = ui.painter_at(app.viewport.rect);
