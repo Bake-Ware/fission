@@ -394,6 +394,11 @@ impl ViewportRenderer {
         self.grid = line_geometry(device, &grid_lines(plane, spacing, half_cells));
     }
 
+    /// Draw no grid (for stills).
+    pub fn hide_grid(&mut self) {
+        self.grid = None;
+    }
+
     /// Upload the bodies' meshes. Call when the document regenerates or a
     /// joint moves bodies.
     pub fn set_meshes<'a>(

@@ -34,7 +34,7 @@ Desktop CAD was designed for a person with a mouse. Agents now write code, run t
 | | Traditional CAD | **Fission** |
 |---|---|---|
 | **Design file** | Opaque binary blob | **Readable [RON](https://github.com/ron-rs/ron) text**: a list of features and parameters that an agent can diff, write and review in a PR |
-| **Automation** | A scripting API bolted onto the GUI | **Headless CLI**: `fission-app export design.f3d out.stl` replays the whole timeline without a window |
+| **Automation** | A scripting API bolted onto the GUI | **Headless CLI**: `fission-app export design.f3d out.stl` replays the whole timeline without a window, and `fission-app render design.fission out.png` takes its picture |
 | **UI state** | Click to get there | **Scriptable states**: `FISSION_DEMO="edit:3,preview"` boots the app into any dialog for screenshot tests |
 | **Motion checks** | Drag it in the GUI and look | **`fission-app interfere`** sweeps a joint and gives the exact overlap in mm³ at every step (exit 3 on a collision). **`fission-app animate`** renders the sweep to a GIF or MP4 without a window |
 | **Kernel crashes** | Take the app down | **Crash-isolated worker**: the geometry kernel runs in its own process. If it dies, Fission bisects the timeline and marks the one bad feature red |
@@ -102,6 +102,19 @@ fission-app export design.f3d         out/design.3mf    # replays the .f3d timel
 ```
 
 Exit codes are `0` for OK, `1` for failure, and `3` when the file exported but some features had errors. The errors are listed on stderr, so an agent can tell which feature broke. Warnings (a Join that touched nothing and so made a new body) are listed there too, as `fission: warning: …`, without changing the exit code.
+
+A still image comes out the same way, with no window, through the renderer the viewport uses:
+
+```sh
+fission-app render part.fission out/part.png --size 1600x1000                 # home view, whole model framed
+fission-app render part.fission out/front.png --view front --dark --no-grid
+fission-app render part.fission out/detail.png --azimuth -35 --elevation 20 --zoom 1.5
+fission-app render part.fission out/corner.png --box 0,0,40,30,30,60          # frame just this box (mm)
+```
+
+- `--view` takes `home`, `front`, `back`, `top`, `bottom`, `left`, `right`. `--azimuth` and `--elevation` replace its angles: azimuth is degrees round +Z from +X to where the eye sits (front is -90, right is 0, home is -60), elevation is degrees above the XY plane.
+- The camera frames every body. `--box x0,y0,z0,x1,y1,z1` frames that box instead, `--zoom 2` moves in to twice the size, `--target x,y,z` looks at a point, and `--distance` (mm) and `--fov` (degrees) set the eye directly.
+- Bodies keep their appearance colours, however many there are. Exit codes and the error and warning lists are the same as `export`.
 
 Joints can be swept without a window, too:
 

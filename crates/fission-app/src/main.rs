@@ -4,6 +4,7 @@ mod export;
 mod gizmo;
 mod motion;
 mod png;
+mod render;
 mod ui;
 mod viewport;
 mod worker;
@@ -26,6 +27,12 @@ usage:
                       [--to B] [--frames N] [--pingpong] [--view home|front|top|right|...]
                       [--size WxH] [--fps N] [--dark]
                                         render a joint sweep headless (gif/mp4 need ffmpeg)
+  fission-app render <design> <out.png> [--size WxH] [--view home|front|back|top|bottom|
+                     right|left] [--azimuth DEG] [--elevation DEG] [--zoom F]
+                     [--box x0,y0,z0,x1,y1,z1] [--target x,y,z] [--distance MM]
+                     [--fov DEG] [--dark] [--no-grid]
+                                        render one still headless; frames the whole
+                                        model unless a box is given
   fission-app install-desktop           add a launcher + icon to ~/.local/share";
 
 fn main() -> ExitCode {
@@ -39,6 +46,7 @@ fn main() -> ExitCode {
         },
         Some("interfere") => interfere_cli(&args[1..]),
         Some("animate") => animate_cli(&args[1..]),
+        Some("render") => render_cli(&args[1..]),
         Some("install-desktop") => install_desktop(),
         Some("kernel-worker") => worker::run_worker(args.get(1).map_or("", String::as_str)),
         Some("-h" | "--help") => {
@@ -196,6 +204,79 @@ impl Flags {
     }
 }
 
+impl Flags {
+    /// `--size WxH`, in pixels.
+    fn size(&self, default: [u32; 2]) -> Result<[u32; 2], String> {
+        let Some(s) = self.values.get("size") else { return Ok(default) };
+        let (w, h) = s.split_once(['x', 'X']).ok_or("--size is WxH, e.g. 960x640")?;
+        let size: [u32; 2] = [w.parse().map_err(|_| "--size width")?, h.parse().map_err(|_| "--size height")?];
+        if size.contains(&0) {
+            return Err("--size can't be zero".into());
+        }
+        Ok(size)
+    }
+    /// `--view NAME`, home when not given.
+    fn view(&self) -> Result<viewport::StandardView, String> {
+        match self.values.get("view") {
+            Some(v) => viewport::StandardView::parse(v).ok_or(format!("unknown view '{v}'")),
+            None => Ok(viewport::StandardView::Home),
+        }
+    }
+    /// `--name a,b,c`: exactly N numbers.
+    fn list<const N: usize>(&self, name: &str) -> Result<Option<[f32; N]>, String> {
+        let Some(text) = self.values.get(name) else { return Ok(None) };
+        let numbers: Vec<f32> = text
+            .split(',')
+            .map(|n| n.trim().parse().map_err(|_| format!("--{name}: '{n}' isn't a number")))
+            .collect::<Result<_, _>>()?;
+        numbers.try_into().map(Some).map_err(|_| format!("--{name} takes {N} numbers separated by commas"))
+    }
+}
+
+fn render_cli(args: &[String]) -> ExitCode {
+    let run = || -> Result<ExitCode, String> {
+        // The image may follow the design, as in `export`, or come as --out.
+        let mut args = args.to_vec();
+        let positional = (args.len() > 1 && !args[0].starts_with("--") && !args[1].starts_with("--")).then(|| args.remove(1));
+        let f = flags(&args, &["dark", "no-grid"])?;
+        let design = f.design.clone().ok_or("render needs a design")?;
+        let out = positional.or_else(|| f.values.get("out").cloned()).ok_or("render needs an image to write, e.g. out.png")?;
+        if !out.to_ascii_lowercase().ends_with(".png") {
+            return Err(format!("'{out}': render writes PNG images"));
+        }
+        let frame = f.list::<6>("box")?.map(|b| {
+            let (a, b) = ([b[0], b[1], b[2]], [b[3], b[4], b[5]]);
+            (std::array::from_fn(|k| a[k].min(b[k])), std::array::from_fn(|k| a[k].max(b[k])))
+        });
+        let zoom: f32 = f.num("zoom")?.unwrap_or(1.0);
+        if zoom <= 0.0 {
+            return Err("--zoom must be more than zero".into());
+        }
+        let opts = render::Options {
+            view: render::View {
+                standard: f.view()?,
+                azimuth: f.num("azimuth")?,
+                elevation: f.num("elevation")?,
+                frame,
+                target: f.list::<3>("target")?,
+                zoom,
+                distance: f.num("distance")?,
+                fov: f.num("fov")?,
+            },
+            size: f.size([1280, 800])?,
+            dark: f.on("dark"),
+            grid: !f.on("no-grid"),
+            out: PathBuf::from(out),
+        };
+        let mut kernel = worker::Kernel::new();
+        let doc = load_design(&design, &mut kernel)?;
+        let (summary, failed) = render::run(&doc, &mut kernel, &opts)?;
+        println!("{summary}");
+        Ok(if failed { ExitCode::from(3) } else { ExitCode::SUCCESS })
+    };
+    run().unwrap_or_else(fail)
+}
+
 fn fail(message: impl std::fmt::Display) -> ExitCode {
     eprintln!("fission: {message}");
     ExitCode::FAILURE
@@ -261,17 +342,7 @@ fn animate_cli(args: &[String]) -> ExitCode {
         let f = flags(args, &["pingpong", "dark"])?;
         let design = f.design.clone().ok_or("animate needs a design")?;
         let out = f.values.get("out").ok_or("animate needs --out <dir|file.gif|file.mp4>")?;
-        let size = match f.values.get("size") {
-            Some(s) => {
-                let (w, h) = s.split_once(['x', 'X']).ok_or("--size is WxH, e.g. 960x640")?;
-                [w.parse().map_err(|_| "--size width")?, h.parse().map_err(|_| "--size height")?]
-            }
-            None => [960, 640],
-        };
-        let view = match f.values.get("view") {
-            Some(v) => viewport::StandardView::parse(v).ok_or(format!("unknown view '{v}'"))?,
-            None => viewport::StandardView::Home,
-        };
+        let (size, view) = (f.size([960, 640])?, f.view()?);
         let opts = animate::Options {
             joint: f.str("joint").into(),
             from: f.num("from")?,

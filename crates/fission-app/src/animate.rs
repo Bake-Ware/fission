@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eframe::wgpu;
 use fission_model::{motion, Document, Rigid};
 use glam::Vec3;
 
 use crate::motion::moved_mesh;
+use crate::render::{body_colors, box_corners, gpu};
 use crate::viewport::{Camera, Frame, StandardView, ViewportRenderer};
 use crate::worker;
 
@@ -25,17 +25,6 @@ pub struct Options {
     pub dark: bool,
     /// A directory (PNG frames), or a .gif / .mp4 (needs ffmpeg).
     pub out: PathBuf,
-}
-
-/// A GPU device with no window.
-fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .map_err(|e| format!("no GPU adapter for headless rendering: {e}"))?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("can't open the GPU: {e}"))
 }
 
 pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Result<String, String> {
@@ -76,8 +65,7 @@ pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Resul
     crate::ui::theme::use_dark(opts.dark);
     let (device, queue) = gpu()?;
     let mut renderer = ViewportRenderer::new(&device);
-    let colors: Vec<[f32; 4]> =
-        regen.bodies.iter().map(|b| crate::viewport::appearance(doc.features.get(b.created_by).and_then(|f| f.color))).collect();
+    let colors = body_colors(doc, &regen.bodies);
 
     let video = matches!(extension(&opts.out).as_str(), "gif" | "mp4" | "webm");
     let frames_dir = if video { opts.out.with_extension("frames") } else { opts.out.clone() };
@@ -116,22 +104,6 @@ pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Resul
 
 fn extension(p: &Path) -> String {
     p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
-}
-
-/// The 8 corners of a point cloud's box.
-fn box_corners(points: &[[f32; 3]]) -> Vec<[f32; 3]> {
-    if points.is_empty() {
-        return Vec::new();
-    }
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    for p in points {
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    }
-    (0..8).map(|i| std::array::from_fn(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] })).collect()
 }
 
 fn encode_video(frames: &Path, out: &Path, fps: u32) -> Result<(), String> {
