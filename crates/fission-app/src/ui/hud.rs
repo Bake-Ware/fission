@@ -4,7 +4,6 @@
 //! sketching it sets the length, diameter, or size of what's being drawn.
 
 use eframe::egui::{self, RichText};
-use fission_model::names_in;
 
 use super::sketch::Tool;
 use super::theme;
@@ -60,21 +59,12 @@ fn commit(app: &mut FissionApp, text: &str) -> Result<(), String> {
         return super::sketch::apply_typed(app, text);
     }
     let index = app.editing.as_ref().ok_or("no command is active")?.index;
-    let quantity = {
+    let key = {
         let kind = &mut app.doc.features.get_mut(index).ok_or("no command is active")?.kind;
-        kind.primary_value().ok_or("this command has no typed value")?.2
+        kind.primary_value().ok_or("this command has no typed value")?.0
     };
-    // Parameters are allowed: `width / 2`.
-    let value = app.doc.evaluate(text, quantity)?;
-    let feature = &mut app.doc.features[index];
-    let (key, _, _, field) = feature.kind.primary_value().unwrap();
-    *field = value;
-    // Keep the expression if it names parameters, so the value follows them.
-    if names_in(text).is_empty() {
-        feature.exprs.remove(key);
-    } else {
-        feature.exprs.insert(key.to_string(), text.trim().to_string());
-    }
+    // Parameters are allowed (`width / 2`): the value then follows them.
+    app.doc.set_value(index, key, text)?;
     app.changed();
     // Enter accepts the command, like Fusion.
     app.finish_edit(true);

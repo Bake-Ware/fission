@@ -387,8 +387,18 @@ Commands (hotkeys follow Fusion):
 - **Parameters** (MODIFY ▸ Change Parameters): named values like
   `width = 40 mm`, `wall = width / 20` (any order, cycles reported). Use a
   name in any value box (`width / 4` while extruding) or sketch dimension;
-  the value then follows the parameter (shown as `fx:`). Typing a plain
-  number or dragging the field unlinks it.
+  the value then follows the parameter. Typing a plain number or dragging
+  the field unlinks it. Every feature dialog ends with **fx Expressions**:
+  one box for each value an expression can drive, showing the expression it
+  follows. That covers sizes, distances and angles, Pattern counts
+  (`strands`, `strands * 2`; a count rounds to a whole number), where a
+  Sphere, Torus, Coil, Helix or construction Point sits, the size and place
+  of a rectangle or circle drawn by Extrude/Revolve/Sweep, and the
+  dimensions and plane offsets of the sketches a feature is built from, so a
+  Loft's sections are sized from its own dialog. Expressions take `+ - * /
+  ^`, `pi`, and `sin cos tan asin acos atan sqrt abs floor ceil round min
+  max` (angles in degrees; separate arguments with `;`, as in
+  `max(wall; 2 mm)`).
 - **EXPORT**: STL (visible bodies merged into one mesh), 3MF (for slicers:
   millimetres, one object per body), OBJ, STEP (exact B-rep).
 - **File ▸ Import STEP / F3D…** adds a STEP file or a Fusion 360 `.f3d` as a

@@ -1,6 +1,11 @@
-//! Typed values: numbers with units and simple arithmetic, like Fusion's
-//! value boxes (`10+5`, `1 in`, `3*2.5mm`, `(20-4)/2`). Lengths come out in
-//! mm, angles in degrees.
+//! Typed values: numbers with units and arithmetic, like Fusion's value
+//! boxes (`10+5`, `1 in`, `3*2.5mm`, `(20-4)/2`, `2^3`, `40 * tan(30 deg)`,
+//! `pi * d`). Lengths come out in mm, angles in degrees.
+//!
+//! Functions: `sin cos tan` take an angle (degrees unless `rad` is given),
+//! `asin acos atan` give one in degrees, and `sqrt abs floor ceil round min
+//! max` work on plain values (`max(a; b)`: values are separated by `;`,
+//! since a comma is a decimal point). `pi` is the constant.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Quantity {
@@ -60,8 +65,18 @@ pub fn names_in(text: &str) -> Vec<String> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            if !after_value {
+            // Not functions (a name before a bracket) or constants.
+            let mut next = i;
+            while next < b.len() && b[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            let call = b.get(next) == Some(&b'(') && function(&text[start..i]).is_some();
+            if !after_value && !call && !text[start..i].eq_ignore_ascii_case("pi") {
                 out.push(text[start..i].to_string());
+            }
+            if call {
+                after_value = false;
+                continue;
             }
             after_value = true;
             continue;
@@ -119,6 +134,43 @@ impl Parser<'_> {
                 self.i += 1;
                 self.factor()
             }
+            _ => {
+                let base = self.primary()?;
+                if self.peek() == Some(b'^') {
+                    self.i += 1;
+                    // Binds tighter than a sign in front, and groups to the right.
+                    return Ok(base.powf(self.factor()?));
+                }
+                Ok(base)
+            }
+        }
+    }
+
+    /// The arguments of a function call, after its opening bracket, each
+    /// read as `quantity`.
+    fn arguments(&mut self, quantity: Quantity) -> Result<Vec<f64>, String> {
+        let outer = std::mem::replace(&mut self.quantity, quantity);
+        let mut args = Vec::new();
+        loop {
+            args.push(self.expr()?);
+            match self.peek() {
+                Some(b';') => self.i += 1,
+                Some(b')') => {
+                    self.i += 1;
+                    break;
+                }
+                _ => {
+                    self.quantity = outer;
+                    return Err("missing ')'".into());
+                }
+            }
+        }
+        self.quantity = outer;
+        Ok(args)
+    }
+
+    fn primary(&mut self) -> Result<f64, String> {
+        match self.peek() {
             Some(b'(') => {
                 self.i += 1;
                 let v = self.expr()?;
@@ -145,6 +197,18 @@ impl Parser<'_> {
                     self.i += 1;
                 }
                 let name = std::str::from_utf8(&self.s[start..self.i]).unwrap();
+                if let (Some(f), Some(b'(')) = (function(name), self.peek()) {
+                    self.i += 1;
+                    let args = self.arguments(f.takes.unwrap_or(self.quantity))?;
+                    if args.len() < f.min_args || (args.len() > f.min_args && !f.variadic) {
+                        return Err(format!("{name}() takes {}{} value{}", if f.variadic { "at least " } else { "" }, f.min_args, if f.min_args == 1 { "" } else { "s" }));
+                    }
+                    let v = (f.apply)(&args);
+                    return if v.is_finite() { Ok(v) } else { Err(format!("{name}() has no value there")) };
+                }
+                if name.eq_ignore_ascii_case("pi") {
+                    return Ok(std::f64::consts::PI);
+                }
                 (self.lookup)(name).ok_or_else(|| format!("no parameter named '{name}'"))
             }
             Some(c) => Err(format!("unexpected '{}'", c as char)),
@@ -176,6 +240,36 @@ impl Parser<'_> {
             "rad" if self.quantity == Quantity::Angle => Ok(180.0 / std::f64::consts::PI),
             other => Err(format!("unknown unit '{other}'")),
         }
+    }
+}
+
+/// A function usable in expressions.
+struct Function {
+    /// What its arguments are read as (None: whatever the value is).
+    takes: Option<Quantity>,
+    min_args: usize,
+    variadic: bool,
+    apply: fn(&[f64]) -> f64,
+}
+
+fn function(name: &str) -> Option<Function> {
+    let f = |takes, min_args, variadic, apply| Some(Function { takes, min_args, variadic, apply });
+    // Angles are in degrees on the way in and out.
+    match name.to_ascii_lowercase().as_str() {
+        "sin" => f(Some(Quantity::Angle), 1, false, |a| a[0].to_radians().sin()),
+        "cos" => f(Some(Quantity::Angle), 1, false, |a| a[0].to_radians().cos()),
+        "tan" => f(Some(Quantity::Angle), 1, false, |a| a[0].to_radians().tan()),
+        "asin" => f(Some(Quantity::Count), 1, false, |a| a[0].asin().to_degrees()),
+        "acos" => f(Some(Quantity::Count), 1, false, |a| a[0].acos().to_degrees()),
+        "atan" => f(Some(Quantity::Count), 1, false, |a| a[0].atan().to_degrees()),
+        "sqrt" => f(None, 1, false, |a| a[0].sqrt()),
+        "abs" => f(None, 1, false, |a| a[0].abs()),
+        "floor" => f(None, 1, false, |a| a[0].floor()),
+        "ceil" => f(None, 1, false, |a| a[0].ceil()),
+        "round" => f(None, 1, false, |a| a[0].round()),
+        "min" => f(None, 1, true, |a| a.iter().copied().fold(f64::INFINITY, f64::min)),
+        "max" => f(None, 1, true, |a| a.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+        _ => None,
     }
 }
 
@@ -214,6 +308,32 @@ mod tests {
         assert!(evaluate_with("depth", Quantity::Length, &lookup).unwrap_err().contains("depth"));
         assert_eq!(names_in("width/2 - wall + 3 mm"), vec!["width", "wall"]);
         assert!(names_in("25 mm").is_empty());
+    }
+
+    #[test]
+    fn functions_powers_and_pi() {
+        let lookup = |n: &str| match n {
+            "helix" => Some(40.0),
+            "d" => Some(10.0),
+            _ => None,
+        };
+        let count = |s: &str| evaluate_with(s, Quantity::Count, &lookup).unwrap();
+        assert!((count("tan(45)") - 1.0).abs() < 1e-12);
+        assert!((count("sin(30 deg) + cos(3.14159265358979 rad)") + 0.5).abs() < 1e-12);
+        assert!((count("250 * tan(helix) / (pi * 80)") - 0.8346).abs() < 1e-4);
+        assert!((evaluate("atan(1)", Quantity::Angle).unwrap() - 45.0).abs() < 1e-12);
+        assert_eq!(count("2^3^2"), 512.0);
+        assert_eq!(count("-2^2"), -4.0);
+        assert_eq!(count("floor(7/2) + ceil(0.2) + round(2.5) + abs(-1)"), 8.0);
+        assert_eq!(evaluate_with("max(d; 4 mm; 1 in) - min(d; 4)", Quantity::Length, &lookup).unwrap(), 21.4);
+        assert_eq!(evaluate("sqrt(3^2 + 4^2) + 1 mm", Quantity::Length).unwrap(), 6.0);
+        // Functions and pi aren't parameter names; a parameter still can be
+        // called the same as a function when it isn't followed by a bracket.
+        assert_eq!(names_in("d * tan(helix) / pi + max(d; 2)"), vec!["d", "helix", "d"]);
+        assert_eq!(names_in("min + 1"), vec!["min"]);
+        assert!(evaluate("sqrt(-1)", Quantity::Count).is_err());
+        assert!(evaluate("sin(1; 2)", Quantity::Count).is_err());
+        assert!(evaluate("max(1; 2", Quantity::Count).is_err());
     }
 
     #[test]

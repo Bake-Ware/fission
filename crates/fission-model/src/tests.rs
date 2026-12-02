@@ -1017,3 +1017,132 @@ fn helix_and_spline_geometry() {
     let (mid, tangent) = samples.at(samples.length() / 2.0);
     assert!(fission_kernel::dist(mid, [0.0, 5.0, 0.0]) < 1e-3 && fission_kernel::dist(tangent, [-1.0, 0.0, 0.0]) < 1e-3, "{mid:?} {tangent:?}");
 }
+
+fn count_param(name: &str, expression: &str) -> Parameter {
+    Parameter { quantity: crate::Quantity::Count, ..param(name, expression) }
+}
+
+#[test]
+fn parameters_drive_pattern_counts() {
+    let mut doc = two_boxes();
+    doc.parameters = vec![count_param("strands", "24"), param("pitch", "6 mm")];
+    let ring = doc.push(FeatureKind::Pattern { bodies: vec![], pattern: PatternKind::Circular { axis: Axis::Z, count: 2, degrees: 360.0 }, join: false });
+    let grid = doc.push(FeatureKind::Pattern {
+        bodies: vec![],
+        pattern: PatternKind::Rectangular { dir: Axis::X, count: 2, spacing: 1.0, second: Some((Axis::Y, 2, 1.0)) },
+        join: false,
+    });
+    doc.set_value(ring, "count", "strands * 2").unwrap();
+    doc.set_value(grid, "count", "strands / 8").unwrap();
+    doc.set_value(grid, "count2", "4").unwrap();
+    doc.set_value(grid, "spacing", "pitch").unwrap();
+    let counts = |doc: &Document| match (&doc.features[ring].kind, &doc.features[grid].kind) {
+        (
+            FeatureKind::Pattern { pattern: PatternKind::Circular { count, .. }, .. },
+            FeatureKind::Pattern { pattern: PatternKind::Rectangular { count: a, second: Some((_, b, _)), spacing, .. }, .. },
+        ) => (*count, *a, *b, *spacing),
+        _ => unreachable!(),
+    };
+    assert_eq!(counts(&doc), (48, 3, 4, 6.0));
+    assert_eq!(doc.features[grid].exprs.len(), 2, "a plain number isn't kept as an expression");
+    // The copies follow: 47 round the ring.
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[regen.bodies.len() - 2].solid.matches("R").count(), 47);
+
+    // Change the parameter and everything follows; a count rounds to a whole number.
+    doc.parameters[0].expression = "30".into();
+    assert!(doc.apply_expressions().is_empty());
+    assert_eq!(counts(&doc), (60, 4, 4, 6.0));
+    // A count can't go negative, and unknown values are refused.
+    assert!(doc.set_value(ring, "count", "strands - 40").is_err());
+    assert!(doc.set_value(ring, "width", "3").is_err());
+    doc.parameters[0].expression = "-30".into();
+    assert_eq!(doc.apply_expressions().len(), 2, "both patterns report the bad count");
+
+    // Typing still goes to a pattern's spacing or angle.
+    assert_eq!(doc.features[ring].kind.primary_value().unwrap().0, "degrees");
+    assert_eq!(doc.features[grid].kind.primary_value().unwrap().0, "spacing");
+}
+
+#[test]
+fn parameters_drive_placements_and_drawn_profiles() {
+    let mut doc = Document { parameters: vec![param("r", "30 mm"), param("z", "12 mm")], ..Default::default() };
+    let ball = doc.push(FeatureKind::Sphere { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], diameter: 2.0, operation: Operation::NewBody });
+    let post = doc.push(FeatureKind::Extrude {
+        sketch: Sketch::Circle { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], radius: 1.0 },
+        distance: 5.0,
+        symmetric: false,
+        operation: Operation::NewBody,
+    });
+    let point = doc.push(FeatureKind::Point { pos: [0.0; 3] });
+    doc.set_value(ball, "center_x", "r * cos(60)").unwrap();
+    doc.set_value(ball, "center_y", "r * sin(60)").unwrap();
+    doc.set_value(ball, "offset", "z").unwrap();
+    doc.set_value(post, "profile_radius", "r / 10").unwrap();
+    doc.set_value(post, "profile_offset", "z * 2").unwrap();
+    doc.set_value(point, "z", "z + 1").unwrap();
+    let FeatureKind::Sphere { center, offset, .. } = doc.features[ball].kind else { unreachable!() };
+    assert!((center[0] - 15.0).abs() < 1e-9 && (center[1] - 30.0 * 0.75f64.sqrt()).abs() < 1e-9 && offset == 12.0);
+    assert_eq!(doc.regenerate(&Fake).bodies[1].solid, "extrude(5@24)");
+    assert_eq!(doc.construction_points(), vec![(point, [0.0, 0.0, 13.0])]);
+    // What a dialog lists: each value with the expression it follows.
+    let listed = doc.driven_values(post);
+    let radius = listed.iter().find(|d| d.key == "profile_radius").unwrap();
+    assert_eq!((radius.value, radius.expr.as_deref()), (3.0, Some("r / 10")));
+    assert!(listed.iter().any(|d| d.key == "distance" && d.expr.is_none()));
+}
+
+#[test]
+fn parameters_drive_loft_sections() {
+    // Two circles, each with a diameter dimension and its center placed by
+    // a distance from the origin; the upper sketch's height is a value too.
+    let circle = |d: f64, x: f64| {
+        let mut sk = sketch2d::Sketch::default();
+        let origin = sk.add_point([0.0, 0.0]);
+        sk.constraints.push(sketch2d::Constraint::Fixed(origin));
+        let c = sk.add_circle([x, 0.0], d / 2.0);
+        let sketch2d::Curve::Circle { center, .. } = sk.curves[c] else { unreachable!() };
+        sk.constraints.push(sketch2d::Constraint::Radius(c, d / 2.0));
+        sk.constraints.push(sketch2d::Constraint::HorizontalDistance(origin, center, x));
+        sk.constraints.push(sketch2d::Constraint::VerticalDistance(origin, center, 0.0));
+        sk
+    };
+    let mut doc = Document { parameters: vec![param("wrist", "60 mm"), param("elbow", "95 mm"), param("length", "250 mm")], ..Default::default() };
+    let a = doc.push(FeatureKind::Sketch { plane: OriginPlane::XY, offset: 0.0, sketch: circle(10.0, 0.0) });
+    let b = doc.push(FeatureKind::Sketch { plane: OriginPlane::XY, offset: 20.0, sketch: circle(10.0, 0.0) });
+    let loft = doc.push(FeatureKind::Loft {
+        sections: vec![Section { sketch: a, point: [0.0, 0.0] }, Section { sketch: b, point: [0.0, 0.0] }],
+        operation: Operation::NewBody,
+    });
+    // The sections' dimensions, as the loft's dialog lists them.
+    let dims = doc.driven_values(b);
+    let diameter = dims.iter().find(|d| d.label.starts_with("Diameter")).unwrap().key.clone();
+    let across = dims.iter().find(|d| d.label.starts_with("Horizontal distance")).unwrap().key.clone();
+    assert_eq!(dims.iter().find(|d| d.key == diameter).unwrap().value, 10.0, "shown as a diameter");
+    doc.set_value(a, &diameter, "wrist").unwrap();
+    doc.set_value(b, &diameter, "elbow").unwrap();
+    doc.set_value(b, "offset", "length").unwrap();
+    // Slide the upper section well off the point it was picked at.
+    doc.set_value(b, &across, "elbow * 2").unwrap();
+
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.status[loft], FeatureStatus::Ok, "the lone region is still the section");
+    assert_eq!(regen.bodies[0].solid, "loft(0,250)");
+    let radius = |sk: usize| match &regen.sketches[sk].as_ref().unwrap().regions[0].outer.segments[0] {
+        sketch2d::Segment::Circle { center, radius } => (center[0], *radius),
+        other => panic!("{other:?}"),
+    };
+    let ((ax, ar), (bx, br)) = (radius(a), radius(b));
+    assert!((ar - 30.0).abs() < 1e-6 && (br - 47.5).abs() < 1e-6 && ax.abs() < 1e-6 && (bx - 190.0).abs() < 1e-6, "{ar} {br} {ax} {bx}");
+
+    // The parameters now drive the loft.
+    doc.parameters[1].expression = "120 mm".into();
+    doc.parameters[2].expression = "300 mm".into();
+    assert!(doc.apply_expressions().is_empty());
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[0].solid, "loft(0,300)");
+    let sketch2d::Segment::Circle { radius: r, .. } = regen.sketches[b].as_ref().unwrap().regions[0].outer.segments[0] else { unreachable!() };
+    assert!((r - 60.0).abs() < 1e-6, "{r}");
+    // A dimension can't be set to nothing.
+    assert!(doc.set_value(b, &diameter, "0").is_err());
+}

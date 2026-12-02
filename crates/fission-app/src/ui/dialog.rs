@@ -49,12 +49,12 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                     .values_mut()
                     .into_iter()
                     .filter(|(k, ..)| feature.exprs.contains_key(*k))
-                    .map(|(k, _, _, v)| (k.to_string(), *v))
+                    .map(|(k, _, _, v)| (k.to_string(), v.get()))
                     .collect();
                 changed |= fields(ui, &mut feature.kind, &mut app.edit_preview, &app.edit_base, &axis_lines, &axes, &curves);
                 // Dragging or typing a plain number into one of them unlinks it.
                 for (k, old) in bound {
-                    let now = feature.kind.values_mut().into_iter().find(|(key, ..)| *key == k).map(|v| *v.3);
+                    let now = feature.kind.values_mut().into_iter().find(|(key, ..)| *key == k).map(|v| v.3.get());
                     if now.is_some_and(|v| (v - old).abs() > 1e-12) {
                         feature.exprs.remove(&k);
                     }
@@ -63,11 +63,6 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                 // its expression with it.
                 let keys: Vec<&str> = feature.kind.values_mut().into_iter().map(|v| v.0).collect();
                 feature.exprs.retain(|k, _| k.starts_with("dim:") || keys.contains(&k.as_str()));
-                for (k, e) in feature.exprs.iter().filter(|(k, _)| !k.starts_with("dim:")) {
-                    ui.label(RichText::new("fx").small().color(theme::accent()));
-                    ui.label(RichText::new(format!("{k} = {e}")).small());
-                    ui.end_row();
-                }
                 if matches!(
                     feature.kind,
                     FeatureKind::Extrude { operation, .. }
@@ -87,6 +82,9 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                 ui.add_space(4.0);
                 changed |= super::canvas::crop_editor(app, ui, index);
             }
+
+            ui.add_space(4.0);
+            changed |= expressions(app, ui, index);
 
             if let Some(FeatureStatus::Error(message)) = app.status.get(index) {
                 ui.add_space(4.0);
@@ -119,6 +117,93 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
     if let Some(keep) = close {
         app.finish_edit(keep);
     }
+}
+
+/// The sketches a feature builds from (their dimensions shape it).
+fn source_sketches(kind: &FeatureKind) -> Vec<usize> {
+    let mut out = Vec::new();
+    match kind {
+        FeatureKind::Loft { sections, .. } => out.extend(sections.iter().map(|s| s.sketch)),
+        FeatureKind::Extrude { sketch: Sketch::Profiles { sketch, .. }, .. }
+        | FeatureKind::Revolve { sketch: Sketch::Profiles { sketch, .. }, .. } => out.push(*sketch),
+        FeatureKind::Sweep { profile, path, .. } => {
+            if let Sketch::Profiles { sketch, .. } = profile {
+                out.push(*sketch);
+            }
+            out.extend(path.iter().map(|p| p.sketch));
+        }
+        _ => {}
+    }
+    out.dedup();
+    out
+}
+
+/// "fx": every value of the feature, each in a box that takes a number or
+/// an expression naming parameters (`strands * 2`, `width / 2 + 1 mm`). A
+/// loft's sections, and any feature's profile sketch, list their plane
+/// offset and dimensions here too, so parameters can drive them from the
+/// feature that uses them. Returns whether a value changed.
+fn expressions(app: &mut FissionApp, ui: &mut egui::Ui, index: usize) -> bool {
+    let mut owners = vec![index];
+    for sk in source_sketches(&app.doc.features[index].kind) {
+        if !owners.contains(&sk) && sk < app.doc.features.len() {
+            owners.push(sk);
+        }
+    }
+    let rows: Vec<(usize, fission_model::Driven)> =
+        owners.iter().flat_map(|&f| app.doc.driven_values(f).into_iter().map(move |d| (f, d))).collect();
+    if rows.is_empty() {
+        return false;
+    }
+    let bound = rows.iter().filter(|(_, d)| d.expr.is_some()).count();
+    let title = if bound == 0 { "fx  Expressions".to_string() } else { format!("fx  Expressions ({bound})") };
+    let mut commits: Vec<(usize, String, String)> = Vec::new();
+    egui::CollapsingHeader::new(RichText::new(title).small().color(theme::accent()))
+        .id_salt("fx_expressions")
+        .default_open(bound > 0)
+        .show(ui, |ui| {
+            egui::Grid::new("fx_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                let mut heading = index;
+                for (owner, d) in &rows {
+                    if *owner != heading {
+                        heading = *owner;
+                        ui.label(RichText::new(&app.doc.features[*owner].name).small().strong());
+                        ui.end_row();
+                    }
+                    ui.label(RichText::new(&d.label).small());
+                    let unit = match d.quantity {
+                        fission_model::Quantity::Length => " mm",
+                        fission_model::Quantity::Angle => " deg",
+                        fission_model::Quantity::Count => "",
+                    };
+                    let shown = d.expr.clone().unwrap_or_else(|| format!("{}{unit}", (d.value * 1e4).round() / 1e4));
+                    // What's being typed lives in egui's memory until it's entered.
+                    let id = egui::Id::new(("fx_text", *owner, &d.key));
+                    let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| shown.clone());
+                    let response = ui
+                        .add(egui::TextEdit::singleline(&mut text).desired_width(130.0))
+                        .on_hover_text(if d.expr.is_some() { format!("= {}{unit}", (d.value * 1e4).round() / 1e4) } else { "A number, or an expression naming parameters".to_string() });
+                    if response.changed() {
+                        ui.data_mut(|m| m.insert_temp(id, text.clone()));
+                    }
+                    if response.lost_focus() {
+                        ui.data_mut(|m| m.remove::<String>(id));
+                        if text.trim() != shown.trim() {
+                            commits.push((*owner, d.key.clone(), text));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    let mut changed = false;
+    for (owner, key, text) in commits {
+        match app.doc.set_value(owner, &key, &text) {
+            Ok(()) => changed = true,
+            Err(e) => app.notify(e, true),
+        }
+    }
+    changed
 }
 
 /// Which body a Join/Cut/Intersect changes. Lists bodies that exist before
@@ -592,7 +677,7 @@ fn fields(
                     changed |= axis_combo(ui, "pat_dir", dir, axes);
                     ui.end_row();
                     ui.label("Quantity");
-                    changed |= ui.add(egui::DragValue::new(count).range(1..=200)).changed();
+                    changed |= ui.add(egui::DragValue::new(count).range(1..=100_000)).changed();
                     ui.end_row();
                     ui.label("Spacing");
                     changed |= length(ui, spacing, None);
@@ -609,7 +694,7 @@ fn fields(
                         changed |= axis_combo(ui, "pat_dir2", dir2, axes);
                         ui.end_row();
                         ui.label("Quantity 2");
-                        changed |= ui.add(egui::DragValue::new(count2).range(1..=200)).changed();
+                        changed |= ui.add(egui::DragValue::new(count2).range(1..=100_000)).changed();
                         ui.end_row();
                         ui.label("Spacing 2");
                         changed |= length(ui, spacing2, None);
@@ -621,7 +706,7 @@ fn fields(
                     changed |= axis_combo(ui, "pat_axis", axis, axes);
                     ui.end_row();
                     ui.label("Quantity");
-                    changed |= ui.add(egui::DragValue::new(count).range(2..=360)).changed();
+                    changed |= ui.add(egui::DragValue::new(count).range(2..=100_000)).changed();
                     ui.end_row();
                     ui.label("Total angle");
                     changed |= ui.add(egui::DragValue::new(degrees).speed(1.0).range(-360.0..=360.0).suffix(" deg")).changed();

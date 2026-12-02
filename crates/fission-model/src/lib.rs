@@ -15,7 +15,7 @@ pub mod f3d;
 pub mod motion;
 pub use curve::{Curve3, Path3d};
 pub use expr::{evaluate, evaluate_with, names_in, Quantity};
-pub use params::{dim_key, Parameter};
+pub use params::{dim_key, Driven, Field, Parameter};
 pub use history::History;
 
 /// Planes a sketch can sit on: the origin planes (Z is up), or any other
@@ -92,10 +92,13 @@ impl Sketch {
                 if points.is_empty() {
                     return Err("no profile selected".into());
                 }
+                // One pick in a sketch with one region means that region,
+                // wherever its dimensions have moved it.
+                let lone = points.len() == 1;
                 points
                     .iter()
                     .map(|&p| {
-                        out.region_at(p)
+                        if lone { out.region_for(p) } else { out.region_at(p) }
                             .map(|r| region_profile(out.plane, r))
                             .ok_or_else(|| "a selected profile no longer exists; reselect it".to_string())
                     })
@@ -200,6 +203,16 @@ impl SketchOutput {
             }
         }
         Ok(out)
+    }
+
+    /// The region a stored point refers to: the one containing it, or, when
+    /// the sketch has just one region, that region even after a dimension
+    /// (perhaps driven by a parameter) has moved it off the point.
+    pub fn region_for(&self, p: [f64; 2]) -> Option<&sketch2d::Region> {
+        self.region_at(p).or(match self.regions.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        })
     }
 
     /// The region containing `p` (regions don't overlap: holes are excluded).
@@ -1561,7 +1574,7 @@ fn apply<K: Kernel>(
                 .iter()
                 .map(|s| {
                     let out = sketches.get(s.sketch).and_then(Option::as_ref).ok_or("a loft profile's sketch is missing")?;
-                    let region = out.region_at(s.point).ok_or("a loft profile no longer exists")?;
+                    let region = out.region_for(s.point).ok_or("a loft profile no longer exists")?;
                     Ok(region_profile(out.plane, region))
                 })
                 .collect::<Result<Vec<_>, String>>()?;

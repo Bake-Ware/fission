@@ -495,9 +495,9 @@ impl FissionApp {
                 if f.kind != kind {
                     // Values the drag changed no longer follow their expressions.
                     let mut old = std::mem::replace(&mut f.kind, kind);
-                    let old: Vec<(&str, f64)> = old.values_mut().into_iter().map(|(k, _, _, v)| (k, *v)).collect();
+                    let old: Vec<(&str, f64)> = old.values_mut().into_iter().map(|(k, _, _, v)| (k, v.get())).collect();
                     for (k, _, _, v) in f.kind.values_mut() {
-                        if old.iter().any(|(o, ov)| *o == k && ov != v) {
+                        if old.iter().any(|(o, ov)| *o == k && *ov != v.get()) {
                             f.exprs.remove(k);
                         }
                     }
