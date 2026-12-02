@@ -31,6 +31,7 @@ pub enum Icon {
     Mirror,
     PatternRect,
     PatternCirc,
+    PatternPath,
     ExtrudeBox,
     ExtrudeCylinder,
     Revolve,
@@ -436,6 +437,15 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::PatternRect => {
             for (x, y) in [(0.15, 0.15), (0.55, 0.15), (0.15, 0.55), (0.55, 0.55)] {
                 painter.rect_stroke(Rect::from_min_size(p(x, y), Vec2::splat(rect.width() * 0.30)), 1.0, s, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::PatternPath => {
+            // Dots along an S-curve.
+            let at = |t: f32| p(0.12 + 0.76 * t, 0.5 - 0.30 * (t * std::f32::consts::TAU).sin());
+            let pts: Vec<Pos2> = (0..=24).map(|i| at(i as f32 / 24.0)).collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(s.width, theme::accent())));
+            for i in 0..4 {
+                painter.circle_stroke(at(i as f32 / 3.0), rect.width() * 0.09, s);
             }
         }
         Icon::PatternCirc => {

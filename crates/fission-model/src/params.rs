@@ -224,6 +224,10 @@ impl FeatureKind {
                 v.push(("count", "Quantity", Count, Field::Count(count)));
                 v.push(number("degrees", "Total angle", Angle, degrees));
             }
+            FeatureKind::Pattern { pattern: PatternKind::Path { count, distance, .. }, .. } => {
+                v.push(("count", "Quantity", Count, Field::Count(count)));
+                v.push(number("distance", "Distance along path", Length, distance));
+            }
             FeatureKind::ImportStep { .. }
             | FeatureKind::Axis { .. }
             | FeatureKind::Unsupported { .. }
@@ -243,6 +247,7 @@ impl FeatureKind {
             // A pattern's spacing or angle, as before counts could be typed.
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => "spacing",
             FeatureKind::Pattern { pattern: PatternKind::Circular { .. }, .. } => "degrees",
+            FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => "distance",
             _ => "",
         };
         let mut values = self.values_mut();

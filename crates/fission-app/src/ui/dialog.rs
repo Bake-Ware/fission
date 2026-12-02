@@ -318,6 +318,59 @@ fn revolve_lines(doc: &fission_model::Document, index: usize) -> Vec<(usize, usi
         .collect()
 }
 
+/// The rows that choose what a Sweep or a path Pattern follows: what's
+/// picked (a sketch curve or body edges, by clicking), and the construction
+/// curves to follow instead.
+fn path_fields(
+    ui: &mut egui::Ui,
+    path: &mut Option<fission_model::PathRef>,
+    path3d: &mut Option<Path3d>,
+    curves: &[(usize, String)],
+    salt: &str,
+) -> bool {
+    let mut changed = false;
+    ui.label("Path");
+    ui.horizontal(|ui| {
+        let picked = match (&path3d, &path) {
+            (Some(Path3d::Curve(c)), _) => Some(curves.iter().find(|(i, _)| i == c).map_or("(missing curve)".to_string(), |(_, n)| n.clone())),
+            (Some(Path3d::Edges(edges)), _) => Some(format!("{} edge{}", edges.len(), if edges.len() == 1 { "" } else { "s" })),
+            (None, Some(p)) => Some(format!("Sketch curve {}", p.curve + 1)),
+            (None, None) => None,
+        };
+        match picked {
+            Some(text) => {
+                ui.label(text);
+                if ui.small_button("Clear").clicked() {
+                    (*path, *path3d) = (None, None);
+                    changed = true;
+                }
+            }
+            None => {
+                ui.label(RichText::new("Click a sketch curve or body edges").color(theme::error()));
+            }
+        }
+    });
+    ui.end_row();
+    if !curves.is_empty() {
+        ui.label("Follow curve");
+        let current = match path3d {
+            Some(Path3d::Curve(c)) => Some(*c),
+            _ => None,
+        };
+        let name = current.and_then(|c| curves.iter().find(|(i, _)| *i == c)).map_or("—", |(_, n)| n.as_str());
+        egui::ComboBox::from_id_salt(salt).selected_text(name).show_ui(ui, |ui| {
+            for (i, n) in curves {
+                if ui.selectable_label(current == Some(*i), n).clicked() && current != Some(*i) {
+                    *path3d = Some(Path3d::Curve(*i));
+                    changed = true;
+                }
+            }
+        });
+        ui.end_row();
+    }
+    changed
+}
+
 fn fields(
     ui: &mut egui::Ui,
     kind: &mut FeatureKind,
@@ -717,6 +770,27 @@ fn fields(
                     changed |= ui.add(egui::DragValue::new(degrees).speed(1.0).range(-360.0..=360.0).suffix(" deg")).changed();
                     ui.end_row();
                 }
+                PatternKind::Path { path, path3d, count, distance, orient } => {
+                    changed |= path_fields(ui, path, path3d, curves, "pat_curve");
+                    ui.label("Quantity");
+                    changed |= ui.add(egui::DragValue::new(count).range(2..=100_000)).changed();
+                    ui.end_row();
+                    ui.label("Distance");
+                    ui.horizontal(|ui| {
+                        let mut whole = *distance == 0.0;
+                        if ui.checkbox(&mut whole, "Whole path").changed() {
+                            *distance = if whole { 0.0 } else { 10.0 };
+                            changed = true;
+                        }
+                        if !whole {
+                            changed |= length(ui, distance, None);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    changed |= ui.checkbox(orient, "Turn with the path").changed();
+                    ui.end_row();
+                }
             }
             ui.label("");
             changed |= ui.checkbox(join, "Join to original").changed();
@@ -741,45 +815,7 @@ fn fields(
         }
         FeatureKind::Sweep { profile, path, path3d, operation } => {
             changed |= sketch_fields(ui, profile);
-            ui.label("Path");
-            ui.horizontal(|ui| {
-                let picked = match (&path3d, &path) {
-                    (Some(Path3d::Curve(c)), _) => Some(curves.iter().find(|(i, _)| i == c).map_or("(missing curve)".to_string(), |(_, n)| n.clone())),
-                    (Some(Path3d::Edges(edges)), _) => Some(format!("{} edge{}", edges.len(), if edges.len() == 1 { "" } else { "s" })),
-                    (None, Some(p)) => Some(format!("Sketch curve {}", p.curve + 1)),
-                    (None, None) => None,
-                };
-                match picked {
-                    Some(text) => {
-                        ui.label(text);
-                        if ui.small_button("Clear").clicked() {
-                            (*path, *path3d) = (None, None);
-                            changed = true;
-                        }
-                    }
-                    None => {
-                        ui.label(RichText::new("Click a sketch curve or body edges").color(theme::error()));
-                    }
-                }
-            });
-            ui.end_row();
-            if !curves.is_empty() {
-                ui.label("Follow curve");
-                let current = match path3d {
-                    Some(Path3d::Curve(c)) => Some(*c),
-                    _ => None,
-                };
-                let name = current.and_then(|c| curves.iter().find(|(i, _)| *i == c)).map_or("—", |(_, n)| n.as_str());
-                egui::ComboBox::from_id_salt("sweep_curve").selected_text(name).show_ui(ui, |ui| {
-                    for (i, n) in curves {
-                        if ui.selectable_label(current == Some(*i), n).clicked() && current != Some(*i) {
-                            *path3d = Some(Path3d::Curve(*i));
-                            changed = true;
-                        }
-                    }
-                });
-                ui.end_row();
-            }
+            changed |= path_fields(ui, path, path3d, curves, "sweep_curve");
             changed |= operation_field(ui, operation);
         }
         FeatureKind::Plane { base, offset, angle } => {

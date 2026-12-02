@@ -1011,7 +1011,7 @@ fn helix_and_spline_geometry() {
     assert!(spline_points(&[[0.0; 3]], false, 4).is_err());
 
     // A path's samples measure it: a half circle of radius 5.
-    let path = curve::Path { segs: vec![fission_kernel::Seg3::Arc { start: [5.0, 0.0, 0.0], mid: [0.0, 5.0, 0.0], end: [-5.0, 0.0, 0.0] }], about: None };
+    let path = curve::Path { segs: vec![fission_kernel::Seg3::Arc { start: [5.0, 0.0, 0.0], mid: [0.0, 5.0, 0.0], end: [-5.0, 0.0, 0.0] }], about: None, center: [0.0; 3] };
     let samples = path.samples();
     assert!((samples.length() - std::f64::consts::PI * 5.0).abs() < 1e-3, "{}", samples.length());
     let (mid, tangent) = samples.at(samples.length() / 2.0);
@@ -1145,4 +1145,115 @@ fn parameters_drive_loft_sections() {
     assert!((r - 60.0).abs() < 1e-6, "{r}");
     // A dimension can't be set to nothing.
     assert!(doc.set_value(b, &diameter, "0").is_err());
+}
+
+#[test]
+fn path_placements_are_evenly_spaced_and_turn_with_the_path() {
+    use fission_kernel::Seg3;
+    let line = curve::Path { segs: vec![Seg3::Line([0.0; 3], [40.0, 0.0, 0.0])], about: None, center: [0.0; 3] };
+    // Five along the whole path: the first stays, the last reaches the end.
+    let along = line.placements(5, 0.0, true).unwrap();
+    assert_eq!(along.len(), 4);
+    for (k, r) in along.iter().enumerate() {
+        assert!(fission_kernel::dist(r.by, [10.0 * (k + 1) as f64, 0.0, 0.0]) < 1e-9 && r.degrees.abs() < 1e-9, "{r:?}");
+    }
+    // Over part of it.
+    let part = line.placements(3, 10.0, false).unwrap();
+    assert!(fission_kernel::dist(part[1].by, [10.0, 0.0, 0.0]) < 1e-9);
+    assert!(line.placements(1, 0.0, false).is_err(), "needs two instances");
+    assert!(line.placements(3, 41.0, false).unwrap_err().contains("40.000 mm long"));
+    assert!(line.placements(3, -1.0, false).is_err());
+
+    // Round a quarter circle the copies turn with it: the last by 90 degrees
+    // about +Z, each one about its own starting point.
+    let s = 0.5f64.sqrt() * 10.0;
+    let arc = curve::Path { segs: vec![Seg3::Arc { start: [10.0, 0.0, 0.0], mid: [s, s, 0.0], end: [0.0, 10.0, 0.0] }], about: None, center: [0.0; 3] };
+    let turned = arc.placements(3, 0.0, true).unwrap();
+    let last = turned[1];
+    assert!(fission_kernel::dist(last.by, [-10.0, 10.0, 0.0]) < 1e-3, "{last:?}");
+    assert!((last.degrees * last.dir[2] - 90.0).abs() < 0.05 && last.origin == [10.0, 0.0, 0.0], "{last:?}");
+    assert!((turned[0].degrees * turned[0].dir[2] - 45.0).abs() < 0.05);
+    // A point carried along lands on the path, turned: one 1 mm outside the
+    // start ends 1 mm outside the end.
+    assert!(fission_kernel::dist(last.point([11.0, 0.0, 0.0]), [0.0, 11.0, 0.0]) < 2e-3);
+    // Without orient they only shift.
+    assert!(arc.placements(3, 0.0, false).unwrap().iter().all(|r| r.degrees == 0.0));
+
+    // Once round a closed path doesn't double the first.
+    let ring: Vec<[f64; 3]> = (0..=12).map(|i| {
+        let a = std::f64::consts::TAU * (i % 12) as f64 / 12.0;
+        [10.0 * a.cos(), 10.0 * a.sin(), 0.0]
+    }).collect();
+    let ring = curve::Path { segs: vec![Seg3::Spline(ring)], about: None, center: [0.0; 3] };
+    let round = ring.placements(4, 0.0, false).unwrap();
+    assert_eq!(round.len(), 3);
+    assert!(fission_kernel::dist(round[1].by, [-20.0, 0.0, 0.0]) < 0.02, "{:?}", round[1]);
+
+    // Round a helix the copies turn about its axis only, by as far as it has wound.
+    let FeatureKind::Curve { curve } = helix_curve(None) else { unreachable!() };
+    let wound = curve.path().unwrap().placements(5, 0.0, true).unwrap();
+    for (k, r) in wound.iter().enumerate() {
+        // Two turns in four steps: half a turn each, 2.5 mm up.
+        assert!((r.degrees - 180.0 * (k + 1) as f64).abs() < 0.5 && r.dir == [0.0, 0.0, 1.0], "{r:?}");
+        assert!((r.by[2] - 2.5 * (k + 1) as f64).abs() < 1e-3, "{r:?}");
+    }
+}
+
+#[test]
+fn pattern_follows_a_path() {
+    let mut doc = Document::default();
+    let helix = doc.push(helix_curve(None));
+    let ball = doc.push(FeatureKind::Sphere { plane: OriginPlane::XY, offset: 0.0, center: [10.0, 0.0], diameter: 2.0, operation: Operation::NewBody });
+    let along = |path3d, count, distance, orient| FeatureKind::Pattern {
+        bodies: vec![ball],
+        pattern: PatternKind::Path { path: None, path3d, count, distance, orient },
+        join: false,
+    };
+    let pattern = doc.push(along(Some(Path3d::Curve(helix)), 5, 0.0, false));
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.status[pattern], FeatureStatus::Ok);
+    // Four copies in one new body, each only shifted.
+    let copies = &regen.bodies[1].solid;
+    assert_eq!((copies.matches("T[").count(), copies.matches("R").count()), (4, 0), "{copies}");
+    // Turning with the path: each is rotated, then shifted.
+    doc.features[pattern].kind = along(Some(Path3d::Curve(helix)), 5, 0.0, true);
+    let copies = doc.regenerate(&Fake).bodies[1].solid.clone();
+    assert_eq!((copies.matches("T[").count(), copies.matches("(R").count()), (4, 4), "{copies}");
+
+    // The count and the distance are values an expression can drive.
+    doc.parameters = vec![count_param("dots", "9"), param("run", "30 mm")];
+    doc.set_value(pattern, "count", "dots").unwrap();
+    doc.set_value(pattern, "distance", "run").unwrap();
+    assert_eq!(doc.regenerate(&Fake).bodies[1].solid.matches("T[").count(), 8);
+    assert_eq!(doc.features[pattern].kind.primary_value().unwrap().0, "distance");
+
+    // Problems are reported on the feature.
+    let fails = |doc: &mut Document, kind| {
+        doc.features[pattern].kind = kind;
+        doc.features[pattern].exprs.clear();
+        match &doc.regenerate(&Fake).status[pattern] {
+            FeatureStatus::Error(e) => e.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(fails(&mut doc, along(None, 5, 0.0, false)).contains("pick a path"));
+    assert!(fails(&mut doc, along(Some(Path3d::Curve(helix)), 1, 0.0, false)).contains("at least 2"));
+    assert!(fails(&mut doc, along(Some(Path3d::Curve(helix)), 3, 1e4, false)).contains("mm long"));
+
+    // A sketch chain works as a path too, and references follow reorders.
+    let mut sk = sketch2d::Sketch::default();
+    sk.add_line([0.0, 0.0], [30.0, 0.0]);
+    let path = doc.push(FeatureKind::Sketch { plane: OriginPlane::XY, offset: 0.0, sketch: sk });
+    doc.features[pattern].kind = FeatureKind::Pattern {
+        bodies: vec![ball],
+        pattern: PatternKind::Path { path: Some(PathRef { sketch: path, curve: 0 }), path3d: None, count: 4, distance: 0.0, orient: false },
+        join: true,
+    };
+    doc.reorder(path, 0);
+    let (pattern, ball) = (pattern + 1, ball + 1);
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.status[pattern], FeatureStatus::Ok, "{:?}", doc.features[pattern].kind);
+    assert!(matches!(&doc.features[pattern].kind, FeatureKind::Pattern { bodies, pattern: PatternKind::Path { path: Some(PathRef { sketch: 0, .. }), .. }, .. } if bodies == &[ball]));
+    assert_eq!(regen.bodies.len(), 1, "joined into the ball");
+    assert!(regen.bodies[0].solid.contains("T[30.0, 0.0, 0.0]"), "{}", regen.bodies[0].solid);
 }

@@ -726,6 +726,22 @@ pub enum PatternKind {
     Rectangular { dir: Axis, count: u32, spacing: f64, second: Option<(Axis, u32, f64)> },
     /// `count` copies spread over `degrees` around an origin axis (360 = full circle).
     Circular { axis: Axis, count: u32, degrees: f64 },
+    /// `count` copies along a path (including the original, which sits at
+    /// the path's start): a sketch chain through `path`, or `path3d` (a
+    /// construction curve or body edges, which wins). They are spread
+    /// evenly over `distance` mm of the path, all of it when 0. With
+    /// `orient` the copies turn with the path; otherwise they only shift.
+    Path {
+        #[serde(default)]
+        path: Option<PathRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path3d: Option<Path3d>,
+        count: u32,
+        #[serde(default)]
+        distance: f64,
+        #[serde(default)]
+        orient: bool,
+    },
 }
 
 /// A picked face: owning body (creating feature) and geometric signature.
@@ -830,6 +846,25 @@ impl Path3d {
 }
 
 impl FeatureKind {
+    /// The path a Sweep or a path Pattern follows: its sketch chain and its
+    /// path in space (which wins), to read or change.
+    pub fn path_mut(&mut self) -> Option<(&mut Option<PathRef>, &mut Option<Path3d>)> {
+        match self {
+            FeatureKind::Sweep { path, path3d, .. } | FeatureKind::Pattern { pattern: PatternKind::Path { path, path3d, .. }, .. } => {
+                Some((path, path3d))
+            }
+            _ => None,
+        }
+    }
+
+    /// The path in space a Sweep or a path Pattern follows, if it has one.
+    pub fn path3d(&self) -> Option<&Path3d> {
+        match self {
+            FeatureKind::Sweep { path3d, .. } | FeatureKind::Pattern { pattern: PatternKind::Path { path3d, .. }, .. } => path3d.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             FeatureKind::Sketch { .. } => "Sketch",
@@ -1028,6 +1063,14 @@ impl Document {
                             dir.remap(&map);
                             if let Some((d, ..)) = second {
                                 d.remap(&map);
+                            }
+                        }
+                        PatternKind::Path { path, path3d, .. } => {
+                            if let Some(p) = path {
+                                map(&mut p.sketch);
+                            }
+                            if let Some(p) = path3d {
+                                p.remap(&map);
                             }
                         }
                     }
@@ -1781,7 +1824,13 @@ fn apply<K: Kernel>(
             Ok(())
         }
         FeatureKind::Pattern { bodies: which, pattern, join } => {
-            let offsets = pattern_transforms(pattern, sketches)?;
+            let offsets = match pattern {
+                PatternKind::Path { path, path3d, count, distance, orient } => {
+                    let path = resolve_path(kernel, doc, index, bodies, sketches, *path, path3d.as_ref())?;
+                    path.placements(*count, *distance, *orient)?.into_iter().map(Placement::Rigid).collect()
+                }
+                _ => pattern_transforms(pattern, sketches)?,
+            };
             let owners = body_list(bodies, which)?;
             let mut copies = Vec::new();
             for owner in &owners {
@@ -1843,12 +1892,12 @@ fn resolve_path<K: Kernel>(
                     kernel.edge_points(&body.solid, &e.hint()).map_err(|e| e.to_string())
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Ok(curve::Path { segs: curve::chain_edges(runs)?, about: None })
+            Ok(curve::Path { segs: curve::chain_edges(runs)?, about: None, center: [0.0; 3] })
         }
         None => {
             let path = path.ok_or("pick a path: click a sketch line or arc, or choose a curve")?;
             let out = sketches.get(path.sketch).and_then(Option::as_ref).ok_or("the path's sketch is missing")?;
-            Ok(curve::Path { segs: out.path(path.curve)?, about: None })
+            Ok(curve::Path { segs: out.path(path.curve)?, about: None, center: [0.0; 3] })
         }
     }
 }
@@ -1871,11 +1920,15 @@ enum Placement {
     Translate([f64; 3]),
     /// About the line through the first point along the second.
     Rotate([f64; 3], [f64; 3], f64),
+    /// Turn, then shift: a place along a path.
+    Rigid(Rigid),
 }
 
-/// Placements for every instance except the original.
+/// Placements for every instance except the original (a path pattern's
+/// come from its path: see `curve::Path::placements`).
 fn pattern_transforms(pattern: &PatternKind, sketches: &[Option<SketchOutput>]) -> Result<Vec<Placement>, String> {
     match *pattern {
+        PatternKind::Path { .. } => Err("a path pattern is placed along its path".into()),
         PatternKind::Rectangular { dir, count, spacing, second } => {
             if count == 0 || second.is_some_and(|(_, c, _)| c == 0) {
                 return Err("pattern count must be at least 1".into());
@@ -1911,6 +1964,8 @@ fn apply_transform<K: Kernel>(kernel: &K, solid: &K::Solid, t: &Placement) -> K:
     match *t {
         Placement::Translate(by) => kernel.translate(solid, by),
         Placement::Rotate(origin, axis, deg) => kernel.rotate(solid, origin, axis, deg),
+        Placement::Rigid(r) if r.degrees == 0.0 => kernel.translate(solid, r.by),
+        Placement::Rigid(r) => kernel.translate(&kernel.rotate(solid, r.origin, r.dir, r.degrees), r.by),
     }
 }
 

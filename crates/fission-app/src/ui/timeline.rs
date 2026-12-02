@@ -43,6 +43,7 @@ pub fn icon_for(kind: &FeatureKind) -> Icon {
         FeatureKind::Thread { .. } => Icon::Thread,
         FeatureKind::Coil { .. } => Icon::Coil,
         FeatureKind::Pattern { pattern: fission_model::PatternKind::Circular { .. }, .. } => Icon::PatternCirc,
+        FeatureKind::Pattern { pattern: fission_model::PatternKind::Path { .. }, .. } => Icon::PatternPath,
         FeatureKind::Pattern { .. } => Icon::PatternRect,
     }
 }

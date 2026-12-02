@@ -183,8 +183,8 @@ pub fn draw_construction_curves(app: &FissionApp, ui: &egui::Ui) {
     let painter = ui.painter_at(app.viewport.rect);
     let orange = Color32::from_rgb(210, 140, 50);
     let edited = app.editing.as_ref().map(|e| e.index);
-    let followed = edited.and_then(|i| match &app.doc.features.get(i)?.kind {
-        fission_model::FeatureKind::Sweep { path3d: Some(fission_model::Path3d::Curve(c)), .. } => Some(*c),
+    let followed = edited.and_then(|i| match app.doc.features.get(i)?.kind.path3d() {
+        Some(fission_model::Path3d::Curve(c)) => Some(*c),
         _ => None,
     });
     for (i, curve) in app.doc.construction_curves() {

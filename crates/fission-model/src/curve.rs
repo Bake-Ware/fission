@@ -123,12 +123,12 @@ impl Curve3 {
         match self {
             Curve3::Spline { points, closed } => {
                 let points = spline_points(points, *closed, SPLINE_POINTS_PER_SPAN)?;
-                Ok(Path { segs: vec![Seg3::Spline(points)], about: None })
+                Ok(Path { segs: vec![Seg3::Spline(points)], about: None, center: [0.0; 3] })
             }
             Curve3::Helix { .. } => {
                 let helix = self.helix().unwrap();
                 helix.check()?;
-                Ok(Path { segs: vec![Seg3::Spline(helix.points(HELIX_POINTS_PER_TURN))], about: Some(helix.axis) })
+                Ok(Path { segs: vec![Seg3::Spline(helix.points(HELIX_POINTS_PER_TURN))], about: Some(helix.axis), center: helix.origin })
             }
         }
     }
@@ -145,6 +145,8 @@ impl Curve3 {
 pub struct Path {
     pub segs: Vec<Seg3>,
     pub about: Option<Vec3>,
+    /// A point on that axis (unused without one).
+    pub center: Vec3,
 }
 
 impl Path {
@@ -220,11 +222,11 @@ impl Path {
             let mut rigid = Rigid { origin: start, by, ..Rigid::IDENTITY };
             if orient {
                 match self.about {
-                    // Round a helix: turn about its axis only, by as much
-                    // as the path has wound round it.
+                    // Round a helix: turn about its axis only, by as far
+                    // as the path has gone round it.
                     Some(axis) => {
                         rigid.dir = axis;
-                        rigid.degrees = samples.winding(axis, s);
+                        rigid.degrees = samples.winding(self.center, axis, s);
                     }
                     None => {
                         while walked + 1 < samples.points.len() && samples.lengths[walked + 1] <= s {
@@ -277,35 +279,53 @@ impl Samples {
         let n = self.points.len();
         let (before, after) = if self.closed && n > 2 {
             (self.points[if i == 0 { n - 2 } else { i - 1 }], self.points[if i == n - 1 { 1 } else { i + 1 }])
+        } else if (i == 0 || i == n - 1) && n > 2 {
+            return self.end_tangent(i == 0);
         } else {
             (self.points[i.saturating_sub(1)], self.points[(i + 1).min(n - 1)])
         };
         unit(std::array::from_fn(|k| after[k] - before[k]))
     }
 
+    /// Unit tangent at an open end. The chord to the next sample is half a
+    /// step off on a curve, so where the samples are evenly spaced (inside
+    /// an arc or spline) the bend of the next chord is taken off it. A
+    /// line's end keeps its chord, which is exact.
+    fn end_tangent(&self, first: bool) -> Vec3 {
+        let n = self.points.len();
+        let [a, b, c] = if first { [0, 1, 2] } else { [n - 1, n - 2, n - 3] }.map(|i| self.points[i]);
+        let (h1, h2) = (dist(a, b), dist(b, c));
+        let (near, next): (Vec3, Vec3) = (std::array::from_fn(|k| (b[k] - a[k]) / h1), std::array::from_fn(|k| (c[k] - b[k]) / h2));
+        let even = h1 < 2.0 * h2 && h2 < 2.0 * h1;
+        let out = if even { std::array::from_fn(|k| near[k] + (near[k] - next[k]) * h1 / (h1 + h2)) } else { near };
+        // Walking back from the far end, the path's direction is the reverse.
+        unit(if first { out } else { out.map(|x| -x) })
+    }
+
     fn tangents(&self) -> Vec<Vec3> {
         (0..self.points.len()).map(|i| self.vertex_tangent(i)).collect()
     }
 
-    /// Degrees the path's direction has turned about `axis` over its first
-    /// `s` mm (whole turns included).
-    fn winding(&self, axis: Vec3, s: f64) -> f64 {
-        let flat = |t: Vec3| {
-            let along = dot(t, axis);
-            std::array::from_fn::<f64, 3, _>(|i| t[i] - along * axis[i])
+    /// Degrees the path has gone round the axis through `center` along
+    /// `axis` over its first `s` mm (whole turns included).
+    fn winding(&self, center: Vec3, axis: Vec3, s: f64) -> f64 {
+        let flat = |p: Vec3| {
+            let out: Vec3 = std::array::from_fn(|i| p[i] - center[i]);
+            let along = dot(out, axis);
+            std::array::from_fn::<f64, 3, _>(|i| out[i] - along * axis[i])
         };
         let mut total = 0.0;
-        let mut last = flat(self.vertex_tangent(0));
+        let mut last = flat(self.points[0]);
         for i in 1..self.points.len() {
             if self.lengths[i] > s {
                 break;
             }
-            let t = flat(self.vertex_tangent(i));
-            total += dot(cross(last, t), axis).atan2(dot(last, t));
-            last = t;
+            let p = flat(self.points[i]);
+            total += dot(cross(last, p), axis).atan2(dot(last, p));
+            last = p;
         }
-        let t = flat(self.at(s).1);
-        (total + dot(cross(last, t), axis).atan2(dot(last, t))).to_degrees()
+        let p = flat(self.at(s).0);
+        (total + dot(cross(last, p), axis).atan2(dot(last, p))).to_degrees()
     }
 }
 

@@ -108,6 +108,11 @@ impl FissionApp {
                 }
                 Some((out, *path))
             }
+            // A path pattern: sketches stay visible so a path can be clicked.
+            FeatureKind::Pattern { pattern: fission_model::PatternKind::Path { path, path3d, .. }, .. } => {
+                let out = self.open_sketches().into_iter().map(|sk| (sk, Vec::new())).collect();
+                Some((out, if path3d.is_some() { None } else { *path }))
+            }
             _ => None,
         }
     }
@@ -156,6 +161,11 @@ impl FissionApp {
                 } else {
                     return false;
                 }
+            }
+            FeatureKind::Pattern { pattern: fission_model::PatternKind::Path { path, path3d, .. }, .. } => {
+                let Some(hit) = path_hit else { return false };
+                *path = Some(hit);
+                *path3d = None;
             }
             _ => return false,
         }

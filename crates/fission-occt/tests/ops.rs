@@ -722,3 +722,34 @@ fn a_join_that_touches_nothing_is_flagged() {
     *operation = Operation::NewBody;
     assert_eq!(doc.regenerate(&Occt).status[far], FeatureStatus::Ok);
 }
+
+#[test]
+fn pattern_copies_bodies_along_a_helix() {
+    use fission_model::{Curve3, Document, FeatureKind, FeatureStatus, Operation, OriginPlane, Path3d, PatternKind};
+    let k = Occt;
+    let mut doc = Document::default();
+    // A cone-wound helix: radius 10 to 20 over two turns, 20 mm tall.
+    let helix = doc.push(FeatureKind::Curve {
+        curve: Curve3::Helix { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], diameter: 20.0, end_diameter: Some(40.0), pitch: 10.0, turns: 2.0, left_hand: false },
+    });
+    let ball = doc.push(FeatureKind::Sphere { plane: OriginPlane::XY, offset: 0.0, center: [10.0, 0.0], diameter: 2.0, operation: Operation::NewBody });
+    let pattern = doc.push(FeatureKind::Pattern {
+        bodies: vec![ball],
+        pattern: PatternKind::Path { path: None, path3d: Some(Path3d::Curve(helix)), count: 9, distance: 0.0, orient: true },
+        join: false,
+    });
+    let regen = doc.regenerate(&k);
+    assert!(regen.status.iter().all(|s| *s == FeatureStatus::Ok), "{:?}", regen.status);
+    // Eight copies in one new body, each the ball's size.
+    let copies = &regen.bodies[1].solid;
+    assert_eq!(k.solid_count(copies), 8);
+    let one = k.volume(&regen.bodies[0].solid);
+    assert!((k.volume(copies) - 8.0 * one).abs() < 1e-6 * one);
+    // The last sits at the helix's end: radius 20, 20 mm up, two turns round.
+    let (lo, hi) = bounds(&k, copies);
+    assert!((hi[0] - 21.0).abs() < 0.02 && (hi[2] - 21.0).abs() < 0.02, "{hi:?}");
+    // Evenly spaced by distance along the helix, so the first copy is an
+    // eighth of its length on: a quarter turn of the narrow end and more.
+    assert!(lo[2] > 0.5 && lo[0] < -10.0, "{lo:?}");
+    let _ = pattern;
+}

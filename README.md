@@ -312,7 +312,7 @@ Commands (hotkeys follow Fusion):
 
 - **CREATE**: Create Sketch, Extrude `E`, Revolve, Hole `H`; the dropdown adds
   Sweep, Loft, Box, Cylinder, Sphere, Torus, Mirror, and Pattern ▸
-  Rectangular/Circular, Coil, and Thread. Sphere, Torus and Coil sit at the
+  Rectangular/Circular/on Path, Coil, and Thread. Sphere, Torus and Coil sit at the
   origin, or on the selected face where you clicked it (joining that body).
   Coil winds a round wire (kept round: its section is square to the helix);
   tick **Taper** to wind it round a cone, from Diameter to an End diameter.
@@ -320,6 +320,13 @@ Commands (hotkeys follow Fusion):
   shaft, inside a hole. The size (M10x1.5) is picked from the face's diameter
   (a hole's is taken as the tap drill); change the size, pitch or hand in the
   dialog, or click another round face.
+  Pattern on Path copies bodies along a sketch curve (click it), body
+  edges that join end to end (click them), or a construction Helix or
+  Spline (**Follow curve**). The original counts as the first and belongs
+  at the path's start; the copies are spaced evenly by distance along the
+  whole path, or over a Distance you give. Once round a closed path doesn't
+  double the first. Tick **Turn with the path** to rotate each copy as the
+  path bends (round a helix, about its axis).
   Hole drills where you clicked the selected face (click another face while
   its dialog is open to move it): simple, counterbore or countersink, to a
   depth with an optional 118° drill point, or through all.

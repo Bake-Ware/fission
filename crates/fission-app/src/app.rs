@@ -691,11 +691,10 @@ impl FissionApp {
         let Some(feature) = self.editing.as_ref().and_then(|e| self.doc.features.get(e.index)) else {
             return Vec::new();
         };
-        let (FeatureKind::Fillet { edges, .. }
-        | FeatureKind::Chamfer { edges, .. }
-        | FeatureKind::Sweep { path3d: Some(fission_model::Path3d::Edges(edges)), .. }) = &feature.kind
-        else {
-            return Vec::new();
+        let edges = match (&feature.kind, feature.kind.path3d()) {
+            (FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. }, _) => edges,
+            (_, Some(fission_model::Path3d::Edges(edges))) => edges,
+            _ => return Vec::new(),
         };
         let mut out = Vec::new();
         for r in edges {
@@ -721,7 +720,7 @@ impl FissionApp {
         if self.place_hole(pick) {
             return;
         }
-        if self.pick_sweep_edge(pick) {
+        if self.pick_path_edge(pick) {
             self.changed();
             return;
         }
@@ -754,16 +753,17 @@ impl FissionApp {
         self.viewport.select(pick, toggle);
     }
 
-    /// While a Sweep is open, clicking an edge of a body made before it adds
-    /// that edge to (or takes it out of) the path the sweep follows.
-    fn pick_sweep_edge(&mut self, pick: Pick) -> bool {
+    /// While a Sweep or a path Pattern is open, clicking an edge of a body
+    /// made before it adds that edge to (or takes it out of) the path it
+    /// follows.
+    fn pick_path_edge(&mut self, pick: Pick) -> bool {
         let Pick::Edge(e) = pick else { return false };
         let Some(index) = self.editing.as_ref().map(|e| e.index) else { return false };
-        if !matches!(self.doc.features.get(index).map(|f| &f.kind), Some(FeatureKind::Sweep { .. })) {
+        if self.doc.features.get(index).is_none_or(|f| f.kind.path3d().is_none() && !matches!(f.kind, FeatureKind::Sweep { .. } | FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. })) {
             return false;
         }
         let Some(new) = self.edge_ref(e.body, e.edge).filter(|r| r.body < index) else { return false };
-        let FeatureKind::Sweep { path3d, .. } = &mut self.doc.features[index].kind else { return false };
+        let Some((_, path3d)) = self.doc.features[index].kind.path_mut() else { return false };
         let mut edges = match path3d.take() {
             Some(fission_model::Path3d::Edges(edges)) => edges,
             _ => Vec::new(),
@@ -1037,6 +1037,15 @@ impl FissionApp {
     pub fn new_mirror(&mut self) {
         let bodies = self.selected_bodies();
         self.create(FeatureKind::Mirror { bodies, plane: OriginPlane::YZ, offset: 0.0, join: false });
+    }
+
+    /// Copies along a path: a construction curve when there is one (the
+    /// newest), else whatever is clicked while the dialog is open.
+    pub fn new_path_pattern(&mut self) {
+        let bodies = self.selected_bodies();
+        let path3d = self.doc.construction_curves().last().map(|(i, _)| fission_model::Path3d::Curve(*i));
+        let pattern = PatternKind::Path { path: None, path3d, count: 5, distance: 0.0, orient: false };
+        self.create(FeatureKind::Pattern { bodies, pattern, join: false });
     }
 
     pub fn new_pattern(&mut self, circular: bool) {
