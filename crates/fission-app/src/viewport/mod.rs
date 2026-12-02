@@ -239,7 +239,7 @@ impl Viewport {
                 .map(Hit::id)
                 .chain(extra.faces.iter().map(|&(b, f)| pick::pack_id(b, f)))
                 .collect(),
-            body_mask: extra.bodies.iter().filter(|&&b| b < 32).fold(0, |m, &b| m | (1 << b)),
+            selected_bodies: extra.bodies.iter().map(|&b| b as u32).collect(),
             clip: self.section,
             colors: self.body_colors.clone(),
         };

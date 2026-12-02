@@ -96,7 +96,7 @@ pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Resul
             eye: camera.eye(),
             hovered: 0,
             selected: Vec::new(),
-            body_mask: 0,
+            selected_bodies: Vec::new(),
             clip: None,
             colors: colors.clone(),
         };

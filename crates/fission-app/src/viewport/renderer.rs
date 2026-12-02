@@ -16,13 +16,13 @@ struct Globals {
     view_proj: [[f32; 4]; 4],
     eye: [f32; 4],
     ids: [u32; 16],
+    /// x: how many bodies the body table holds.
     bodies: [u32; 4],
     clip: [f32; 4],
     // Background gradient top and bottom; theme.x is 1 in dark mode.
     bg_top: [f32; 4],
     bg_bottom: [f32; 4],
     theme: [f32; 4],
-    colors: [[f32; 4]; 32],
 }
 
 #[repr(C)]
@@ -77,12 +77,59 @@ pub struct Frame {
     pub hovered: u32,
     /// Face ids to highlight; only the first 15 are shown.
     pub selected: Vec<u32>,
-    /// Bodies (display index bitmask) to tint as selected.
-    pub body_mask: u32,
+    /// Bodies (by display index) to tint as selected.
+    pub selected_bodies: Vec<u32>,
     /// Section plane (normal, d): cut away where normal·p > d.
     pub clip: Option<glam::Vec4>,
     /// Appearance per display body (alpha 0 = default gray).
     pub colors: Vec<[f32; 4]>,
+}
+
+/// Bodies per row of the body table.
+const BODY_TABLE_WIDTH: usize = 256;
+/// A face id keeps its body in 16 bits (see `pick::pack_id`), so this many
+/// bodies can be told apart at all.
+const MAX_BODIES: usize = 0xFFFE;
+
+/// The body table's texels, in whole rows: rgb is the body's color, and
+/// alpha says whether it has one (1) and whether it's selected (2).
+fn body_texels(colors: &[[f32; 4]], selected: &[u32]) -> Vec<[f32; 4]> {
+    let count = colors.len().max(selected.iter().map(|&b| b as usize + 1).max().unwrap_or(0)).min(MAX_BODIES);
+    let mut texels = vec![[0.0f32; 4]; count.max(1).div_ceil(BODY_TABLE_WIDTH) * BODY_TABLE_WIDTH];
+    for (texel, c) in texels.iter_mut().zip(colors) {
+        if c[3] > 0.0 {
+            *texel = [c[0], c[1], c[2], 1.0];
+        }
+    }
+    for &b in selected {
+        if let Some(texel) = texels.get_mut(b as usize) {
+            texel[3] += 2.0;
+        }
+    }
+    texels
+}
+
+/// A body table of `rows` rows, and the bind group that shows it to the shader.
+fn body_table(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, rows: u32) -> (wgpu::Texture, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("body table"),
+        size: wgpu::Extent3d { width: BODY_TABLE_WIDTH as u32, height: rows.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) },
+        ],
+    });
+    (texture, bind_group)
 }
 
 struct Targets {
@@ -102,7 +149,13 @@ struct Geometry {
 /// Owning the target lets us pick MSAA and depth independently of the window.
 pub struct ViewportRenderer {
     globals: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    /// One texel per display body: its color and whether it's selected.
+    /// A texture and not a storage buffer, which GL-class devices lack.
+    body_table: wgpu::Texture,
+    /// What the table holds, to skip uploads when nothing changed.
+    body_texels: Vec<[f32; 4]>,
     background: wgpu::RenderPipeline,
     faces_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
@@ -134,22 +187,30 @@ impl ViewportRenderer {
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
-        });
+        let (body_table, bind_group) = body_table(device, &layout, &globals, 1);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport"),
             bind_group_layouts: &[Some(&layout)],
@@ -306,7 +367,10 @@ impl ViewportRenderer {
 
         let mut renderer = ViewportRenderer {
             globals,
+            layout,
             bind_group,
+            body_table,
+            body_texels: Vec::new(),
             background,
             faces_pipeline,
             lines_pipeline,
@@ -463,6 +527,21 @@ impl ViewportRenderer {
     }
 
     fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame) {
+        let texels = body_texels(&frame.colors, &frame.selected_bodies);
+        let rows = (texels.len() / BODY_TABLE_WIDTH) as u32;
+        if rows > self.body_table.height() {
+            (self.body_table, self.bind_group) = body_table(device, &self.layout, &self.globals, rows);
+            self.body_texels.clear();
+        }
+        if texels != self.body_texels {
+            queue.write_texture(
+                self.body_table.as_image_copy(),
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(BODY_TABLE_WIDTH as u32 * 16), rows_per_image: None },
+                wgpu::Extent3d { width: BODY_TABLE_WIDTH as u32, height: rows, depth_or_array_layers: 1 },
+            );
+            self.body_texels = texels;
+        }
         let targets = self.targets.as_ref().unwrap();
 
         let globals = Globals {
@@ -476,18 +555,11 @@ impl ViewportRenderer {
                 }
                 ids
             },
-            bodies: [frame.body_mask, 0, 0, 0],
+            bodies: [self.body_texels.len() as u32, 0, 0, 0],
             clip: frame.clip.map_or([0.0; 4], |c| c.to_array()),
             bg_top: { let p = crate::ui::theme::palette(); [p.bg_top[0], p.bg_top[1], p.bg_top[2], 1.0] },
             bg_bottom: { let p = crate::ui::theme::palette(); [p.bg_bottom[0], p.bg_bottom[1], p.bg_bottom[2], 1.0] },
             theme: [if crate::ui::theme::is_dark() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-            colors: {
-                let mut colors = [[0.0f32; 4]; 32];
-                for (slot, c) in colors.iter_mut().zip(&frame.colors) {
-                    *slot = *c;
-                }
-                colors
-            },
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
@@ -658,4 +730,26 @@ fn grid_lines(plane: &Plane, spacing: f64, half_cells: i32) -> Vec<LineVertex> {
     out.push(LineVertex { pos: at(0.0, -extent), color: axis_color(v) });
     out.push(LineVertex { pos: at(0.0, extent), color: axis_color(v) });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_body_keeps_its_color_and_selection() {
+        // Nothing to show still makes one row.
+        assert_eq!(body_texels(&[], &[]).len(), BODY_TABLE_WIDTH);
+        // 300 bodies, well past the old limit of 32: every third one colored.
+        let colors: Vec<[f32; 4]> = (0..300).map(|i| if i % 3 == 0 { [i as f32 / 300.0, 0.5, 0.25, 1.0] } else { [0.0; 4] }).collect();
+        let texels = body_texels(&colors, &[2, 33, 299]);
+        assert_eq!(texels.len(), 2 * BODY_TABLE_WIDTH);
+        assert_eq!(texels[297], [0.99, 0.5, 0.25, 1.0]);
+        assert_eq!(texels[33], [0.11, 0.5, 0.25, 3.0], "colored and selected");
+        assert_eq!(texels[2], [0.0, 0.0, 0.0, 2.0], "selected, default gray");
+        assert_eq!(texels[299][3], 2.0);
+        assert_eq!(texels[1], [0.0; 4]);
+        // A selected body past the colors still gets a texel.
+        assert_eq!(body_texels(&[], &[700])[700][3], 2.0);
+    }
 }

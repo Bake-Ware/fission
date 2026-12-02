@@ -3,7 +3,7 @@ struct Globals {
     eye: vec4<f32>,
     // ids[0].x: hovered face id; the other 15 slots: selected face ids (0 = none)
     ids: array<vec4<u32>, 4>,
-    // x: bitmask of bodies (by display index, < 32) to tint as selected
+    // x: how many bodies the body table holds
     bodies: vec4<u32>,
     // Section plane: keep where dot(xyz, p) <= w; off when xyz is zero.
     clip: vec4<f32>,
@@ -11,8 +11,6 @@ struct Globals {
     bg_top: vec4<f32>,
     bg_bottom: vec4<f32>,
     theme: vec4<f32>,
-    // Per display body (< 32): appearance color, used when alpha > 0.
-    colors: array<vec4<f32>, 32>,
 };
 
 fn is_clipped(p: vec3<f32>) -> bool {
@@ -32,6 +30,9 @@ fn is_selected(id: u32) -> bool {
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
+// One texel per display body, 256 to a row: rgb is its appearance color;
+// alpha is 1 when it has one, plus 2 when the body is selected.
+@group(0) @binding(1) var body_table: texture_2d<f32>;
 
 // ---- background: vertical gradient, drawn as one oversized triangle ----
 
@@ -86,8 +87,12 @@ fn face_fs(in: FaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     }
     let body = (in.id >> 16u) - 1u;
     var base = vec3<f32>(0.70, 0.73, 0.77);
-    if (body < 32u && globals.colors[body].a > 0.0) {
-        base = globals.colors[body].rgb;
+    var look = vec4<f32>(0.0);
+    if (body < globals.bodies.x) {
+        look = textureLoad(body_table, vec2<i32>(i32(body % 256u), i32(body / 256u)), 0);
+    }
+    if (look.a == 1.0 || look.a == 3.0) {
+        base = look.rgb;
     }
     // Section caps: through the cut we see solids from inside (back faces).
     // Fill them flat with diagonal hatching, like Fusion's section view.
@@ -110,8 +115,7 @@ fn face_fs(in: FaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let half_vec = normalize(view_dir + key);
     let spec = 0.18 * pow(max(dot(n, half_vec), 0.0), 48.0);
 
-    let body_picked = body < 32u && ((globals.bodies.x >> body) & 1u) == 1u;
-    if (body_picked) {
+    if (look.a >= 2.0) {
         base = mix(base, vec3<f32>(0.30, 0.62, 0.95), 0.55);
     }
     if (is_selected(in.id)) {
