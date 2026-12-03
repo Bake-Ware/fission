@@ -31,6 +31,8 @@ pub fn icon_for(kind: &FeatureKind) -> Icon {
         FeatureKind::Shell { .. } => Icon::Shell,
         FeatureKind::Draft { .. } => Icon::Draft,
         FeatureKind::Combine { .. } => Icon::Combine,
+        FeatureKind::Blend { .. } => Icon::Blend,
+        FeatureKind::Field { .. } => Icon::Field,
         FeatureKind::Move { .. } => Icon::Move,
         FeatureKind::Joint { .. } => Icon::Joint,
         FeatureKind::Canvas { .. } => Icon::Canvas,

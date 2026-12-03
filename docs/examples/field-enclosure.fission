@@ -1,0 +1,126 @@
+(
+    name: "Soft enclosure",
+    features: [
+        (
+            name: "Sketch1",
+            kind: Sketch(
+                plane: XY,
+                offset: 0.0,
+                sketch: (
+                    points: [
+                        (-20.0, 0.0),
+                        (20.0, 0.0),
+                        (-20.0, 12.0),
+                        (20.0, 12.0),
+                        (20.0, -12.0),
+                        (-20.0, -12.0),
+                    ],
+                    curves: [
+                        Line(
+                            a: 2,
+                            b: 3,
+                            construction: false,
+                        ),
+                        Arc(
+                            center: 1,
+                            start: 4,
+                            end: 3,
+                            construction: false,
+                        ),
+                        Line(
+                            a: 4,
+                            b: 5,
+                            construction: false,
+                        ),
+                        Arc(
+                            center: 0,
+                            start: 2,
+                            end: 5,
+                            construction: false,
+                        ),
+                        Line(
+                            a: 0,
+                            b: 1,
+                            construction: true,
+                        ),
+                    ],
+                    constraints: [
+                        Tangent(0, 3),
+                        Tangent(0, 1),
+                        Tangent(2, 3),
+                        Tangent(2, 1),
+                        Equal(3, 1),
+                    ],
+                ),
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Extrude1",
+            kind: Extrude(
+                sketch: Profiles(
+                    sketch: 0,
+                    points: [
+                        (0.0, 0.0),
+                    ],
+                ),
+                distance: 16.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Field1",
+            kind: Field(
+                bodies: [],
+                cell: 0.0,
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Fillet1",
+            kind: Fillet(
+                radius: 4.0,
+                edges: [],
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Shell1",
+            kind: Shell(
+                thickness: 1.6,
+                faces: [
+                    (
+                        body: 1,
+                        center: (0.0, 0.0, 16.0),
+                        normal: (0.0, 0.0, 1.0),
+                    ),
+                ],
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Extrude2",
+            kind: Extrude(
+                sketch: Rect(
+                    plane: XZ,
+                    offset: 0.0,
+                    center: (0.0, 9.0),
+                    size: (12.0, 6.0),
+                ),
+                distance: 20.0,
+                symmetric: false,
+                operation: Cut,
+            ),
+            suppressed: false,
+            target: None,
+        ),
+    ],
+    marker: 6,
+)

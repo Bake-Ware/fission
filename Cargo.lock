@@ -945,6 +945,7 @@ dependencies = [
  "egui-wgpu",
  "env_logger",
  "fission-f3d",
+ "fission-field",
  "fission-kernel",
  "fission-model",
  "fission-occt",
@@ -966,6 +967,14 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "fission-field"
+version = "0.1.0"
+dependencies = [
+ "fission-kernel",
+ "fission-model",
 ]
 
 [[package]]

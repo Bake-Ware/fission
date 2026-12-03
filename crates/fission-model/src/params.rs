@@ -190,6 +190,8 @@ impl FeatureKind {
             }
             FeatureKind::Split { offset, .. } => v.push(number("offset", "Plane offset", Length, offset)),
             FeatureKind::Scale { factor, .. } => v.push(number("factor", "Scale factor", Count, factor)),
+            FeatureKind::Blend { radius, .. } => v.push(number("radius", "Radius", Length, radius)),
+            FeatureKind::Field { cell, .. } => v.push(number("cell", "Mesh cell (0 = auto)", Length, cell)),
             FeatureKind::Move { translate, degrees, .. } => {
                 let [x, y, z] = translate;
                 v.extend([

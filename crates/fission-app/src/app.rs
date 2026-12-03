@@ -9,7 +9,7 @@ use fission_kernel::{EdgeHint, Kernel, Mesh, EDGE_MATCH_TOLERANCE};
 use fission_model::{
     interior_point, Axis, Curve3, Document, EdgeRef, FaceRef, FeatureKind, FeatureStatus, HoleKind, History, Operation, OriginPlane, PatternKind, Sketch,
 };
-use fission_occt::{Occt, Solid};
+use fission_occt::Occt;
 
 use crate::worker;
 
@@ -18,6 +18,11 @@ use crate::viewport::{DisplayBody, Highlights, Pick, Viewport};
 
 /// Finer deflection for STL export.
 const EXPORT_TOLERANCE: f64 = 0.01;
+
+/// The geometry kernel: OpenCascade, with field bodies beside its B-rep solids.
+pub type Geometry = fission_field::Hybrid<Occt>;
+/// A body of [`Geometry`]: a B-rep solid or a field.
+pub type Solid = fission_field::Solid<fission_occt::Solid>;
 
 /// A dialog open on one feature. `before` restores the document on Cancel.
 pub struct Edit {
@@ -610,6 +615,8 @@ impl FissionApp {
                     | FeatureKind::DeleteFace { .. }
                     | FeatureKind::Thread { .. }
                     | FeatureKind::Combine { .. }
+                    | FeatureKind::Blend { .. }
+                    | FeatureKind::Field { .. }
                     | FeatureKind::Move { .. }
                     | FeatureKind::Joint { .. }
                     | FeatureKind::Mirror { .. }
@@ -657,7 +664,9 @@ impl FissionApp {
                     }
                 }
             }
-            FeatureKind::Combine { tools, .. } => h.bodies = tools.iter().filter_map(|&t| self.display_body(t)).collect(),
+            FeatureKind::Combine { tools, .. } | FeatureKind::Blend { tools, .. } => {
+                h.bodies = tools.iter().filter_map(|&t| self.display_body(t)).collect()
+            }
             FeatureKind::Split { body: Some(b), .. } => h.bodies = self.display_body(*b).into_iter().collect(),
             FeatureKind::Thread { face, .. } => {
                 if let Some(bi) = self.display_body(face.body) {
@@ -671,7 +680,8 @@ impl FissionApp {
             | FeatureKind::Joint { bodies, .. }
             | FeatureKind::Mirror { bodies, .. }
             | FeatureKind::Pattern { bodies, .. }
-            | FeatureKind::Scale { bodies, .. } => {
+            | FeatureKind::Scale { bodies, .. }
+            | FeatureKind::Field { bodies, .. } => {
                 h.bodies = bodies.iter().filter_map(|&b| self.display_body(b)).collect()
             }
             _ => {}
@@ -833,7 +843,7 @@ impl FissionApp {
                 }
                 true
             }
-            Some(FeatureKind::Combine { target, tools, .. }) => {
+            Some(FeatureKind::Combine { target, tools, .. } | FeatureKind::Blend { target, tools, .. }) => {
                 let Some(owner) = body_owner else { return false };
                 if owner != *target {
                     toggle(tools, owner);
@@ -849,7 +859,8 @@ impl FissionApp {
             Some(
                 FeatureKind::Mirror { bodies, .. }
                 | FeatureKind::Pattern { bodies, .. }
-                | FeatureKind::Scale { bodies, .. },
+                | FeatureKind::Scale { bodies, .. }
+                | FeatureKind::Field { bodies, .. },
             ) => {
                 let Some(owner) = body_owner else { return false };
                 toggle(bodies, owner);
@@ -994,6 +1005,28 @@ impl FissionApp {
         }
         let target = picked[0];
         self.create(FeatureKind::Combine { target, tools: picked[1..].to_vec(), operation: Operation::Join, keep_tools: false });
+    }
+
+    /// MODIFY ▸ Blend: like Combine, with the seam rounded. The first
+    /// selected body is the target; by default the last body joins the one
+    /// before it.
+    pub fn new_blend(&mut self) {
+        let mut picked = self.selected_bodies();
+        if picked.len() < 2 {
+            picked = self.model_bodies.iter().rev().take(2).map(|(_, o)| *o).rev().collect();
+        }
+        if picked.len() < 2 {
+            self.notify("Blend needs two bodies", true);
+            return;
+        }
+        let target = picked[0];
+        self.create(FeatureKind::Blend { target, tools: picked[1..].to_vec(), operation: Operation::Join, radius: 3.0, keep_tools: false });
+    }
+
+    /// MODIFY ▸ Convert to Field: the selected bodies (or the last).
+    pub fn new_field(&mut self) {
+        let bodies = self.selected_bodies();
+        self.create(FeatureKind::Field { bodies, cell: 0.0 });
     }
 
     pub fn new_move(&mut self) {
@@ -2059,7 +2092,7 @@ fn demo_point(arg: &str) -> Option<[f64; 2]> {
 }
 
 /// Export visible bodies by file extension. Shared by the GUI and the CLI.
-pub fn export(kernel: &Occt, bodies: &[(String, Solid)], path: &Path) -> Result<(), String> {
+pub fn export(kernel: &Geometry, bodies: &[(String, Solid)], path: &Path) -> Result<(), String> {
     if bodies.is_empty() {
         return Err("nothing to export".into());
     }

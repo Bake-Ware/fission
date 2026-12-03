@@ -8,6 +8,7 @@ fission-kernel = { path = "../fission-kernel" }
 fission-model = { path = "../fission-model" }
 fission-f3d = { path = "../fission-f3d" }
 fission-occt = { path = "../fission-occt" }
+fission-field = { path = "../fission-field" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
 egui-wgpu = "0.36"
 glam = { version = "0.33", features = ["bytemuck"] }

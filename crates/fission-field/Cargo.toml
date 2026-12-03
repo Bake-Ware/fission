@@ -1,0 +1,10 @@
+[package]
+name = "fission-field"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+fission-kernel = { path = "../fission-kernel" }
+
+[dev-dependencies]
+fission-model = { path = "../fission-model" }

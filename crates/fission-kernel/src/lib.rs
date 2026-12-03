@@ -358,6 +358,22 @@ pub trait Kernel {
     fn fillet(&self, solid: &Self::Solid, edges: EdgeSelection, radius: f64) -> Result<Self::Solid>;
     fn chamfer(&self, solid: &Self::Solid, edges: EdgeSelection, distance: f64) -> Result<Self::Solid>;
 
+    /// A boolean whose seam is rounded to `radius`: a fillet where the
+    /// surfaces meet, and neither moved further than `radius` from there.
+    /// The result is a field body (a signed distance function, not faces),
+    /// so this can't fail the way a B-rep blend can; it has no edges to
+    /// pick and exports as a mesh.
+    fn blend(&self, a: &Self::Solid, b: &Self::Solid, op: BooleanOp, radius: f64) -> Result<Self::Solid> {
+        let _ = (a, b, op, radius);
+        Err(KernelError::Operation { op: "blend", reason: "not supported by this kernel".into() })
+    }
+    /// The same solid as a field body. `cell` is the size of the mesh cells
+    /// it is shown and exported with, in mm (0: chosen from its size).
+    fn to_field(&self, solid: &Self::Solid, cell: f64) -> Result<Self::Solid> {
+        let _ = (solid, cell);
+        Err(KernelError::Operation { op: "field", reason: "not supported by this kernel".into() })
+    }
+
     /// Hollow a solid to `thickness`, opening the given faces (none = closed void).
     fn shell(&self, solid: &Self::Solid, thickness: f64, open: &[FaceHint]) -> Result<Self::Solid>;
     /// Tilt `faces` by `degrees` (Fusion's Draft): they stay put where they

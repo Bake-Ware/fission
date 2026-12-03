@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use fission_kernel::{Kernel as _, Mesh};
 use fission_model::{Document, FeatureStatus, RegenCache};
-use fission_occt::{Occt, Solid};
+use fission_occt::Occt;
+
+use crate::app::{Geometry, Solid};
 use serde::{Deserialize, Serialize};
 
 /// Linear deflection for display meshes, in mm.
@@ -82,7 +84,7 @@ pub fn run_worker(port: &str) -> ExitCode {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone().expect("clone socket"));
     let mut writer = BufWriter::new(stream);
-    let mut state = Worker { kernel: Occt, cache: RegenCache::default(), meshes: HashMap::new() };
+    let mut state = Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new() };
     while let Ok(request) = read_frame::<Request>(&mut reader) {
         let reply = match request {
             Request::Regen { doc, base_marker } => state.regen(&doc, base_marker),
@@ -108,7 +110,7 @@ fn parse(doc: &str) -> Result<Document, String> {
 /// recent regenerations, and display meshes by solid, so an edit rebuilds
 /// and re-tessellates only what it changed.
 struct Worker {
-    kernel: Occt,
+    kernel: Geometry,
     cache: RegenCache<Solid>,
     /// By solid identity; holding the solid keeps its address from being reused.
     meshes: MeshCache,

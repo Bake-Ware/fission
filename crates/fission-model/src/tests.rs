@@ -81,6 +81,12 @@ impl Kernel for Fake {
     fn compound(&self, solids: &[String]) -> String {
         format!("C({})", solids.join(","))
     }
+    fn blend(&self, a: &String, b: &String, op: BooleanOp, radius: f64) -> Result<String> {
+        Ok(format!("blend{radius}/{op:?}({a},{b})"))
+    }
+    fn to_field(&self, s: &String, cell: f64) -> Result<String> {
+        Ok(format!("field{cell}({s})"))
+    }
     fn volume(&self, _: &String) -> f64 {
         1.0
     }
@@ -371,6 +377,53 @@ fn combine_cuts_and_consumes_tools() {
 
     doc.features[2].kind = FeatureKind::Combine { target: 0, tools: vec![0], operation: Operation::Join, keep_tools: true };
     assert!(matches!(doc.regenerate(&Fake).status[2], FeatureStatus::Error(_)));
+}
+
+#[test]
+fn blend_rounds_the_seam_and_consumes_tools() {
+    let mut doc = two_boxes();
+    doc.push(FeatureKind::Blend { target: 0, tools: vec![1], operation: Operation::Join, radius: 3.0, keep_tools: false });
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies.len(), 1);
+    assert_eq!(regen.bodies[0].solid, "blend3/Union(extrude(1@0),extrude(1@5))");
+    // The radius is a value like any other: typed, or an expression.
+    assert_eq!(doc.features[2].kind.values_mut().iter().map(|v| v.0).collect::<Vec<_>>(), ["radius"]);
+
+    // Like Combine: it needs an operation, tools, and a tool that isn't the target.
+    let blend = |target, tools, operation, radius| FeatureKind::Blend { target, tools, operation, radius, keep_tools: true };
+    for bad in [blend(0, vec![1], Operation::NewBody, 1.0), blend(0, vec![], Operation::Join, 1.0), blend(0, vec![0], Operation::Join, 1.0), blend(0, vec![1], Operation::Cut, -1.0)] {
+        doc.features[2].kind = bad;
+        assert!(matches!(doc.regenerate(&Fake).status[2], FeatureStatus::Error(_)));
+    }
+    doc.features[2].kind = blend(0, vec![1], Operation::Cut, 0.5);
+    let kept = doc.regenerate(&Fake);
+    assert_eq!(kept.bodies.len(), 2, "keep_tools leaves the tool");
+    assert_eq!(kept.bodies[0].solid, "blend0.5/Subtract(extrude(1@0),extrude(1@5))");
+
+    // Deleting the tool's feature leaves the blend pointing at nothing.
+    doc.remove(1);
+    assert!(matches!(doc.regenerate(&Fake).status[1], FeatureStatus::Error(_)));
+}
+
+#[test]
+fn field_converts_the_last_body_or_the_listed_ones() {
+    let mut doc = two_boxes();
+    doc.push(FeatureKind::Field { bodies: vec![], cell: 0.0 });
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[0].solid, "extrude(1@0)");
+    assert_eq!(regen.bodies[1].solid, "field0(extrude(1@5))");
+    doc.features[2].kind = FeatureKind::Field { bodies: vec![0, 1], cell: 0.25 };
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[0].solid, "field0.25(extrude(1@0))");
+    assert_eq!(regen.bodies[1].solid, "field0.25(extrude(1@5))");
+    // Both read back from text with their defaults.
+    let text = "(name: \"t\", marker: 2, features: [
+        (name: \"Field1\", kind: Field()),
+        (name: \"Blend1\", kind: Blend(target: 0, tools: [1], operation: Join, radius: 2.0)),
+    ])";
+    let read = Document::from_ron(text).unwrap();
+    assert_eq!(read.features[0].kind, FeatureKind::Field { bodies: vec![], cell: 0.0 });
+    assert_eq!(read.features[1].kind, FeatureKind::Blend { target: 0, tools: vec![1], operation: Operation::Join, radius: 2.0, keep_tools: false });
 }
 
 #[test]
