@@ -1,0 +1,99 @@
+# Scenes: organic skins with exact holes (experimental)
+
+A part for home 3D printing often wants two things at once: a free-form
+skin (a wrist gauntlet, a grip, an enclosure that hugs a board) and precise
+features in it (screw bores, standoffs, pockets). A field body does the
+first well: blends and shells can't fail. A B-rep body does the second
+well: a 3.2 mm bore is a 3.2 mm cylinder. A **scene** puts them together.
+
+- The **timeline** builds B-rep bodies as it always has, each with its own
+  feature history.
+- The **scene** is one boolean tree over those bodies and field shapes,
+  saved in the design file. It is what gets printed.
+- On export the scene comes out as **one watertight mesh**: the field
+  skin is meshed first, then sharp B-rep cuts and joins are applied to it
+  as exact mesh booleans, so holes keep the B-rep's precision whatever the
+  field's mesh cell size.
+
+## In a design file
+
+```ron
+scene: Some((
+    cell: 0.5,
+    root: Cut(
+        from: Union(blend: 5.0, nodes: [
+            Field(shape: Capsule(a: (0, -5, 0), b: (0, 115, 0), radius: 32, end_radius: 27)),
+            Body("Pad"),
+        ]),
+        tools: [
+            Field(shape: Capsule(a: (0, -5, 0), b: (0, 115, 0), radius: 29.6, end_radius: 24.6)),
+            Body("Bores"),
+        ],
+    ),
+)),
+```
+
+| Node | What it is |
+|---|---|
+| `Body("name")` | A body the timeline built, by its body name or the name of the feature that created it. |
+| `Field(shape: ..., blend: r)` | A field shape. `blend` is the radius it meets the nodes before it with. |
+| `Union(nodes: [...], blend: r)` | Everything in `nodes` joined. |
+| `Cut(from: ..., tools: [...], blend: r)` | `from` with each tool taken away. |
+| `Intersect(nodes: [...], blend: r)` | What all of `nodes` share. |
+| `Shell(node: ..., thickness: t)` | Hollowed inward to a closed wall `t` thick. Open it with a Cut or an Intersect. |
+
+Shapes, in world mm:
+
+| Shape | Fields |
+|---|---|
+| `Sphere` | `center`, `radius` |
+| `Capsule` | `a`, `b`, `radius` (at `a`), `end_radius` (at `b`; 0 or left out: the same). A tapered rod with round ends. |
+| `Box` | `center`, `size`, `round` (edge and corner radius) |
+
+A group's seams are rounded by the larger of its own `blend` and each
+node's. `cell` is the mesh cell size for field parts in mm; 0 picks their
+longest side over 256.
+
+## What happens to each seam
+
+| Seam | Done as | So |
+|---|---|---|
+| Blended (`blend` > 0) | A field blend. A B-rep body is taken as its field recipe, exact while every feature that built it has one (extrude, revolve, booleans, moves); otherwise measured from its mesh. | A true fillet between flat faces, close to one between curved faces. |
+| Sharp, fields on both sides | A field boolean. | Exact distances, meshed once at the end. |
+| Sharp, a B-rep body on either side | An exact boolean on meshes, after the field side is meshed. | The B-rep part is its own tessellation (0.01 mm on export): bores, slots and pockets stay crisp. |
+
+Put the precise cuts last, sharp, as B-rep bodies. In the gauntlet example
+the bores are vertices exactly on their 1.6 mm cylinder with facets within
+0.01 mm; cut in the field instead, at 1 mm cells, the same bores come out
+up to 0.14 mm off and with about ten facets round.
+
+## Using it
+
+```sh
+fission-app export docs/examples/claybox-gauntlet.fission out/gauntlet.3mf
+# exported the scene to out/gauntlet.3mf: 235704 triangles, closed, 1 piece,
+#   genus 4, volume 41737.6 mm³; 3 mesh boolean(s), field cells 0.500 mm
+fission-app render docs/examples/claybox-gauntlet.fission out/gauntlet.png --azimuth 35 --elevation 30
+fission-app export docs/examples/claybox-gauntlet.fission out/parts.3mf --bodies   # the timeline's bodies instead
+```
+
+The export line says whether the mesh is closed, how many pieces it is in,
+and its genus (holes through it), so an agent can check a print without
+opening it. Closed is checked the way STL and 3MF readers see the file,
+with corners at the same place taken as one. Where the solid pinches (two
+parts meeting along a single edge, or the field mesher's rare four-triangle
+edges on a shallow sharp rim), the two sheets' vertices are set a micron
+apart, so the file stays manifold. `render` and the viewport show the scene in place of the
+bodies it takes in; hide **Scene** in the browser to see and pick those
+bodies. STEP is refused for a scene: it is a mesh.
+
+## Not yet
+
+- Fields that read B-rep geometry live: distance from a body's face, keep-out
+  zones taken from a body instead of a shape.
+- Named knobs (an agent's "wrist width", "rib depth") shown as sliders and
+  handles; scene values don't take parameters or expressions yet.
+- A sculpting brush whose strokes land in the tree as field nodes.
+- Editing the scene in the UI: today it is edited in the design file.
+- Moving and patterning field nodes; more shapes (ellipsoids, sketch
+  profiles as field nodes without a timeline body).

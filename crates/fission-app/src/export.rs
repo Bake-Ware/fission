@@ -11,6 +11,8 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// The 3MF model document: one mesh object per body, all placed in the build.
+/// Vertices at the same position are written once: 3MF meshes are closed by
+/// their indices, and meshers split vertices where normals crease.
 fn model_xml(bodies: &[(String, Mesh)]) -> String {
     let mut x = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -19,11 +21,12 @@ fn model_xml(bodies: &[(String, Mesh)]) -> String {
     );
     for (i, (name, mesh)) in bodies.iter().enumerate() {
         x += &format!("<object id=\"{}\" type=\"model\" name=\"{}\"><mesh><vertices>\n", i + 1, xml_escape(name));
-        for p in &mesh.positions {
+        let (positions, triangles) = fission_field::meshbool::welded(mesh);
+        for p in positions.iter().map(|p| p.map(|c| c as f32)) {
             x += &format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", p[0], p[1], p[2]);
         }
         x += "</vertices><triangles>\n";
-        for t in mesh.indices.chunks_exact(3) {
+        for t in &triangles {
             x += &format!("<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", t[0], t[1], t[2]);
         }
         x += "</triangles></mesh></object>\n";
@@ -121,6 +124,17 @@ mod tests {
         assert!(model.contains("name=\"A &amp; B\""));
         assert!(model.contains("<triangle v1=\"0\" v2=\"1\" v3=\"2\"/>"));
         assert!(zip.by_name("[Content_Types].xml").is_ok() && zip.by_name("_rels/.rels").is_ok());
+    }
+
+    #[test]
+    fn three_mf_shares_vertices_at_the_same_place() {
+        // Two triangles of a square, each with its own copy of the diagonal.
+        let mut square = triangle();
+        square.positions.extend([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]]);
+        square.indices.extend([3, 4, 5]);
+        let model = model_xml(&[("Square".into(), square)]);
+        assert_eq!(model.matches("<vertex ").count(), 4);
+        assert!(model.contains("<triangle v1=\"1\" v2=\"3\" v3=\"2\"/>"), "{model}");
     }
 
     #[test]

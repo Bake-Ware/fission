@@ -13,6 +13,8 @@ mod history;
 pub mod thread;
 pub mod f3d;
 pub mod motion;
+pub mod scene;
+pub use scene::{Node, Scene};
 pub use curve::{Curve3, Path3d};
 pub use expr::{evaluate, evaluate_with, names_in, Quantity};
 pub use params::{dim_key, Driven, Field, Parameter};
@@ -524,6 +526,29 @@ pub enum FeatureKind {
     },
     /// Boolean between existing bodies (Fusion's Combine).
     Combine { target: usize, tools: Vec<usize>, operation: Operation, keep_tools: bool },
+    /// A Combine whose seam is rounded to `radius`: a fillet where the
+    /// bodies' surfaces meet, with neither moved further than `radius` from
+    /// there. The target becomes a field body (see [`FeatureKind::Field`]).
+    Blend {
+        target: usize,
+        tools: Vec<usize>,
+        operation: Operation,
+        radius: f64,
+        #[serde(default)]
+        keep_tools: bool,
+    },
+    /// Turn bodies (empty: the last) into field bodies: solids kept as a
+    /// distance function instead of faces. Joins, cuts, blends, shells and
+    /// all-edge fillets on a field body can't fail, and later features
+    /// applied to it stay exact; it has no faces or edges to pick and
+    /// exports as a mesh. `cell` is the size of the mesh cells it is shown
+    /// and exported with, in mm (0: chosen from its size).
+    Field {
+        #[serde(default)]
+        bodies: Vec<usize>,
+        #[serde(default)]
+        cell: f64,
+    },
     /// Move (or copy) bodies: rotate about an origin axis, then translate.
     Move {
         #[serde(default)]
@@ -891,6 +916,8 @@ impl FeatureKind {
             FeatureKind::Thread { .. } => "Thread",
             FeatureKind::Coil { .. } => "Coil",
             FeatureKind::Combine { .. } => "Combine",
+            FeatureKind::Blend { .. } => "Blend",
+            FeatureKind::Field { .. } => "Field",
             FeatureKind::Move { .. } => "Move",
             FeatureKind::Joint { .. } => "Joint",
             FeatureKind::Mirror { .. } => "Mirror",
@@ -934,11 +961,16 @@ pub struct Document {
     /// User parameters, usable by name in any value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<Parameter>,
+    /// One boolean tree over the timeline's bodies and field shapes,
+    /// exported as one watertight mesh (see [`scene`]). Without one, each
+    /// body exports on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
 }
 
 impl Default for Document {
     fn default() -> Self {
-        Document { name: "Untitled".into(), features: Vec::new(), marker: 0, parameters: Vec::new() }
+        Document { name: "Untitled".into(), features: Vec::new(), marker: 0, parameters: Vec::new(), scene: None }
     }
 }
 
@@ -1047,7 +1079,7 @@ impl Document {
                 | FeatureKind::DeleteFace { faces } => {
                     faces.iter_mut().for_each(|f| map(&mut f.body))
                 }
-                FeatureKind::Combine { target, tools, .. } => {
+                FeatureKind::Combine { target, tools, .. } | FeatureKind::Blend { target, tools, .. } => {
                     map(target);
                     tools.iter_mut().for_each(map);
                 }
@@ -1075,7 +1107,9 @@ impl Document {
                         }
                     }
                 }
-                FeatureKind::Mirror { bodies, .. } | FeatureKind::Scale { bodies, .. } => bodies.iter_mut().for_each(map),
+                FeatureKind::Mirror { bodies, .. } | FeatureKind::Scale { bodies, .. } | FeatureKind::Field { bodies, .. } => {
+                    bodies.iter_mut().for_each(map)
+                }
                 FeatureKind::Split { body: Some(b), .. } => map(b),
                 FeatureKind::Thread { face, .. } => map(&mut face.body),
                 FeatureKind::Loft { sections, .. } => sections.iter_mut().for_each(|s| map(&mut s.sketch)),
@@ -1731,6 +1765,38 @@ fn apply<K: Kernel>(
             }
             if !keep_tools {
                 bodies.retain(|b| !tools.contains(&b.created_by));
+            }
+            Ok(())
+        }
+        FeatureKind::Blend { target, tools, operation, radius, keep_tools } => {
+            let op = operation.boolean().ok_or("Blend needs Join, Cut or Intersect")?;
+            if tools.is_empty() {
+                return Err("select tool bodies to blend".into());
+            }
+            if tools.contains(target) {
+                return Err("a body can't be blended with itself".into());
+            }
+            if !(*radius >= 0.0) {
+                return Err("the blend radius can't be negative".into());
+            }
+            let tool_solids: Vec<K::Solid> =
+                tools.iter().map(|t| find_body(bodies, *t).map(|b| b.solid.clone())).collect::<Result<_, _>>()?;
+            let body = find_body(bodies, *target)?;
+            for tool in &tool_solids {
+                body.solid = kernel.blend(&body.solid, tool, op, *radius).map_err(err)?;
+            }
+            if !keep_tools {
+                bodies.retain(|b| !tools.contains(&b.created_by));
+            }
+            Ok(())
+        }
+        FeatureKind::Field { bodies: which, cell } => {
+            if !(*cell >= 0.0) {
+                return Err("the cell size can't be negative".into());
+            }
+            for owner in body_list(bodies, which)? {
+                let body = find_body(bodies, owner)?;
+                body.solid = kernel.to_field(&body.solid, *cell).map_err(err)?;
             }
             Ok(())
         }

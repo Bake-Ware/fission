@@ -542,6 +542,53 @@ fn fields(
             changed |= ui.checkbox(keep_tools, "Keep tools").changed();
             ui.end_row();
         }
+        FeatureKind::Blend { target, tools, operation, radius, keep_tools } => {
+            ui.label("Target body");
+            egui::ComboBox::from_id_salt("blend_target").selected_text(body_name(bases, *target)).show_ui(ui, |ui| {
+                for (name, owner) in bases {
+                    changed |= ui.selectable_value(target, *owner, name).changed();
+                }
+            });
+            ui.end_row();
+            let mut clear = false;
+            picked_label(ui, "Tool bodies", tools.len(), "Click bodies", &mut clear);
+            if clear {
+                tools.clear();
+                changed = true;
+            }
+            changed |= preview_row(ui, preview);
+            ui.label("Operation");
+            egui::ComboBox::from_id_salt("blend_op").selected_text(operation.label()).show_ui(ui, |ui| {
+                for op in [Operation::Join, Operation::Cut, Operation::Intersect] {
+                    changed |= ui.selectable_value(operation, op, op.label()).changed();
+                }
+            });
+            ui.end_row();
+            ui.label("Radius");
+            changed |= length(ui, radius, Some(0.0));
+            ui.end_row();
+            ui.label("");
+            changed |= ui.checkbox(keep_tools, "Keep tools").changed();
+            ui.end_row();
+            ui.label("");
+            ui.label(RichText::new("The result is a field body").color(theme::muted()));
+            ui.end_row();
+        }
+        FeatureKind::Field { bodies, cell } => {
+            let mut clear = false;
+            picked_label(ui, "Bodies", bodies.len(), "Last body (click to choose)", &mut clear);
+            if clear {
+                bodies.clear();
+                changed = true;
+            }
+            changed |= preview_row(ui, preview);
+            ui.label("Mesh cell");
+            changed |= length(ui, cell, Some(0.0));
+            ui.end_row();
+            ui.label("");
+            ui.label(RichText::new("0 picks a cell from the body's size").color(theme::muted()));
+            ui.end_row();
+        }
         FeatureKind::Move { bodies, translate, axis, degrees, copy } => {
             let mut clear = false;
             picked_label(ui, "Bodies", bodies.len(), "Last body (click to choose)", &mut clear);

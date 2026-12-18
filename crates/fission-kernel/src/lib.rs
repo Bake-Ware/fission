@@ -9,6 +9,9 @@ use std::io::{self, Write};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod scene;
+pub use scene::{SceneReport, Shape, Tree};
+
 pub type Vec3 = [f64; 3];
 
 /// A plane in 3D space that sketches live on.
@@ -357,6 +360,31 @@ pub trait Kernel {
     fn boolean(&self, a: &Self::Solid, b: &Self::Solid, op: BooleanOp) -> Result<Self::Solid>;
     fn fillet(&self, solid: &Self::Solid, edges: EdgeSelection, radius: f64) -> Result<Self::Solid>;
     fn chamfer(&self, solid: &Self::Solid, edges: EdgeSelection, distance: f64) -> Result<Self::Solid>;
+
+    /// A boolean whose seam is rounded to `radius`: a fillet where the
+    /// surfaces meet, and neither moved further than `radius` from there.
+    /// The result is a field body (a signed distance function, not faces),
+    /// so this can't fail the way a B-rep blend can; it has no edges to
+    /// pick and exports as a mesh.
+    fn blend(&self, a: &Self::Solid, b: &Self::Solid, op: BooleanOp, radius: f64) -> Result<Self::Solid> {
+        let _ = (a, b, op, radius);
+        Err(KernelError::Operation { op: "blend", reason: "not supported by this kernel".into() })
+    }
+    /// The same solid as a field body. `cell` is the size of the mesh cells
+    /// it is shown and exported with, in mm (0: chosen from its size).
+    fn to_field(&self, solid: &Self::Solid, cell: f64) -> Result<Self::Solid> {
+        let _ = (solid, cell);
+        Err(KernelError::Operation { op: "field", reason: "not supported by this kernel".into() })
+    }
+    /// A scene's boolean tree as one watertight mesh, for printing: field
+    /// parts meshed with cells `cell` mm across (0: chosen from their size),
+    /// B-rep parts tessellated to `tolerance`, and sharp booleans with a
+    /// B-rep part on either side done exactly on the meshes, so a B-rep cut
+    /// stays as true as its tessellation.
+    fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
+        let _ = (tree, tolerance, cell);
+        Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
+    }
 
     /// Hollow a solid to `thickness`, opening the given faces (none = closed void).
     fn shell(&self, solid: &Self::Solid, thickness: f64, open: &[FaceHint]) -> Result<Self::Solid>;

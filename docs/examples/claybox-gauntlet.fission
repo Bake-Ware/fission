@@ -1,0 +1,128 @@
+// A wrist gauntlet section: an organic forearm shell (field) with a deck
+// blended out of it, standoff posts blended onto the deck, and exact B-rep
+// bores (3.2 mm, for M2 heat-set inserts) and strap slots cut at the end.
+//
+// The timeline builds the B-rep parts, each with its own history. The scene
+// is the boolean tree that puts them together with the field shapes:
+//   fission-app export docs/examples/claybox-gauntlet.fission out/gauntlet.3mf
+(
+    name: "Claybox gauntlet",
+    features: [
+        (
+            name: "Pad",
+            kind: Extrude(
+                sketch: Rect(plane: XY, offset: 20.0, center: (0.0, 55.0), size: (44.0, 56.0)),
+                distance: 13.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+        ),
+        (
+            name: "Post sketch",
+            kind: Sketch(
+                plane: XY,
+                offset: 33.0,
+                sketch: (
+                    points: [
+                        (-15.0, 40.0),
+                        (15.0, 40.0),
+                        (-15.0, 70.0),
+                        (15.0, 70.0),
+                    ],
+                    curves: [
+                        Circle(center: 0, radius: 3.5),
+                        Circle(center: 1, radius: 3.5),
+                        Circle(center: 2, radius: 3.5),
+                        Circle(center: 3, radius: 3.5),
+                    ],
+                    constraints: [],
+                ),
+            ),
+        ),
+        (
+            name: "Posts",
+            kind: Extrude(
+                sketch: Profiles(sketch: 1, points: [(-15.0, 40.0), (15.0, 40.0), (-15.0, 70.0), (15.0, 70.0)]),
+                distance: 6.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+        ),
+        (
+            name: "Bore sketch",
+            kind: Sketch(
+                plane: XY,
+                offset: 31.0,
+                sketch: (
+                    points: [
+                        (-15.0, 40.0),
+                        (15.0, 40.0),
+                        (-15.0, 70.0),
+                        (15.0, 70.0),
+                    ],
+                    curves: [
+                        Circle(center: 0, radius: 1.6),
+                        Circle(center: 1, radius: 1.6),
+                        Circle(center: 2, radius: 1.6),
+                        Circle(center: 3, radius: 1.6),
+                    ],
+                    constraints: [],
+                ),
+            ),
+        ),
+        (
+            name: "Bores",
+            kind: Extrude(
+                sketch: Profiles(sketch: 3, points: [(-15.0, 40.0), (15.0, 40.0), (-15.0, 70.0), (15.0, 70.0)]),
+                distance: 8.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+        ),
+        (
+            name: "Slot A",
+            kind: Extrude(
+                sketch: Rect(plane: YZ, offset: -45.0, center: (18.0, 2.0), size: (20.0, 4.0)),
+                distance: 90.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+        ),
+        (
+            name: "Slot B",
+            kind: Extrude(
+                sketch: Rect(plane: YZ, offset: -45.0, center: (92.0, 2.0), size: (20.0, 4.0)),
+                distance: 90.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+        ),
+    ],
+    marker: 7,
+    scene: Some((
+        // Field parts are meshed with 0.5 mm cells; the B-rep cuts are exact.
+        cell: 0.5,
+        root: Cut(
+            from: Union(blend: 1.5, nodes: [
+                Intersect(nodes: [
+                    // The forearm's skin, wider at the elbow end, with the deck grown out of it.
+                    Union(blend: 5.0, nodes: [
+                        Field(shape: Capsule(a: (0.0, -5.0, 0.0), b: (0.0, 115.0, 0.0), radius: 32.0, end_radius: 27.0)),
+                        Body("Pad"),
+                    ]),
+                    // Trim the ends and the underside open.
+                    Field(shape: Box(center: (0.0, 55.0, 16.0), size: (100.0, 100.0, 48.0))),
+                ]),
+                Body("Posts"),
+            ]),
+            tools: [
+                // Keep-out: the arm itself, 2.4 mm inside the skin.
+                Field(shape: Capsule(a: (0.0, -5.0, 0.0), b: (0.0, 115.0, 0.0), radius: 29.6, end_radius: 24.6)),
+                // Sharp B-rep cuts, applied to the mesh: exact.
+                Body("Bores"),
+                Body("Slot A"),
+                Body("Slot B"),
+            ],
+        ),
+    )),
+)

@@ -9,7 +9,7 @@ use fission_kernel::{EdgeHint, Kernel, Mesh, EDGE_MATCH_TOLERANCE};
 use fission_model::{
     interior_point, Axis, Curve3, Document, EdgeRef, FaceRef, FeatureKind, FeatureStatus, HoleKind, History, Operation, OriginPlane, PatternKind, Sketch,
 };
-use fission_occt::{Occt, Solid};
+use fission_occt::Occt;
 
 use crate::worker;
 
@@ -17,7 +17,13 @@ use crate::ui;
 use crate::viewport::{DisplayBody, Highlights, Pick, Viewport};
 
 /// Finer deflection for STL export.
-const EXPORT_TOLERANCE: f64 = 0.01;
+/// Linear deflection for exported meshes, in mm.
+pub const EXPORT_TOLERANCE: f64 = 0.01;
+
+/// The geometry kernel: OpenCascade, with field bodies beside its B-rep solids.
+pub type Geometry = fission_field::Hybrid<Occt>;
+/// A body of [`Geometry`]: a B-rep solid or a field.
+pub type Solid = fission_field::Solid<fission_occt::Solid>;
 
 /// A dialog open on one feature. `before` restores the document on Cancel.
 pub struct Edit {
@@ -58,6 +64,9 @@ pub struct FissionApp {
     pub bodies: Vec<DisplayBody>,
     /// Bodies hidden in the browser, by creating feature.
     pub hidden: HashSet<usize>,
+    /// Bodies the design's scene takes in, by creating feature: hidden
+    /// while the scene (`worker::SCENE_BODY`) is shown.
+    pub scene_takes: Vec<usize>,
     /// While editing: bodies that exist before the edited feature (name, creating feature).
     pub edit_base: Vec<(String, usize)>,
     /// Show the edited fillet/chamfer's result instead of the pickable base.
@@ -116,6 +125,7 @@ impl FissionApp {
             model_bodies: Vec::new(),
             bodies: Vec::new(),
             hidden: HashSet::new(),
+            scene_takes: Vec::new(),
             edit_base: Vec::new(),
             edit_preview: false,
             regen_sketches: Vec::new(),
@@ -492,18 +502,24 @@ impl FissionApp {
         self.model_bodies = result.bodies.iter().map(|b| (b.name.clone(), b.created_by)).collect();
         self.edit_base = result.base.iter().flatten().map(|b| (b.name.clone(), b.created_by)).collect();
 
-        let shown = match result.base {
-            Some(base) if self.editing_pick_feature() && !self.edit_preview => base,
-            _ => result.bodies,
+        // A dialog picking on the model shows the bodies, not the scene.
+        let (shown, scene) = match result.base {
+            Some(base) if self.editing_pick_feature() && !self.edit_preview => (base, None),
+            _ => (result.bodies, result.scene),
         };
-        self.bodies = shown
+        let named = job.doc.scene.as_ref().map(|s| s.root.bodies()).unwrap_or_default();
+        self.scene_takes = match &scene {
+            Some(_) => named
+                .iter()
+                .filter_map(|n| job.doc.find_named(shown.iter().map(|b| (b.name.as_str(), b.created_by)), n))
+                .map(|i| shown[i].created_by)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.bodies = scene
             .into_iter()
-            .map(|b| DisplayBody {
-                visible: !self.hidden.contains(&b.created_by),
-                name: b.name,
-                mesh: b.mesh,
-                created_by: b.created_by,
-            })
+            .chain(shown)
+            .map(|b| DisplayBody { visible: self.body_shown(b.created_by), name: b.name, mesh: b.mesh, created_by: b.created_by })
             .collect();
         self.regen_ms = job.started.elapsed().as_secs_f32() * 1000.0;
         // New meshes replace any joint preview's.
@@ -518,14 +534,21 @@ impl FissionApp {
         }
     }
 
+    /// Whether a body is shown: not hidden, and not taken into a shown scene.
+    pub fn body_shown(&self, created_by: usize) -> bool {
+        let in_scene = self.scene_takes.contains(&created_by) && !self.hidden.contains(&crate::worker::SCENE_BODY);
+        !self.hidden.contains(&created_by) && !in_scene
+    }
+
     pub fn set_body_visible(&mut self, created_by: usize, visible: bool) {
         if visible {
             self.hidden.remove(&created_by);
         } else {
             self.hidden.insert(created_by);
         }
-        for body in self.bodies.iter_mut().filter(|b| b.created_by == created_by) {
-            body.visible = visible;
+        // Showing or hiding the scene hides or shows the bodies it takes in.
+        for i in 0..self.bodies.len() {
+            self.bodies[i].visible = self.body_shown(self.bodies[i].created_by);
         }
         self.viewport.bodies_changed(&self.bodies);
         self.refresh_canvases();
@@ -610,6 +633,8 @@ impl FissionApp {
                     | FeatureKind::DeleteFace { .. }
                     | FeatureKind::Thread { .. }
                     | FeatureKind::Combine { .. }
+                    | FeatureKind::Blend { .. }
+                    | FeatureKind::Field { .. }
                     | FeatureKind::Move { .. }
                     | FeatureKind::Joint { .. }
                     | FeatureKind::Mirror { .. }
@@ -657,7 +682,9 @@ impl FissionApp {
                     }
                 }
             }
-            FeatureKind::Combine { tools, .. } => h.bodies = tools.iter().filter_map(|&t| self.display_body(t)).collect(),
+            FeatureKind::Combine { tools, .. } | FeatureKind::Blend { tools, .. } => {
+                h.bodies = tools.iter().filter_map(|&t| self.display_body(t)).collect()
+            }
             FeatureKind::Split { body: Some(b), .. } => h.bodies = self.display_body(*b).into_iter().collect(),
             FeatureKind::Thread { face, .. } => {
                 if let Some(bi) = self.display_body(face.body) {
@@ -671,7 +698,8 @@ impl FissionApp {
             | FeatureKind::Joint { bodies, .. }
             | FeatureKind::Mirror { bodies, .. }
             | FeatureKind::Pattern { bodies, .. }
-            | FeatureKind::Scale { bodies, .. } => {
+            | FeatureKind::Scale { bodies, .. }
+            | FeatureKind::Field { bodies, .. } => {
                 h.bodies = bodies.iter().filter_map(|&b| self.display_body(b)).collect()
             }
             _ => {}
@@ -833,7 +861,7 @@ impl FissionApp {
                 }
                 true
             }
-            Some(FeatureKind::Combine { target, tools, .. }) => {
+            Some(FeatureKind::Combine { target, tools, .. } | FeatureKind::Blend { target, tools, .. }) => {
                 let Some(owner) = body_owner else { return false };
                 if owner != *target {
                     toggle(tools, owner);
@@ -849,7 +877,8 @@ impl FissionApp {
             Some(
                 FeatureKind::Mirror { bodies, .. }
                 | FeatureKind::Pattern { bodies, .. }
-                | FeatureKind::Scale { bodies, .. },
+                | FeatureKind::Scale { bodies, .. }
+                | FeatureKind::Field { bodies, .. },
             ) => {
                 let Some(owner) = body_owner else { return false };
                 toggle(bodies, owner);
@@ -994,6 +1023,28 @@ impl FissionApp {
         }
         let target = picked[0];
         self.create(FeatureKind::Combine { target, tools: picked[1..].to_vec(), operation: Operation::Join, keep_tools: false });
+    }
+
+    /// MODIFY ▸ Blend: like Combine, with the seam rounded. The first
+    /// selected body is the target; by default the last body joins the one
+    /// before it.
+    pub fn new_blend(&mut self) {
+        let mut picked = self.selected_bodies();
+        if picked.len() < 2 {
+            picked = self.model_bodies.iter().rev().take(2).map(|(_, o)| *o).rev().collect();
+        }
+        if picked.len() < 2 {
+            self.notify("Blend needs two bodies", true);
+            return;
+        }
+        let target = picked[0];
+        self.create(FeatureKind::Blend { target, tools: picked[1..].to_vec(), operation: Operation::Join, radius: 3.0, keep_tools: false });
+    }
+
+    /// MODIFY ▸ Convert to Field: the selected bodies (or the last).
+    pub fn new_field(&mut self) {
+        let bodies = self.selected_bodies();
+        self.create(FeatureKind::Field { bodies, cell: 0.0 });
     }
 
     pub fn new_move(&mut self) {
@@ -1778,7 +1829,7 @@ impl FissionApp {
             let hidden: Vec<usize> = self.hidden.iter().copied().collect();
             let exported = self.kernel().export(&self.doc, &hidden, &path);
             match exported {
-                Ok(()) => self.notify(format!("Exported {}", path.display()), false),
+                Ok(summary) => self.notify(summary, false),
                 Err(e) => self.notify(format!("Export failed: {e}"), true),
             }
         }
@@ -2059,35 +2110,39 @@ fn demo_point(arg: &str) -> Option<[f64; 2]> {
 }
 
 /// Export visible bodies by file extension. Shared by the GUI and the CLI.
-pub fn export(kernel: &Occt, bodies: &[(String, Solid)], path: &Path) -> Result<(), String> {
+pub fn export(kernel: &Geometry, bodies: &[(String, Solid)], path: &Path) -> Result<(), String> {
     if bodies.is_empty() {
         return Err("nothing to export".into());
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let meshes = || -> Result<Vec<(String, Mesh)>, String> {
-        bodies
-            .iter()
-            .map(|(name, solid)| kernel.tessellate(solid, EXPORT_TOLERANCE).map(|m| (name.clone(), m)).map_err(|e| e.to_string()))
-            .collect()
-    };
+    if ext == "step" || ext == "stp" {
+        let chosen: Vec<Solid> = bodies.iter().map(|(_, s)| s.clone()).collect();
+        return kernel.export_step(&chosen, path).map_err(|e| e.to_string());
+    }
+    let meshes = bodies
+        .iter()
+        .map(|(name, solid)| kernel.tessellate(solid, EXPORT_TOLERANCE).map(|m| (name.clone(), m)).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    write_meshes(&meshes, path)
+}
+
+/// Write meshes by file extension: STL (all in one), 3MF or OBJ (one object each).
+pub fn write_meshes(meshes: &[(String, Mesh)], path: &Path) -> Result<(), String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "3mf" => crate::export::write_3mf(path, &meshes()?),
-        "obj" => crate::export::write_obj(path, &meshes()?),
+        "3mf" => crate::export::write_3mf(path, meshes),
+        "obj" => crate::export::write_obj(path, meshes),
         "stl" => {
             let mut combined = Mesh::default();
-            for (_, solid) in bodies {
-                let mesh = kernel.tessellate(solid, EXPORT_TOLERANCE).map_err(|e| e.to_string())?;
+            for (_, mesh) in meshes {
                 let base = combined.positions.len() as u32;
-                combined.positions.extend(mesh.positions);
+                combined.positions.extend(&mesh.positions);
                 combined.indices.extend(mesh.indices.iter().map(|i| base + i));
             }
             let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
             combined.write_stl(std::io::BufWriter::new(file)).map_err(|e| e.to_string())
         }
-        "step" | "stp" => {
-            let chosen: Vec<Solid> = bodies.iter().map(|(_, s)| s.clone()).collect();
-            kernel.export_step(&chosen, path).map_err(|e| e.to_string())
-        }
+        "step" | "stp" => Err("a scene is a mesh: export it as .stl, .3mf or .obj".into()),
         other => Err(format!("unsupported export format '.{other}' (use .stl, .3mf, .obj or .step)")),
     }
 }
