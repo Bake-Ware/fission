@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Profile, Result, Seg3, SweepFrame, Vec3};
+use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
 
 use crate::fields::{Fields, FieldSolid};
 use crate::Field;
@@ -21,7 +21,7 @@ pub struct Hybrid<K>(pub K);
 
 pub struct Body<S> {
     /// The wrapped kernel's solid; a field body has none.
-    brep: Option<S>,
+    pub(crate) brep: Option<S>,
     /// The body as a field: all a field body is, and a B-rep body's recipe
     /// while it has one.
     field: Option<FieldSolid>,
@@ -117,6 +117,10 @@ impl<K: Kernel> Kernel for Hybrid<K> {
 
     fn to_field(&self, solid: &Self::Solid, cell: f64) -> Result<Self::Solid> {
         Ok(field(Fields.to_field(&self.as_field(solid, "field")?, cell)?))
+    }
+
+    fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
+        crate::scene::mesh_scene(self, tree, tolerance, cell)
     }
 
     fn fillet(&self, solid: &Self::Solid, edges: EdgeSelection, radius: f64) -> Result<Self::Solid> {

@@ -9,6 +9,9 @@ use std::io::{self, Write};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod scene;
+pub use scene::{SceneReport, Shape, Tree};
+
 pub type Vec3 = [f64; 3];
 
 /// A plane in 3D space that sketches live on.
@@ -372,6 +375,15 @@ pub trait Kernel {
     fn to_field(&self, solid: &Self::Solid, cell: f64) -> Result<Self::Solid> {
         let _ = (solid, cell);
         Err(KernelError::Operation { op: "field", reason: "not supported by this kernel".into() })
+    }
+    /// A scene's boolean tree as one watertight mesh, for printing: field
+    /// parts meshed with cells `cell` mm across (0: chosen from their size),
+    /// B-rep parts tessellated to `tolerance`, and sharp booleans with a
+    /// B-rep part on either side done exactly on the meshes, so a B-rep cut
+    /// stays as true as its tessellation.
+    fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
+        let _ = (tree, tolerance, cell);
+        Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
     }
 
     /// Hollow a solid to `thickness`, opening the given faces (none = closed void).

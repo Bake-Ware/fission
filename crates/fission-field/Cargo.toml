@@ -5,6 +5,7 @@ version.workspace = true
 
 [dependencies]
 fission-kernel = { path = "../fission-kernel" }
+manifold-rust = { version = "0.19", features = ["parallel"] }
 
 [dev-dependencies]
 fission-model = { path = "../fission-model" }

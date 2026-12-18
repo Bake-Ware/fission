@@ -13,6 +13,8 @@ mod history;
 pub mod thread;
 pub mod f3d;
 pub mod motion;
+pub mod scene;
+pub use scene::{Node, Scene};
 pub use curve::{Curve3, Path3d};
 pub use expr::{evaluate, evaluate_with, names_in, Quantity};
 pub use params::{dim_key, Driven, Field, Parameter};
@@ -959,11 +961,16 @@ pub struct Document {
     /// User parameters, usable by name in any value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<Parameter>,
+    /// One boolean tree over the timeline's bodies and field shapes,
+    /// exported as one watertight mesh (see [`scene`]). Without one, each
+    /// body exports on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
 }
 
 impl Default for Document {
     fn default() -> Self {
-        Document { name: "Untitled".into(), features: Vec::new(), marker: 0, parameters: Vec::new() }
+        Document { name: "Untitled".into(), features: Vec::new(), marker: 0, parameters: Vec::new(), scene: None }
     }
 }
 

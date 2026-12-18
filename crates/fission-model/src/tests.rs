@@ -1,4 +1,5 @@
 use super::*;
+use fission_kernel::Tree;
 use fission_kernel::{KernelError, Mesh, Result, Vec3};
 use std::path::Path;
 
@@ -1309,4 +1310,63 @@ fn pattern_follows_a_path() {
     assert!(matches!(&doc.features[pattern].kind, FeatureKind::Pattern { bodies, pattern: PatternKind::Path { path: Some(PathRef { sketch: 0, .. }), .. }, .. } if bodies == &[ball]));
     assert_eq!(regen.bodies.len(), 1, "joined into the ball");
     assert!(regen.bodies[0].solid.contains("T[30.0, 0.0, 0.0]"), "{}", regen.bodies[0].solid);
+}
+
+/// A design with two bodies, one named by its feature and one by `body_name`.
+fn scene_doc(root: Node) -> Document {
+    let mut doc = Document::default();
+    doc.push(FeatureKind::Extrude {
+        sketch: Sketch::Rect { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], size: [10.0, 10.0] },
+        distance: 4.0,
+        symmetric: false,
+        operation: Operation::NewBody,
+    });
+    doc.push(FeatureKind::Extrude {
+        sketch: Sketch::Circle { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], radius: 1.0 },
+        distance: 9.0,
+        symmetric: false,
+        operation: Operation::NewBody,
+    });
+    doc.features[0].name = "Plate".into();
+    doc.features[1].body_name = Some("Bore".into());
+    doc.scene = Some(Scene { cell: 0.0, root });
+    doc
+}
+
+#[test]
+fn a_scene_names_bodies_and_carries_blends() {
+    let ball = |blend| Node::Field { shape: fission_kernel::Shape::Sphere { center: [0.0; 3], radius: 3.0 }, blend };
+    let root = Node::Cut {
+        from: Box::new(Node::Union { nodes: vec![Node::Body("Plate".into()), ball(2.0), ball(0.0)], blend: 0.5 }),
+        tools: vec![Node::Body("Bore".into())],
+        blend: 0.0,
+    };
+    let doc = scene_doc(root.clone());
+    // The file format carries it.
+    let back = Document::from_ron(&doc.to_ron().unwrap()).unwrap();
+    assert_eq!(back.scene, doc.scene);
+    let regen = doc.regenerate(&Fake);
+    let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
+    let Tree::Combine { op: BooleanOp::Subtract, nodes } = &tree else { panic!("{tree:?}") };
+    assert!(matches!(&nodes[1], (Tree::Solid(s), r) if s == "extrude(9@0)" && *r == 0.0));
+    let Tree::Combine { op: BooleanOp::Union, nodes: joined } = &nodes[0].0 else { panic!() };
+    // The plate by its feature's name; each node meets the rest with the
+    // larger of the group's blend and its own.
+    assert!(matches!(&joined[0].0, Tree::Solid(s) if s == "extrude(4@0)"));
+    assert_eq!(joined.iter().map(|n| n.1).collect::<Vec<_>>(), [0.5, 2.0, 0.5]);
+    assert_eq!(doc.scene.as_ref().unwrap().root.bodies(), ["Plate", "Bore"]);
+}
+
+#[test]
+fn a_scene_explains_what_it_cannot_build() {
+    let doc = scene_doc(Node::Union { nodes: vec![Node::Body("Plate".into()), Node::Body("Lid".into())], blend: 0.0 });
+    let regen = doc.regenerate(&Fake);
+    let e = doc.scene_tree(&regen.bodies).unwrap().unwrap_err();
+    assert!(e.contains("\"Lid\"") && e.contains("Body1") && e.contains("Bore"), "{e}");
+    let doc = scene_doc(Node::Field { shape: fission_kernel::Shape::Sphere { center: [0.0; 3], radius: -1.0 }, blend: 0.0 });
+    assert!(doc.scene_tree(&regen.bodies).unwrap().is_err());
+    let doc = scene_doc(Node::Intersect { nodes: vec![], blend: 0.0 });
+    assert!(doc.scene_tree(&regen.bodies).unwrap().unwrap_err().contains("empty Intersect"));
+    // No scene, no tree; old files load without one.
+    assert!(Document::default().scene_tree::<String>(&[]).is_none());
 }

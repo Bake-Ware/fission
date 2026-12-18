@@ -427,7 +427,7 @@ impl Groups {
 /// Turn shared-vertex triangles into a display mesh: split into faces where
 /// the surface creases, with smooth normals inside each face, the creases as
 /// edges, and each face's area, middle and the body's volume.
-fn finish(positions: &[Vec3], triangles: &[[u32; 3]], cell: f64) -> Mesh {
+pub(crate) fn finish(positions: &[Vec3], triangles: &[[u32; 3]], cell: f64) -> Mesh {
     let corner = |t: &[u32; 3], i: usize| positions[t[i] as usize];
     // Twice each triangle's area, along its normal.
     let weights: Vec<Vec3> = triangles

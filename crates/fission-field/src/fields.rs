@@ -56,13 +56,18 @@ impl FieldSolid {
 
     /// The body's mesh at `tolerance`, made once.
     pub fn mesh(&self, tolerance: f64) -> Rc<Mesh> {
-        let Some(cell) = self.cell_for(tolerance) else { return Rc::new(Mesh::default()) };
+        self.mesh_with_cell(tolerance).0
+    }
+
+    /// The body's mesh at `tolerance`, and the cell size it was made with.
+    pub fn mesh_with_cell(&self, tolerance: f64) -> (Rc<Mesh>, f64) {
+        let Some(cell) = self.cell_for(tolerance) else { return (Rc::new(Mesh::default()), 0.0) };
         if let Some((_, mesh)) = self.0.meshes.borrow().iter().find(|(c, _)| *c == cell) {
-            return mesh.clone();
+            return (mesh.clone(), cell);
         }
         let mesh = Rc::new(crate::mesh::build(&self.0.field, cell));
         self.0.meshes.borrow_mut().push((cell, mesh.clone()));
-        mesh
+        (mesh, cell)
     }
 }
 

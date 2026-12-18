@@ -11,6 +11,10 @@
 //! - [`Field`]: the tree of solids and operations.
 //! - [`mesh`]: a field as a triangle mesh, keeping sharp edges sharp.
 //! - [`Hybrid`]: any [`Kernel`] plus field bodies, behind the same trait.
+//! - [`meshbool`]: exact booleans on closed meshes, and with them
+//!   [`Kernel::mesh_scene`]: a scene's tree of field shapes and B-rep
+//!   bodies as one watertight mesh, B-rep cuts applied after the field is
+//!   meshed so they stay exact.
 //!
 //! [`Profile`]: fission_kernel::Profile
 //! [`Kernel`]: fission_kernel::Kernel
@@ -19,8 +23,10 @@ mod field;
 mod fields;
 mod hybrid;
 pub mod mesh;
+pub mod meshbool;
 pub mod profile;
 mod sampled;
+mod scene;
 
 pub use field::{Edge, Field};
 pub use fields::{FieldSolid, Fields};

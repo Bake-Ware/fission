@@ -55,6 +55,12 @@ enum Node {
     Moved { a: Field, back: Affine, there: Affine, scale: f64 },
     /// A triangle mesh's distance: what a B-rep body with no recipe becomes.
     Sampled(Arc<MeshSdf>),
+    Sphere { center: Vec3, radius: f64 },
+    /// A rod from `a` to `b` with ball ends, radius `ra` at `a` and `rb` at
+    /// `b`, the two balls' common tangent cone between them.
+    RoundCone { a: Vec3, b: Vec3, ra: f64, rb: f64 },
+    /// An axis-aligned box, `half` its half-size, edges rounded by `round`.
+    Cuboid { center: Vec3, half: Vec3, round: f64 },
 }
 
 /// A sketch plane's axes.
@@ -228,6 +234,30 @@ fn eased_guard(x: f64, y: f64, reach: f64) -> f64 {
     -(-sharp).min(-x.min(y) - reach).max(0.0)
 }
 
+/// Exact distance to a rod from `a` to `b` with ball ends of radius `ra` and
+/// `rb`, whose sides are the cone tangent to both balls (neither ball inside
+/// the other). After Inigo Quilez's round cone.
+fn round_cone(p: Vec3, a: Vec3, b: Vec3, ra: f64, rb: f64) -> f64 {
+    let ba = sub(b, a);
+    let l2 = dot(ba, ba);
+    let rr = ra - rb;
+    let a2 = l2 - rr * rr;
+    let pa = sub(p, a);
+    let y = dot(pa, ba);
+    let z = y - l2;
+    let off = sub(pa.map(|x| x * l2), ba.map(|x| x * y));
+    let x2 = dot(off, off);
+    let (y2, z2) = (y * y * l2, z * z * l2);
+    let k = rr.signum() * rr * rr * x2;
+    if z.signum() * a2 * z2 > k {
+        return (x2 + z2).sqrt() / l2 - rb;
+    }
+    if y.signum() * a2 * y2 < k {
+        return (x2 + y2).sqrt() / l2 - ra;
+    }
+    ((x2 * a2 / l2).sqrt() + y * rr) / l2 - ra
+}
+
 type Box3 = Option<(Vec3, Vec3)>;
 
 fn box_of(points: impl IntoIterator<Item = Vec3>) -> Box3 {
@@ -302,6 +332,40 @@ impl Field {
         Field::new(Node::Shell { a: self.clone(), thickness, open })
     }
 
+    /// A ball.
+    pub fn sphere(center: Vec3, radius: f64) -> Field {
+        Field::new(Node::Sphere { center, radius })
+    }
+
+    /// A rod from `a` to `b` with round ends, radius `ra` at `a` and `rb` at
+    /// `b`. When one ball holds the other, that ball alone.
+    pub fn capsule(a: Vec3, b: Vec3, ra: f64, rb: f64) -> Field {
+        let length = fission_kernel::dist(a, b);
+        if length <= (ra - rb).abs() {
+            return if ra >= rb { Field::sphere(a, ra) } else { Field::sphere(b, rb) };
+        }
+        Field::new(Node::RoundCone { a, b, ra, rb })
+    }
+
+    /// An axis-aligned box `size` across, centered on `center`, its edges
+    /// and corners rounded by `round`.
+    pub fn cuboid(center: Vec3, size: Vec3, round: f64) -> Field {
+        let half = size.map(|s| s / 2.0);
+        let round = round.clamp(0.0, half.iter().copied().fold(f64::INFINITY, f64::min));
+        Field::new(Node::Cuboid { center, half, round })
+    }
+
+    /// A scene's field primitive.
+    pub fn shape(shape: &fission_kernel::Shape) -> Result<Field, String> {
+        use fission_kernel::Shape;
+        shape.check()?;
+        Ok(match *shape {
+            Shape::Sphere { center, radius } => Field::sphere(center, radius),
+            Shape::Capsule { a, b, radius, .. } => Field::capsule(a, b, radius, shape.end_radius()),
+            Shape::Box { center, size, round } => Field::cuboid(center, size, round),
+        })
+    }
+
     /// The distance to a triangle mesh (closed, outward-facing).
     pub fn sampled(mesh: &Mesh) -> Result<Field, String> {
         Ok(Field::new(Node::Sampled(Arc::new(MeshSdf::new(mesh)?))))
@@ -362,7 +426,12 @@ impl Field {
         };
         let pick = |own: Edge| if own == Edge::Sharp { edge } else { own };
         match &*self.0 {
-            Node::Empty | Node::Sampled(_) => self.clone(),
+            // Smooth all over already.
+            Node::Empty | Node::Sampled(_) | Node::Sphere { .. } | Node::RoundCone { .. } => self.clone(),
+            Node::Cuboid { center, half, round } => match edge {
+                Edge::Round(r) => Field::new(Node::Cuboid { center: *center, half: *half, round: round.max(r.min(half.iter().copied().fold(f64::INFINITY, f64::min))) }),
+                _ => self.clone(),
+            },
             Node::Extrude { frame, shape, lo, hi, rim } => {
                 Field::new(Node::Extrude { frame: *frame, shape: shape.eased(size, chamfer), lo: *lo, hi: *hi, rim: pick(*rim) })
             }
@@ -438,6 +507,13 @@ impl Field {
             }
             Node::Moved { a, back, scale, .. } => scale * a.eval(back.apply(p)),
             Node::Sampled(mesh) => mesh.distance(p),
+            Node::Sphere { center, radius } => fission_kernel::dist(p, *center) - radius,
+            Node::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb),
+            Node::Cuboid { center, half, round } => {
+                let q: Vec3 = std::array::from_fn(|k| (p[k] - center[k]).abs() - half[k] + round);
+                let out = q.map(|x| x.max(0.0));
+                dot(out, out).sqrt() + q[0].max(q[1]).max(q[2]).min(0.0) - round
+            }
         }
     }
 
@@ -490,6 +566,9 @@ impl Field {
             Node::Shell { a, .. } => a.bounds(),
             Node::Moved { a, there, .. } => box_of(corners(a.bounds()?).map(|c| there.apply(c))),
             Node::Sampled(mesh) => Some(mesh.bounds()),
+            Node::Sphere { center, radius } => Some((center.map(|c| c - radius), center.map(|c| c + radius))),
+            Node::RoundCone { a, b, ra, rb } => box_of([a.map(|c| c - ra), a.map(|c| c + ra), b.map(|c| c - rb), b.map(|c| c + rb)]),
+            Node::Cuboid { center, half, .. } => Some((std::array::from_fn(|k| center[k] - half[k]), std::array::from_fn(|k| center[k] + half[k]))),
         }
     }
 
@@ -698,6 +777,40 @@ mod tests {
         // A chamfer cuts straight across.
         let c = block().eased(Edge::Chamfer(1.0));
         close(c.eval([19.5, 5.0, 4.5]), 0.0);
+    }
+
+    #[test]
+    fn primitives_are_exact_distances() {
+        let ball = Field::sphere([1.0, 2.0, 3.0], 4.0);
+        close(ball.eval([1.0, 2.0, 10.0]), 3.0);
+        close(ball.eval([1.0, 2.0, 3.0]), -4.0);
+        // A straight capsule: a cylinder with ball ends.
+        let rod = Field::capsule([0.0; 3], [0.0, 0.0, 10.0], 2.0, 2.0);
+        close(rod.eval([5.0, 0.0, 4.0]), 3.0);
+        close(rod.eval([0.0, 0.0, 15.0]), 3.0);
+        close(rod.eval([0.0, 0.0, 5.0]), -2.0);
+        // Tapered: the side is the cone tangent to both balls.
+        let (ra, rb, len) = (6.0, 3.0, 20.0);
+        let taper = Field::capsule([0.0; 3], [len, 0.0, 0.0], ra, rb);
+        let s = (ra - rb) / len; // sine of the half angle
+        let c = (1.0 - s * s).sqrt();
+        // The tangent point on the big ball, and a point 1 mm out along its normal.
+        let touch = [ra * s, ra * c, 0.0];
+        close(taper.eval(touch), 0.0);
+        close(taper.eval([touch[0] + s, touch[1] + c, 0.0]), 1.0);
+        close(taper.eval([-ra - 1.0, 0.0, 0.0]), 1.0);
+        close(taper.eval([len + rb + 2.0, 0.0, 0.0]), 2.0);
+        let (lo, hi) = taper.bounds().unwrap();
+        assert_eq!((lo, hi), ([-6.0, -6.0, -6.0], [23.0, 6.0, 6.0]));
+        // One ball inside the other: the big one.
+        close(Field::capsule([0.0; 3], [1.0, 0.0, 0.0], 5.0, 1.0).eval([0.0, 0.0, 7.0]), 2.0);
+        // A rounded box: flat faces where they were, corners rounded.
+        let b = Field::cuboid([0.0; 3], [20.0, 10.0, 6.0], 1.0);
+        close(b.eval([10.0, 0.0, 0.0]), 0.0);
+        close(b.eval([0.0, 0.0, 4.0]), 1.0);
+        close(b.eval([0.0, 0.0, 0.0]), -3.0);
+        close(b.eval([9.0 + FRAC_1_SQRT_2, 4.0 + FRAC_1_SQRT_2, 0.0]), 0.0);
+        assert!(b.eval([9.95, 4.95, 0.0]) > 0.0);
     }
 
     #[test]
