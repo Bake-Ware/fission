@@ -95,6 +95,13 @@ the gap: the knob example's ball hangs 3 mm clear of its base.
   edges shared by four triangles (the knob's bore has four at export size).
   Slicers repair these; `tools/stl/check_stl.py` reports them.
 
+## Field bodies and B-rep bodies in one print
+
+A field body cut by a B-rep tool in the timeline becomes the field's own
+cut, meshed at the field's cell size. When a hole has to be exact, put the
+parts together in a **scene** instead: there, sharp B-rep cuts are applied
+to the meshed field as exact mesh booleans. See [scenes.md](scenes.md).
+
 ## How it works
 
 Everything is in `crates/fission-field`, pure Rust:
@@ -108,6 +115,8 @@ Everything is in `crates/fission-field`, pure Rust:
 - `fields.rs`: `Fields`, a `Kernel` of field bodies alone.
 - `hybrid.rs`: `Hybrid<K>`, any `Kernel` with field bodies beside its own. The
   app runs `Hybrid<Occt>`.
+- `meshbool.rs` and `scene.rs`: exact booleans on closed meshes, and a
+  scene's tree of fields and B-rep bodies meshed as one watertight body.
 
 A B-rep body carries its field recipe for as long as every step that built it
 has one (extrudes, revolves, booleans, moves), so converting it is exact, not

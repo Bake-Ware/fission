@@ -10,7 +10,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/100%25-Rust-f74c00?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-OpenCascade%207.8-1d6cff?style=for-the-badge">
   <img alt="GPU" src="https://img.shields.io/badge/render-wgpu-7c8cff?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-141%20passing-2ea043?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-206%20passing-2ea043?style=for-the-badge">
   <img alt="f3d" src="https://img.shields.io/badge/opens-.f3d%20timelines-ff5ecd?style=for-the-badge">
 </p>
 
@@ -229,6 +229,21 @@ fission-app export docs/examples/field-enclosure.fission out/enclosure.stl
 
 What is exact, what it costs and how it works: [docs/field-bodies.md](docs/field-bodies.md).
 
+**Scenes** put field shapes and B-rep bodies in one boolean tree that exports as one watertight mesh for printing. The organic skin is meshed first, then sharp B-rep cuts (screw bores, slots, pockets) are applied as exact mesh booleans, so holes stay true to 0.01 mm whatever the skin's mesh size:
+
+```ron
+scene: Some((cell: 0.5, root: Cut(
+    from: Union(blend: 5.0, nodes: [Field(shape: Capsule(a: (0, -5, 0), b: (0, 115, 0), radius: 32, end_radius: 27)), Body("Pad")]),
+    tools: [Body("Bores")],
+))),
+```
+
+```sh
+fission-app export docs/examples/claybox-gauntlet.fission out/gauntlet.3mf
+```
+
+How the tree works and what each seam is done as: [docs/scenes.md](docs/scenes.md).
+
 ---
 
 ## 🔬 Opening Fusion `.f3d` files
@@ -266,7 +281,7 @@ flowchart LR
 |---|---|
 | `fission-kernel` | The `Kernel` trait, planes, profiles, meshes, edge and face references, STL writer (pure Rust) |
 | `fission-occt` | OpenCascade backend plus a C++ shim for healing, validity checks, safe booleans and f3d B-rep building |
-| `fission-field` | Field bodies: exact distance to sketch profiles, booleans and blends as one distance function, a sharp-edge mesher, and `Hybrid<K>`, which adds them to any kernel (pure Rust) |
+| `fission-field` | Field bodies: exact distance to sketch profiles, booleans and blends as one distance function, a sharp-edge mesher, `Hybrid<K>`, which adds them to any kernel, and scenes: field shapes and B-rep bodies as one watertight mesh, with exact mesh booleans (pure Rust) |
 | `fission-sketch` | 2D sketches: constraints, Levenberg–Marquardt solver, profile detection, trim / offset / fillet (pure Rust) |
 | `fission-model` | Document, feature timeline, regeneration, typed expressions and parameters, undo, `.fission` I/O, f3d replay |
 | `fission-f3d` | Fusion `.f3d` reader: zip (including zstd), ShapeManager B-rep decoding, timeline decoding (pure Rust) |
@@ -297,7 +312,7 @@ Fission contains **no Autodesk code, icons, assets or text**. The UI was rebuilt
 cargo test --release --workspace --exclude opencascade
 ```
 
-There are 216 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
+There are 206 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, watertight STL and 3MF), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
 
 `tools/stl/check_stl.py` checks that an exported mesh is printable: closed, consistently oriented, with its volume and bounding box. `tools/stl/flatten_orca.py` resolves OrcaSlicer preset inheritance so the slicer CLI can run in CI.
 
@@ -312,6 +327,7 @@ Fission is young and moving fast. What's next:
 - **Modeling:** loft and sweep rails and twist, flat spiral coils (a tapered coil needs some pitch), dragging a spline's points in the viewport, pattern on a surface, a woven (over and under) braid, rib / web, thicken, split face, cosmetic threads, materials, components and joint chains (joints that move other joints), contact sets, drawings.
 - **Kernel:** a pure-Rust backend behind the same `Kernel` trait.
 - **Field bodies:** exact slopes instead of measured ones (faster blends), loft and sweep as fields, thinning the mesh on flat faces, a per-edge fillet by picking the crease.
+- **Scenes:** fields that read B-rep faces live (distance from a face, keep-out zones), named knobs as sliders and handles, a sculpting brush whose strokes land in the tree, editing the tree in the UI.
 - **Agents:** an MCP / JSON-RPC surface over the timeline, so an agent can add features, query faces and measure without the UI at all.
 
 Known limits: OCCT 7.8.1 still crashes on some inputs. The app survives, but that feature is skipped (put threads last). System OCCT 7.9 doesn't work with these bindings, so the bundled 7.8.1 is used.
