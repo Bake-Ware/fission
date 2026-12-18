@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 /// Linear deflection for display meshes, in mm.
 pub const DISPLAY_TOLERANCE: f64 = 0.05;
 
+/// `created_by` of the scene's display body: no feature makes it.
+pub const SCENE_BODY: usize = usize::MAX;
+
 #[derive(Serialize, Deserialize)]
 enum Request {
     /// Regenerate `doc`; with `base_marker`, also the model up to that feature.
@@ -44,8 +47,17 @@ pub struct MeshBody {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
-    Regen { status: Vec<FeatureStatus>, parts: Vec<usize>, part_faces: Vec<Vec<(usize, usize)>>, bodies: Vec<MeshBody>, base: Option<Vec<MeshBody>>, errors: Vec<String> },
-    Export(Result<(), String>),
+    Regen {
+        status: Vec<FeatureStatus>,
+        parts: Vec<usize>,
+        part_faces: Vec<Vec<(usize, usize)>>,
+        bodies: Vec<MeshBody>,
+        base: Option<Vec<MeshBody>>,
+        scene: Option<MeshBody>,
+        errors: Vec<String>,
+    },
+    /// What was written, in a line.
+    Export(Result<String, String>),
     Sweep(Result<fission_model::motion::Sweep, String>),
 }
 
@@ -56,6 +68,8 @@ pub struct RegenResult {
     pub part_faces: Vec<Vec<(usize, usize)>>,
     pub bodies: Vec<MeshBody>,
     pub base: Option<Vec<MeshBody>>,
+    /// The design's scene as one mesh (`created_by` is [`SCENE_BODY`]).
+    pub scene: Option<MeshBody>,
     pub errors: Vec<String>,
 }
 
@@ -84,7 +98,7 @@ pub fn run_worker(port: &str) -> ExitCode {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone().expect("clone socket"));
     let mut writer = BufWriter::new(stream);
-    let mut state = Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new() };
+    let mut state = Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None };
     while let Ok(request) = read_frame::<Request>(&mut reader) {
         let reply = match request {
             Request::Regen { doc, base_marker } => state.regen(&doc, base_marker),
@@ -114,6 +128,43 @@ struct Worker {
     cache: RegenCache<Solid>,
     /// By solid identity; holding the solid keeps its address from being reused.
     meshes: MeshCache,
+    /// The last scene display mesh, by its key (see [`scene_key`]), with the
+    /// solids it was made from (holding them keeps their addresses).
+    scene: Option<(u64, Vec<Solid>, Mesh)>,
+}
+
+/// A scene's display mesh is the same while the scene and the solids of the
+/// bodies it names are.
+fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ron::to_string(&doc.scene).unwrap_or_default().hash(&mut h);
+    for s in solids {
+        (std::rc::Rc::as_ptr(s) as usize).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// What to show for a design with a scene: the scene, then the bodies it
+/// doesn't name.
+pub fn scene_display(doc: &Document, bodies: Vec<MeshBody>, scene: MeshBody) -> Vec<MeshBody> {
+    let named = doc.scene.as_ref().map(|s| s.root.bodies()).unwrap_or_default();
+    let taken: Vec<usize> = named.iter().filter_map(|n| doc.find_named(bodies.iter().map(|b| (b.name.as_str(), b.created_by)), n)).collect();
+    std::iter::once(scene).chain(bodies.into_iter().enumerate().filter(|(i, _)| !taken.contains(i)).map(|(_, b)| b)).collect()
+}
+
+/// One line on what a scene came out as.
+pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> String {
+    let closed = if report.closed { "closed" } else { "NOT closed" };
+    let pieces = if report.pieces == 1 { "1 piece".to_string() } else { format!("{} pieces", report.pieces) };
+    let cells = if report.fields_meshed > 0 { format!(", field cells {:.3} mm", report.cell) } else { String::new() };
+    format!(
+        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}",
+        mesh.triangle_count(),
+        report.genus,
+        mesh.volume,
+        report.mesh_booleans
+    )
 }
 
 /// Display meshes by the address of their solid.
@@ -145,13 +196,46 @@ impl Worker {
             .collect()
     }
 
+    /// The scene's display mesh, made again only when it changed.
+    fn scene_mesh(&mut self, doc: &Document, bodies: &[fission_model::Body<Solid>]) -> Option<Result<MeshBody, String>> {
+        let scene = doc.scene.as_ref()?;
+        let names = scene.root.bodies();
+        let solids: Vec<Solid> = names.iter().filter_map(|n| doc.find_body(bodies, n)).map(|i| bodies[i].solid.clone()).collect();
+        let key = scene_key(doc, &solids);
+        let mesh = match &self.scene {
+            Some((k, _, mesh)) if *k == key => mesh.clone(),
+            _ => {
+                let tree = match doc.scene_tree(bodies)? {
+                    Ok(tree) => tree,
+                    Err(e) => return Some(Err(e)),
+                };
+                match self.kernel.mesh_scene(&tree, DISPLAY_TOLERANCE, scene.cell) {
+                    Ok((mesh, _)) => {
+                        self.scene = Some((key, solids, mesh.clone()));
+                        mesh
+                    }
+                    Err(e) => return Some(Err(format!("scene: {e}"))),
+                }
+            }
+        };
+        Some(Ok(MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh }))
+    }
+
     fn regen(&mut self, doc: &str, base_marker: Option<usize>) -> Reply {
         let doc = match parse(doc) {
             Ok(doc) => doc,
-            Err(e) => return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, errors: vec![e] },
+            Err(e) => return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: None, errors: vec![e] },
         };
         let mut errors = Vec::new();
         let full = doc.regenerate_cached(&self.kernel, &mut self.cache);
+        let scene = match self.scene_mesh(&doc, &full.bodies) {
+            Some(Ok(scene)) => Some(scene),
+            Some(Err(e)) => {
+                errors.push(e);
+                None
+            }
+            None => None,
+        };
         // The model just before a feature being edited comes from the cache.
         let base = base_marker.map(|m| {
             let mut d = doc.clone();
@@ -169,15 +253,25 @@ impl Worker {
             }
         }
         self.meshes = fresh;
-        Reply::Regen { status: full.status, parts: full.parts, part_faces: full.part_faces, bodies, base, errors }
+        Reply::Regen { status: full.status, parts: full.parts, part_faces: full.part_faces, bodies, base, scene, errors }
     }
 
-    fn export(&mut self, doc: &str, hidden: &[usize], path: &Path) -> Result<(), String> {
+    /// Export the scene if the design has one, else its bodies (those whose
+    /// creating feature isn't in `hidden`).
+    fn export(&mut self, doc: &str, hidden: &[usize], path: &Path) -> Result<String, String> {
         let doc = parse(doc)?;
         let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
+        if let Some(tree) = doc.scene_tree(&regen.bodies) {
+            let cell = doc.scene.as_ref().map_or(0.0, |s| s.cell);
+            let (mesh, report) = self.kernel.mesh_scene(&tree?, crate::app::EXPORT_TOLERANCE, cell).map_err(|e| format!("scene: {e}"))?;
+            let summary = scene_summary(&mesh, &report);
+            crate::app::write_meshes(&[(doc.name.clone(), mesh)], path)?;
+            return Ok(format!("exported the scene to {}: {summary}", path.display()));
+        }
         let bodies: Vec<_> =
             regen.bodies.iter().filter(|b| !hidden.contains(&b.created_by)).map(|b| (b.name.clone(), b.solid.clone())).collect();
-        crate::app::export(&self.kernel, &bodies, path)
+        crate::app::export(&self.kernel, &bodies, path)?;
+        Ok(format!("exported {} bodies to {}", bodies.len(), path.display()))
     }
 }
 
@@ -235,14 +329,14 @@ impl KernelClient {
     fn regen_once(&mut self, doc: &Document, base_marker: Option<usize>) -> Result<RegenResult, Crashed> {
         let text = doc.to_ron().map_err(|_| Crashed)?;
         match self.call(&Request::Regen { doc: text, base_marker })? {
-            Reply::Regen { status, parts, part_faces, bodies, base, errors } => {
-                Ok(RegenResult { status, parts, part_faces, bodies, base, errors })
+            Reply::Regen { status, parts, part_faces, bodies, base, scene, errors } => {
+                Ok(RegenResult { status, parts, part_faces, bodies, base, scene, errors })
             }
             _ => Err(Crashed),
         }
     }
 
-    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path) -> Result<Result<(), String>, Crashed> {
+    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path) -> Result<Result<String, String>, Crashed> {
         let text = doc.to_ron().map_err(|_| Crashed)?;
         match self.call(&Request::Export { doc: text, hidden: hidden.to_vec(), path: path.display().to_string() })? {
             Reply::Export(result) => Ok(result),
@@ -384,7 +478,9 @@ impl Kernel {
         }
     }
 
-    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path) -> Result<(), String> {
+    /// Export the design's scene, or without one its bodies not in
+    /// `hidden`; a line on what was written.
+    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path) -> Result<String, String> {
         let safe = self.safe_doc(doc);
         match self.client()?.export(&safe, hidden, path) {
             Ok(result) => result,

@@ -5,6 +5,8 @@ mod gizmo;
 mod motion;
 mod png;
 mod render;
+#[cfg(test)]
+mod scene_tests;
 mod ui;
 mod viewport;
 mod worker;
@@ -17,8 +19,10 @@ use fission_model::Document;
 const USAGE: &str = "\
 usage:
   fission-app [design.fission]          open the editor
-  fission-app export <design|design.f3d|--sample> <out.stl|out.3mf|out.obj|out.step>
-                                        regenerate a design and export it headless
+  fission-app export <design|design.f3d|--sample> <out.stl|out.3mf|out.obj|out.step> [--bodies]
+                                        regenerate a design and export it headless: its
+                                        scene as one watertight mesh if it has one, else
+                                        its bodies (--bodies: the bodies even so)
   fission-app interfere <design> [--joint NAME] [--from A] [--to B] [--steps N]
                         [--tolerance MM3] [--json]
                                         sweep a joint (default: its limits) and report
@@ -40,10 +44,14 @@ fn main() -> ExitCode {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("export") => match (args.get(1), args.get(2)) {
-            (Some(input), Some(output)) => export_cli(input, Path::new(output)),
-            _ => usage_error(),
-        },
+        Some("export") => {
+            let bodies = args.iter().any(|a| a == "--bodies");
+            let rest: Vec<&String> = args[1..].iter().filter(|a| *a != "--bodies").collect();
+            match rest.as_slice() {
+                [input, output] => export_cli(input, Path::new(output), bodies),
+                _ => usage_error(),
+            }
+        }
         Some("interfere") => interfere_cli(&args[1..]),
         Some("animate") => animate_cli(&args[1..]),
         Some("render") => render_cli(&args[1..]),
@@ -379,15 +387,20 @@ pub(crate) fn report_problems(doc: &fission_model::Document, status: &[fission_m
     failed
 }
 
-fn export_cli(input: &str, output: &Path) -> ExitCode {
+fn export_cli(input: &str, output: &Path, bodies_only: bool) -> ExitCode {
     // All kernel work goes through the worker process, so a design that
     // crashes OpenCascade loses only the crashing feature, as in the editor.
     let mut kernel = worker::Kernel::new();
-    let doc = match load_design(input, &mut kernel) {
+    let mut doc = match load_design(input, &mut kernel) {
         Ok(doc) => doc,
         Err(e) => return fail(e),
     };
-    let regen = match kernel.regenerate(&doc, None) {
+    if bodies_only {
+        doc.scene = None;
+    }
+    // The timeline's state, for its problems; the export makes the scene.
+    let timeline = Document { scene: None, ..doc.clone() };
+    let regen = match kernel.regenerate(&timeline, None) {
         Ok(regen) => regen,
         Err(e) => {
             eprintln!("fission: {e}");
@@ -396,8 +409,8 @@ fn export_cli(input: &str, output: &Path) -> ExitCode {
     };
     let failed = report_problems(&doc, &regen.status);
     match kernel.export(&doc, &[], output) {
-        Ok(()) => {
-            println!("exported {} bodies to {}", regen.bodies.len(), output.display());
+        Ok(summary) => {
+            println!("{summary}");
             if failed { ExitCode::from(3) } else { ExitCode::SUCCESS }
         }
         Err(e) => {

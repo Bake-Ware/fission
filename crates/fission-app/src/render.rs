@@ -93,8 +93,15 @@ pub fn body_colors(doc: &Document, bodies: &[worker::MeshBody]) -> Vec<[f32; 4]>
 
 /// Render the design as built; the summary line, and whether any feature failed.
 pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Result<(String, bool), String> {
-    let regen = kernel.regenerate(doc, None)?;
+    let mut regen = kernel.regenerate(doc, None)?;
     let failed = crate::report_problems(doc, &regen.status);
+    for e in &regen.errors {
+        eprintln!("fission: {e}");
+    }
+    // A scene shows as itself, beside the bodies it doesn't take in.
+    if let Some(scene) = regen.scene.take() {
+        regen.bodies = crate::worker::scene_display(doc, regen.bodies, scene);
+    }
     if regen.bodies.is_empty() && opts.view.frame.is_none() {
         return Err("the design has no bodies to render".into());
     }
