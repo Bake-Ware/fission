@@ -93,7 +93,8 @@ the gap: the knob example's ball hangs 3 mm clear of its base.
   the mesh's 0.02 mm, with that mesh's facets.
 - Where a shallow sharp rim passes through a cell, the mesher can leave a few
   edges shared by four triangles (the knob's bore has four at export size).
-  Slicers repair these; `tools/stl/check_stl.py` reports them.
+  Slicers repair these; `tools/stl/check_stl.py` reports them. Exported
+  through a [scene](scenes.md), they come out manifold.
 
 ## Field bodies and B-rep bodies in one print
 

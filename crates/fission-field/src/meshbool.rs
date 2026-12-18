@@ -72,12 +72,55 @@ impl MeshSolid {
     }
 
     /// Shared vertices and triangles, counter-clockwise from outside.
+    /// Where the solid pinches (two sheets meeting along an edge or at a
+    /// point), it keeps a vertex for each sheet; those are moved a micron
+    /// apart, so a file that joins vertices by position (STL, or 3MF as
+    /// written here) doesn't pinch them back into one.
     pub fn triangles(&self) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         let gl = self.0.get_mesh_gl64(0);
         let n = gl.num_prop as usize;
-        let positions = gl.vert_properties.chunks_exact(n).map(|p| [p[0], p[1], p[2]]).collect();
-        let triangles = gl.tri_verts.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+        let mut positions: Vec<Vec3> = gl.vert_properties.chunks_exact(n).map(|p| [p[0], p[1], p[2]]).collect();
+        let triangles: Vec<[u32; 3]> = gl.tri_verts.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+        separate_pinches(&mut positions, &triangles);
         (positions, triangles)
+    }
+}
+
+/// How far apart pinched vertices are set, in mm: far below anything a
+/// printer resolves, far above f32 rounding at a few hundred mm.
+const PINCH_GAP: f64 = 1e-3;
+
+/// Move vertices that sit where another one does (as an f32 file would
+/// store them) a little toward the middle of their own triangles.
+fn separate_pinches(positions: &mut [Vec3], triangles: &[[u32; 3]]) {
+    let mut at: HashMap<[u32; 3], Vec<u32>> = HashMap::with_capacity(positions.len());
+    for (i, p) in positions.iter().enumerate() {
+        at.entry(p.map(|x| (x as f32).to_bits())).or_default().push(i as u32);
+    }
+    let pinched: Vec<u32> = at.into_values().filter(|v| v.len() > 1).flatten().collect();
+    if pinched.is_empty() {
+        return;
+    }
+    let mut toward: HashMap<u32, Vec3> = pinched.iter().map(|&i| (i, [0.0; 3])).collect();
+    for t in triangles {
+        let mid: Vec3 = std::array::from_fn(|k| t.iter().map(|&i| positions[i as usize][k]).sum::<f64>() / 3.0);
+        for &i in t {
+            if let Some(sum) = toward.get_mut(&i) {
+                let p = positions[i as usize];
+                for k in 0..3 {
+                    sum[k] += mid[k] - p[k];
+                }
+            }
+        }
+    }
+    for (i, d) in toward {
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > 0.0 {
+            let p = &mut positions[i as usize];
+            for k in 0..3 {
+                p[k] += d[k] / len * PINCH_GAP;
+            }
+        }
     }
 }
 
@@ -104,26 +147,27 @@ pub fn welded(mesh: &Mesh) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     (positions, triangles)
 }
 
+/// Edges that aren't shared by exactly two triangles running opposite
+/// ways: (open or flipped, shared by more than two).
+pub fn edge_problems(triangles: &[[u32; 3]]) -> (usize, usize) {
+    // Per edge: uses, and the balance of its two directions.
+    let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::with_capacity(triangles.len() * 3 / 2);
+    for t in triangles {
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            let e = edges.entry((a.min(b), a.max(b))).or_default();
+            e.0 += 1;
+            e.1 += if a < b { 1 } else { -1 };
+        }
+    }
+    let open = edges.values().filter(|&&(n, d)| d != 0 || n < 2).count();
+    let shared = edges.values().filter(|&&(n, d)| d == 0 && n > 2).count();
+    (open, shared)
+}
+
 /// Whether every edge is shared by exactly two triangles, one each way.
-pub fn is_closed(positions: &[Vec3], triangles: &[[u32; 3]]) -> bool {
-    let _ = positions;
-    let mut edges: HashMap<(u32, u32), i32> = HashMap::with_capacity(triangles.len() * 3 / 2);
-    for t in triangles {
-        for i in 0..3 {
-            let (a, b) = (t[i], t[(i + 1) % 3]);
-            *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
-        }
-    }
-    // Each edge once each way; four triangles on one edge also cancel, so
-    // count uses too.
-    let mut uses: HashMap<(u32, u32), u32> = HashMap::with_capacity(edges.len());
-    for t in triangles {
-        for i in 0..3 {
-            let (a, b) = (t[i], t[(i + 1) % 3]);
-            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
-        }
-    }
-    edges.values().all(|&n| n == 0) && uses.values().all(|&n| n == 2)
+pub fn is_closed(triangles: &[[u32; 3]]) -> bool {
+    edge_problems(triangles) == (0, 0)
 }
 
 #[cfg(test)]
@@ -140,8 +184,8 @@ mod tests {
         let a = MeshSolid::new(&ball([0.0; 3], 10.0)).unwrap();
         let b = MeshSolid::new(&ball([10.0, 0.0, 0.0], 6.0)).unwrap();
         let cut = a.boolean(&b, BooleanOp::Subtract).unwrap();
-        let (p, t) = cut.triangles();
-        assert!(is_closed(&p, &t));
+        let (_, t) = cut.triangles();
+        assert!(is_closed(&t));
         assert_eq!(cut.pieces(), 1);
         // Ball minus a lens: compare with the exact lens volume.
         let (r1, r2, d) = (10.0f64, 6.0f64, 10.0f64);
@@ -151,5 +195,21 @@ mod tests {
         // Apart: a union is two pieces.
         let far = MeshSolid::new(&ball([40.0, 0.0, 0.0], 3.0)).unwrap();
         assert_eq!(a.boolean(&far, BooleanOp::Union).unwrap().pieces(), 2);
+    }
+
+    #[test]
+    fn solids_meeting_along_an_edge_come_apart_when_welded() {
+        // Two cubes sharing only an edge: four triangles on it, unless its
+        // two copies are kept apart.
+        let cube = |x: f64, z: f64| MeshSolid::new(&crate::mesh::build(&Field::cuboid([x, 0.0, z], [10.0, 10.0, 10.0], 0.0), 1.0)).unwrap();
+        let pair = cube(0.0, 0.0).boolean(&cube(10.0, 10.0), BooleanOp::Union).unwrap();
+        let (positions, triangles) = pair.triangles();
+        assert!(is_closed(&triangles));
+        let mesh = Mesh {
+            positions: positions.iter().map(|p| p.map(|x| x as f32)).collect(),
+            indices: triangles.into_iter().flatten().collect(),
+            ..Default::default()
+        };
+        assert_eq!(edge_problems(&welded(&mesh).1), (0, 0));
     }
 }

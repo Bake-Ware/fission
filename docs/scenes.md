@@ -79,7 +79,11 @@ fission-app export docs/examples/claybox-gauntlet.fission out/parts.3mf --bodies
 
 The export line says whether the mesh is closed, how many pieces it is in,
 and its genus (holes through it), so an agent can check a print without
-opening it. `render` and the viewport show the scene in place of the
+opening it. Closed is checked the way STL and 3MF readers see the file,
+with corners at the same place taken as one. Where the solid pinches (two
+parts meeting along a single edge, or the field mesher's rare four-triangle
+edges on a shallow sharp rim), the two sheets' vertices are set a micron
+apart, so the file stays manifold. `render` and the viewport show the scene in place of the
 bodies it takes in; hide **Scene** in the browser to see and pick those
 bodies. STEP is refused for a scene: it is a mesh.
 

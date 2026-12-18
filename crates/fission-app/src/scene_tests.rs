@@ -58,7 +58,7 @@ fn the_gauntlet_is_one_closed_piece_with_exact_bores() {
     // Each slot runs through both side walls: four holes through.
     assert!(report.closed && report.pieces == 1 && report.genus == 4, "{report:?}");
     let (positions, triangles) = welded(&mesh);
-    assert!(is_closed(&positions, &triangles));
+    assert!(is_closed(&triangles));
 
     for post in POSTS {
         let wall = bore_wall(&positions, &triangles, post);
@@ -98,7 +98,7 @@ fn a_scene_exports_watertight_stl_and_3mf() {
             *index.entry(v).or_insert(n)
         }));
     }
-    assert!(is_closed(&[], &triangles));
+    assert!(is_closed(&triangles));
 
     // 3MF: closed by its own indices.
     let three_mf = dir.join("g.3mf");
@@ -113,7 +113,7 @@ fn a_scene_exports_watertight_stl_and_3mf() {
     let triangles: Vec<[u32; 3]> =
         model.lines().filter(|l| l.starts_with("<triangle ")).map(|l| [attr(l, "v1"), attr(l, "v2"), attr(l, "v3")]).collect();
     assert_eq!(triangles.len(), count);
-    assert!(is_closed(&[], &triangles));
+    assert!(is_closed(&triangles));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

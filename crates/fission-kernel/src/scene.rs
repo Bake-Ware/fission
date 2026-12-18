@@ -93,8 +93,14 @@ pub struct SceneReport {
     /// Field parts meshed, and the cell size they were meshed with (mm).
     pub fields_meshed: usize,
     pub cell: f64,
-    /// Whether every edge is shared by exactly two triangles, facing opposite ways.
+    /// Whether every edge is shared by exactly two triangles, facing
+    /// opposite ways, with corners at the same place taken as one (as STL
+    /// and 3MF readers take them).
     pub closed: bool,
+    /// Edges that are open (or flipped), and edges shared by more than two
+    /// triangles.
+    pub open_edges: usize,
+    pub shared_edges: usize,
     /// Separate pieces, and the genus (holes through) of the whole.
     pub pieces: usize,
     pub genus: i32,

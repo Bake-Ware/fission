@@ -13,7 +13,7 @@ use fission_kernel::{BooleanOp, Kernel, KernelError, Mesh, Result, SceneReport, 
 
 use crate::fields::{finer, FieldSolid, Fields};
 use crate::hybrid::{Hybrid, Solid};
-use crate::meshbool::{is_closed, MeshSolid};
+use crate::meshbool::{edge_problems, welded, MeshSolid};
 use crate::{Edge, Field};
 
 enum Part {
@@ -135,7 +135,6 @@ pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Sol
         return Err(failed("the scene came out empty".into()));
     }
     let mut report = scene.report;
-    report.closed = is_closed(&positions, &triangles);
     report.pieces = solid.pieces();
     report.genus = solid.genus();
     // Creases split faces for display; the mesher's own cell size if one
@@ -143,6 +142,9 @@ pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Sol
     let crease_cell = if report.cell > 0.0 { report.cell } else { finer(cell, 20.0 * tolerance.max(1e-3)) };
     let mut mesh = crate::mesh::finish(&positions, &triangles, crease_cell);
     mesh.volume = solid.volume();
+    // Checked as a file stores it: corners at the same place are one.
+    let (open, shared) = edge_problems(&welded(&mesh).1);
+    (report.open_edges, report.shared_edges, report.closed) = (open, shared, open == 0 && shared == 0);
     Ok((mesh, report))
 }
 

@@ -155,7 +155,11 @@ pub fn scene_display(doc: &Document, bodies: Vec<MeshBody>, scene: MeshBody) -> 
 
 /// One line on what a scene came out as.
 pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> String {
-    let closed = if report.closed { "closed" } else { "NOT closed" };
+    let closed = match (report.open_edges, report.shared_edges) {
+        (0, 0) => "closed".to_string(),
+        (0, shared) => format!("NOT manifold ({shared} edges shared by more than two triangles)"),
+        (open, _) => format!("NOT closed ({open} open edges)"),
+    };
     let pieces = if report.pieces == 1 { "1 piece".to_string() } else { format!("{} pieces", report.pieces) };
     let cells = if report.fields_meshed > 0 { format!(", field cells {:.3} mm", report.cell) } else { String::new() };
     format!(
