@@ -24,6 +24,7 @@ mod field;
 mod fields;
 mod hash;
 mod hybrid;
+pub mod mend;
 pub mod mesh;
 pub mod meshbool;
 mod organic;
@@ -31,7 +32,10 @@ mod outline;
 pub mod profile;
 mod sampled;
 mod scene;
+mod sculpt;
+mod vector;
 
 pub use field::{Edge, Field};
 pub use fields::{FieldSolid, Fields};
+pub use sculpt::Sculpt;
 pub use hybrid::{Body, Hybrid, Solid, SAMPLED_TOLERANCE};

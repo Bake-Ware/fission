@@ -197,6 +197,7 @@ nearest `at: (x, y, z)` if that is given. `near: Node(...)` takes any node.
 | `Sphere`, `Capsule`, `Box`, `Ellipsoid`, `Extrude`, `Revolve`, and a body made only of extrudes, revolves, booleans and moves | Exact, outside and on the surface. |
 | `Tube` | Within 0.005 mm of the smooth curve and of the radius asked for. |
 | A body with a fillet, chamfer, thread..., or from a STEP file | Measured from its mesh, which is within 0.02 mm of it. Each solid in a file counts by itself, so solids that touch or run into each other are fine, a cavity stays one, and a loose surface has a clearance but no inside. |
+| A mesh from a file ([meshes.md](meshes.md)) | Exact to the mesh, inside and out, however many triangles it has; inside is told by winding number. Its surface keeps its own triangles in the result wherever the scene leaves it alone. |
 | Inside a join, or outside a cut or an intersection | Can read short near a seam, never long. So a `Shell` wall can come out thicker near an inside corner, not thinner; and growing a *cut* gives sharp corners where a true offset is round. |
 | `Swell` | Its surface is where the numbers put it. Away from that, exact where the swelling is flat (at `near`, and out of `reach`) and short on the slope between. So a `Shell` *of* a swelling is never thinner than asked, but on the slope up to about half as thick again (2 mm asked, 1.97 to 3.03 measured, swelling 1.5 over 10). For an even wall, shell first and swell that. |
 

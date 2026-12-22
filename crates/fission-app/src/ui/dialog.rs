@@ -1039,20 +1039,40 @@ fn fields(
             ui.end_row();
             changed |= operation_field(ui, operation);
         }
+        FeatureKind::ImportMesh { path, sha256, source, author, license, scale, at, turn, stand, anyway, .. } => {
+            ui.label("File");
+            ui.horizontal(|ui| {
+                ui.label(std::path::Path::new(path.as_str()).file_name().map_or(path.clone(), |f| f.to_string_lossy().into_owned())).on_hover_text(path.as_str());
+                if ui.button("…").on_hover_text("Choose a mesh file").clicked() {
+                    if let Some(file) = rfd::FileDialog::new().add_filter("Meshes", crate::app::MESH_FILES).pick_file() {
+                        *sha256 = fission_model::meshes::keep(&file).unwrap_or_default();
+                        *path = file.display().to_string();
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+            for (label, text) in [("From", source), ("By", author), ("Licence", license)] {
+                ui.label(label);
+                changed |= ui.add(egui::TextEdit::singleline(text).desired_width(180.0)).lost_focus();
+                ui.end_row();
+            }
+            ui.label("Scale");
+            changed |= ui.add(egui::DragValue::new(scale).speed(0.01).range(1e-4..=1e4)).changed();
+            ui.end_row();
+            ui.label("On the bed").on_hover_text("Its underside is put at the point below, instead of its file's origin");
+            changed |= ui.checkbox(stand, "").changed();
+            ui.end_row();
+            ui.label("Use it even if open").on_hover_text("Take it as a solid although too much of its surface is missing to tell its inside for certain");
+            changed |= ui.checkbox(anyway, "").changed();
+            ui.end_row();
+            changed |= place_fields(ui, at, turn);
+        }
         FeatureKind::Part { id, at, turn, .. } => {
             ui.label("Part");
             ui.label(id.as_str());
             ui.end_row();
-            for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
-                ui.label(axis);
-                changed |= length(ui, &mut at[k], None);
-                ui.end_row();
-            }
-            for (k, axis) in ["Turn X", "Turn Y", "Turn Z"].into_iter().enumerate() {
-                ui.label(axis);
-                changed |= ui.add(egui::DragValue::new(&mut turn[k]).speed(1.0).range(-360.0..=360.0).suffix(" deg")).changed();
-                ui.end_row();
-            }
+            changed |= place_fields(ui, at, turn);
         }
         FeatureKind::Pocket { clearance, open, operation, .. } => {
             ui.label("Clearance");
@@ -1222,4 +1242,20 @@ fn length(ui: &mut egui::Ui, value: &mut f64, min: Option<f64>) -> bool {
         drag = drag.range(min..=1e6);
     }
     ui.add(drag).changed()
+}
+
+/// Where something placed goes, and how it is turned.
+fn place_fields(ui: &mut egui::Ui, at: &mut [f64; 3], turn: &mut [f64; 3]) -> bool {
+    let mut changed = false;
+    for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+        ui.label(axis);
+        changed |= length(ui, &mut at[k], None);
+        ui.end_row();
+    }
+    for (k, axis) in ["Turn X", "Turn Y", "Turn Z"].into_iter().enumerate() {
+        ui.label(axis);
+        changed |= ui.add(egui::DragValue::new(&mut turn[k]).speed(1.0).range(-360.0..=360.0).suffix(" deg")).changed();
+        ui.end_row();
+    }
+    changed
 }

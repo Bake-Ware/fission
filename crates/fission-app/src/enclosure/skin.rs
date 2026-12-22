@@ -73,10 +73,28 @@ fn given(m: &mut Maker, name: String) -> Result<(), String> {
         }
         Node::Body(super::lasting_name(&m.doc, m.bodies, body))
     };
+    m.sculpt = m.kernel.keeps(&m.tree(&node)?);
     let node = whole(m, node);
     m.define(SKIN, node);
-    m.report.made.push(format!("the outside is {name}, {} mm thick", say(m.value(WALL))));
+    m.on_split = m.sculpt && !m.options.whole && !super::contact(m, m.up().map(|x| -x));
+    let kept = if m.sculpt { ", with its own surface kept" } else { "" };
+    m.report.made.push(format!("the outside is {name}{kept}, {} mm thick", say(m.value(WALL))));
+    credit(m, &name);
     Ok(())
+}
+
+/// Whose the mesh in the skin is, for whoever prints it.
+fn credit(m: &mut Maker, name: &str) {
+    let mesh = |f: &fission_model::Feature| match &f.kind {
+        fission_model::FeatureKind::ImportMesh { title, author, license, .. } if f.name == name || title == name => {
+            let title = if title.is_empty() { &f.name } else { title };
+            let by = if author.is_empty() { String::new() } else { format!(" by {author}") };
+            Some(format!("{title}{by}: {}", if license.is_empty() { "its licence isn't recorded in the design, so see that it may be changed and shared" } else { license }))
+        }
+        _ => None,
+    };
+    let lines: Vec<String> = m.doc.features.iter().filter_map(mesh).collect();
+    m.report.made.extend(lines);
 }
 
 /// Grown by the wall all round, so its top edges are round, and cut flat

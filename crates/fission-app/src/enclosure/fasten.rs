@@ -96,6 +96,16 @@ impl Screw {
         let profile = Profile::Hexagon { plane: OriginPlane::XY, offset: mm(from), center: [Num::ZERO, Num::ZERO], across: mm(self.nut + NUT_PLAY) };
         Node::Exact(Shape::Extrude { profile, distance: mm(to - from), symmetric: false, round: Num::ZERO })
     }
+
+    /// Room for its nut from `from` up, put in from the side: a slot as far
+    /// as `reach` along x.
+    pub fn nut_slot(&self, from: f64, reach: f64) -> Node {
+        let high = self.nut_height + NUT_SLIDE;
+        let wide = self.nut + NUT_PLAY;
+        // The nut lies with a corner along the slot, held between its flats.
+        let slot = Shape::Box { center: mm3([reach / 2.0, 0.0, from + high / 2.0]), size: mm3([reach, wide, high]), round: Num::ZERO };
+        union(vec![self.nut_room(from, from + high), Node::Exact(slot)])
+    }
 }
 
 /// How the screws that hold the lid sit: what is clamped above the split
@@ -187,6 +197,11 @@ impl Post {
     }
 }
 
+/// Over a nut that goes in from the side: what it needs to slide, and the
+/// least plastic past it.
+pub const NUT_SLIDE: f64 = 0.4;
+pub const NUT_FLOOR: f64 = 1.2;
+
 /// How wide a slit between a post, or a cradle, and the wall is filled.
 const SLIT: f64 = 1.0;
 
@@ -196,16 +211,27 @@ fn standing(m: &Maker, post: &Post, wider: impl Fn(f64) -> Node) -> Node {
     by_the_wall(m, |by| post.node(wider(by), None))
 }
 
-/// The same for anything that can be made wider all round.
+/// The same for anything that can be made wider all round. In steps, each
+/// that much wider and as much nearer the wall: near both, but not in the
+/// middle of a wider gap, where it would hang loose.
 pub fn by_the_wall(m: &Maker, wider: impl Fn(f64) -> Node) -> Node {
-    let mut tools = vec![grow(uses(SKIN), format!("-({WALL} + {SLIT})").as_str())];
-    for way in [WAY_IN, WAY_UP] {
-        if m.defines(way) {
-            tools.push(uses(way));
-        }
-    }
-    union(vec![wider(0.0), cut(wider(SLIT), tools)])
+    const STEP: f64 = 0.3;
+    let ways: Vec<Node> = [WAY_IN, WAY_UP].into_iter().filter(|w| m.defines(w)).map(uses).collect();
+    let step = |by: f64| {
+        let far = grow(uses(SKIN), format!("-({WALL} + {})", say(SLIT + 0.2 - by)).as_str());
+        cut(wider(by), [vec![far], ways.clone()].concat())
+    };
+    union(vec![wider(0.0), step(STEP), step(2.0 * STEP), step(3.0 * STEP)])
 }
+
+/// A post in the base: all the way down, or in a base that is printed the
+/// other way up only `low` under the split, where it is one with the wall.
+fn in_base(m: &Maker, split: &Split, post: &Post, low: f64, wider: impl Fn(f64, f64) -> Node) -> Node {
+    if m.on_split { by_the_wall(m, |by| post.on_split(m, split, wider(by, low))) } else { standing(m, post, |by| wider(by, OUT)) }
+}
+
+/// Further than any case goes from the split.
+const OUT: f64 = 150.0;
 
 /// How deep the wall runs into a post.
 const INTO_WALL: f64 = 0.5;
@@ -516,7 +542,7 @@ pub const LIP_THICK: f64 = 1.2;
 /// How far up inside the lid the lip is joined to its wall.
 const LIP_ROOT: f64 = 2.0;
 
-fn lip(m: &mut Maker, split: &mut Split) {
+fn lip(m: &mut Maker, split: &mut Split) -> Result<(), String> {
     let deep = m.options.lip;
     let inside = |by: f64| grow(uses(SKIN), format!("-({WALL} + {})", say(by)).as_str());
     let hollow = || {
@@ -545,20 +571,86 @@ fn lip(m: &mut Maker, split: &mut Split) {
     };
     let root: Vec<Node> = (0..steps).map(part).collect();
     let mut tools = hollow();
-    if !m.base.is_empty() {
-        // Round the posts and ribs it passes on its way down.
-        tools.push(grow(uses(IN_BASE), mm(LIP_GAP)));
-    }
-    tools.extend(split.round_posts.iter().cloned());
+    tools.extend(split.round_posts.iter().chain(&m.funnels).cloned());
     let mut within = vec![on_split(m, split.normal, field(slab(-deep, 1.0))), inside(LIP_GAP)];
     // It comes straight down, so where the wall leans it is no wider than
     // the hollow is at the split.
     if m.options.skin.is_some() || m.options.style == super::Style::Hug {
         within.push(straight(LIP_GAP));
     }
+    if m.sculpt {
+        // The base's own things have no name yet.
+        let round_them = m.base.iter().map(|n| grow(n.clone(), mm(LIP_GAP))).collect();
+        let all = [tools.clone(), round_them, m.cuts.clone()].concat();
+        tools.extend(scraps(m, split, &cut(intersect(within.clone()), all), deep)?);
+    }
+    if !m.base.is_empty() {
+        // Round the posts and ribs it passes on its way down.
+        tools.push(grow(uses(IN_BASE), mm(LIP_GAP)));
+    }
     split.reaching.push(cut(intersect(within), tools));
     m.lid.extend(root);
     m.report.made.push(format!("a lip on the lid that goes {} mm into the base, {} mm clear of its wall", say(deep), say(LIP_GAP)));
+    Ok(())
+}
+
+/// What to cut from the lip so that no bit of it is left standing by itself
+/// between two gaps that is too small to print or to hold on.
+fn scraps(m: &Maker, split: &Split, lip: &Node, deep: f64) -> Result<Vec<Node>, String> {
+    const STEP: f64 = 0.25;
+    /// About as long as the lip is thick, in mm².
+    const LEAST: f64 = 2.0;
+    let (lo, hi) = skin_box(m)?;
+    let across = m.across();
+    let frame = fission_kernel::Isometry::frame([0.0; 3], split.normal, Some(across)).ok_or("the split has no direction")?;
+    let axis = |k: usize| -> Vec3 { std::array::from_fn(|r| frame.turn[r][k]) };
+    let (u, v) = (axis(0), axis(1));
+    // The skin's box, seen along the split's normal.
+    let corners: Vec<Vec3> = (0..8).map(|i| m.world(std::array::from_fn(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] }))).collect();
+    let span = |d: Vec3| {
+        let out = corners.iter().map(|c| dot(*c, d) - dot(split.at, d));
+        out.fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)))
+    };
+    let ((u0, u1), (v0, v1)) = (span(u), span(v));
+    let (nu, nv) = (((u1 - u0) / STEP) as usize + 1, ((v1 - v0) / STEP) as usize + 1);
+    let at = |i: usize, h: f64| along(along(along(split.at, u, u0 + (i % nu) as f64 * STEP), v, v0 + (i / nu) as f64 * STEP), split.normal, h);
+    let mut there = vec![false; nu * nv];
+    for h in [-0.1 * deep, -0.5 * deep, -0.9 * deep] {
+        let probes: Vec<Vec3> = (0..nu * nv).map(|i| at(i, h)).collect();
+        there.iter_mut().zip(m.distance(lip, &probes)?).for_each(|(there, d)| *there |= d <= 0.0);
+    }
+    let mut out = Vec::new();
+    for start in 0..there.len() {
+        if !there[start] {
+            continue;
+        }
+        there[start] = false;
+        let mut bit = vec![start];
+        let mut next = 0;
+        while next < bit.len() {
+            let (x, y) = ((bit[next] % nu) as isize, (bit[next] / nu) as isize);
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+                let (x, y) = (x + dx, y + dy);
+                if x >= 0 && y >= 0 && x < nu as isize && y < nv as isize {
+                    let i = y as usize * nu + x as usize;
+                    if std::mem::take(&mut there[i]) {
+                        bit.push(i);
+                    }
+                }
+            }
+            next += 1;
+        }
+        if bit.len() as f64 * STEP * STEP >= LEAST {
+            continue;
+        }
+        let places: Vec<[f64; 2]> = bit.iter().map(|i| [(i % nu) as f64, (i / nu) as f64].map(|x| x * STEP)).collect();
+        let mid: [f64; 2] = std::array::from_fn(|k| places.iter().map(|p| p[k]).sum::<f64>() / places.len() as f64);
+        let reach = places.iter().map(|p| (p[0] - mid[0]).hypot(p[1] - mid[1])).fold(0.0, f64::max);
+        let foot = along(along(split.at, u, u0 + mid[0]), v, v0 + mid[1]);
+        let rod = field(rod(mm(reach + 2.0 * STEP), -deep - 1.0, deep + 1.0));
+        out.push(place(rod, On::World, mm3(foot), split.normal, Some(across)));
+    }
+    Ok(out)
 }
 
 // ---- holding it shut ----
@@ -578,11 +670,17 @@ pub fn make(m: &mut Maker, split: &mut Split, posts: Vec<Post>) -> Result<(), St
         Fasten::Snaps => snaps(m, split, &posts)?,
     }
     if m.options.lip > 0.0 {
-        lip(m, split);
+        lip(m, split)?;
     } else {
         m.report.skip("lip", "none was asked for");
     }
     Ok(())
+}
+
+/// The box round the skin, in the case's own coordinates.
+fn skin_box(m: &Maker) -> Result<(Vec3, Vec3), String> {
+    let (mesh, _) = fission_kernel::Kernel::mesh_scene(m.kernel, &m.tree(&uses(SKIN))?, crate::worker::DISPLAY_TOLERANCE, 0.0).map_err(|e| format!("the skin: {e}"))?;
+    m.bounds([&mesh]).ok_or("the skin is empty".into())
 }
 
 /// Places for posts in a skin that is already there: where one is in it all
@@ -591,9 +689,7 @@ fn posts_inside(m: &mut Maker, split: &Split) -> Result<Vec<Post>, String> {
     let r = radius(m.options).expect("something is to hold it shut");
     let up = m.up();
     let (base, lid) = least_heights(m.options, m.value(WALL));
-    let tree = m.tree(&uses(SKIN))?;
-    let (mesh, _) = fission_kernel::Kernel::mesh_scene(m.kernel, &tree, crate::worker::DISPLAY_TOLERANCE, 0.0).map_err(|e| format!("the skin: {e}"))?;
-    let (lo, hi) = m.bounds([&mesh]).ok_or("the skin is empty")?;
+    let (lo, hi) = skin_box(m)?;
     const CELL: f64 = 1.0;
     let n = |k: usize| ((hi[k] - lo[k]) / CELL) as usize + 1;
     let points: Vec<[f64; 2]> = (0..n(0) * n(1)).map(|i| [lo[0] + (i % n(0)) as f64 * CELL, lo[1] + (i / n(0)) as f64 * CELL]).collect();
@@ -609,8 +705,10 @@ fn posts_inside(m: &mut Maker, split: &Split) -> Result<Vec<Post>, String> {
     };
     let probes: Vec<Vec3> = points.iter().flat_map(|p| levels.map(|h| along(foot(p), up, h))).collect();
     let d = m.distance(&uses(SKIN), &probes)?;
-    let inside: Vec<[f64; 2]> = points.iter().zip(d.chunks_exact(levels.len())).filter(|(_, d)| d.iter().all(|d| *d <= -need)).map(|(p, _)| *p).collect();
-    let inside = if matches!(m.options.fasten, Fasten::Screws(_)) { come_out_square(m, &inside, r - ROUND_HOLE, foot, (lo[2], hi[2]))? } else { inside };
+    // One that doesn't go down to the floor has only the wall to hold on to.
+    let held = |d: &[f64]| !m.on_split || d[..3].iter().all(|d| *d >= -(need + ROUND_HOLE - 0.4));
+    let inside: Vec<[f64; 2]> = points.iter().zip(d.chunks_exact(levels.len())).filter(|(_, d)| d.iter().all(|d| *d <= -need) && held(d)).map(|(p, _)| *p).collect();
+    let inside = if matches!(m.options.fasten, Fasten::Screws(_)) { come_out_square(m, &inside, r - ROUND_HOLE, foot, (lo[2], hi[2]), base)? } else { inside };
     let wanted = how_many(m.options, (hi[0] - lo[0]).max(hi[1] - lo[1]));
     let chosen = spread(&inside, wanted);
     if chosen.len() < wanted {
@@ -629,8 +727,9 @@ fn posts_inside(m: &mut Maker, split: &Split) -> Result<Vec<Post>, String> {
 
 /// Those where the holes for a nut and a head come out of the skin about
 /// square to it: through a wall that is steep there, they would leave an
-/// edge as thin as a knife's. `wide` is the holes' radius.
-fn come_out_square(m: &Maker, points: &[[f64; 2]], wide: f64, foot: impl Fn(&[f64; 2]) -> Vec3, (low, high): (f64, f64)) -> Result<Vec<[f64; 2]>, String> {
+/// edge as thin as a knife's. `wide` is the holes' radius; `shut` how deep
+/// the base is where a nut fits in it.
+fn come_out_square(m: &Maker, points: &[[f64; 2]], wide: f64, foot: impl Fn(&[f64; 2]) -> Vec3, (low, high): (f64, f64), shut: f64) -> Result<Vec<[f64; 2]>, String> {
     const STEP: f64 = 0.5;
     const SQUARE: f64 = 0.6;
     const ROUND: usize = 6;
@@ -647,8 +746,13 @@ fn come_out_square(m: &Maker, points: &[[f64; 2]], wide: f64, foot: impl Fn(&[f6
         let probes: Vec<Vec3> = points.iter().flat_map(|p| (0..steps).map(|i| along(foot(p), up, way * i as f64 * STEP)).collect::<Vec<_>>()).collect();
         let d = m.distance(&uses(SKIN), &probes)?;
         // The last place still inside, and how fast the way out leaves there.
+        // A nut that is put in from inside leaves the wall there whole.
+        let shut = if m.sculpt && way < 0.0 { ((shut + NUT_SLIDE + NUT_FLOOR) / STEP).ceil() as usize } else { usize::MAX };
         for (good, d) in good.iter_mut().zip(d.chunks_exact(steps)) {
             let out = d.iter().position(|d| *d >= 0.0);
+            if out.is_none_or(|i| i > shut) {
+                continue;
+            }
             *good &= out.is_some_and(|i| i > 0 && d[i] - d[i - 1] >= SQUARE * STEP);
         }
     }
@@ -675,10 +779,20 @@ fn room(m: &Maker, split: &Split, post: &Post) -> Result<(f64, f64), String> {
     Ok((way(post.up.map(|x| -x))?, way(post.up)?))
 }
 
+/// How far under the split the nut starts, for a head seated `seat` over it.
+fn nut_level(stack: &Stack, seat: f64) -> f64 {
+    stack.length - seat - stack.screw.nut_height - PAST_NUT
+}
+
+/// A post's own axes, `height` over the split.
+fn post_frame(split: &Split, post: &Post, height: f64) -> fission_kernel::Isometry {
+    let at = along(post.foot, post.up, split.height(post.foot, post.up) + height);
+    fission_kernel::Isometry::frame(at, post.up, Some(post.across)).expect("a post has a direction")
+}
+
 fn screws(m: &mut Maker, split: &mut Split, posts: &[Post], screw: Screw) -> Result<(), String> {
-    const OUT: f64 = 150.0;
     let stack = Stack::of(screw);
-    let mut put = 0;
+    let (mut put, mut slots) = (0, 0);
     for (i, post) in posts.iter().enumerate() {
         let (down, up) = room(m, split, post)?;
         let nut = stack.base + screw.nut_height;
@@ -691,20 +805,39 @@ fn screws(m: &mut Maker, split: &mut Split, posts: &[Post], screw: Screw) -> Res
         if up - seat < screw.head_height - 0.05 {
             m.report.warnings.push(format!("the head of screw {} stands {} mm out of the lid", i + 1, say(screw.head_height - (up - seat))));
         }
-        let wider = |by| field(rod(mm(screw.post() + by), -OUT, 2.0 * OUT));
-        let body = standing(m, post, wider);
-        split.round_posts.push(post.node(wider(SLIT + 2.0 * LIP_GAP), None));
-        m.base.push(body.clone());
+        // Where the outside is a sculpt, the nut goes in from the hollow.
+        let slot = if m.sculpt && down >= nut + NUT_SLIDE + NUT_FLOOR { m.way_out(&post_frame(split, post, -nut_level(&stack, seat)), screw.post() + SLIT)? } else { None };
+        if m.on_split && slot.is_none() {
+            // From outside it would come in through the sculpt's face.
+            m.report.skip(format!("screw {}", i + 1), "there is no room beside it to slide its nut in from inside");
+            continue;
+        }
+        let wider = |by: f64, low: f64| field(rod(mm(screw.post() + by), -low, low + OUT));
+        let low = nut_level(&stack, seat) + screw.nut_height + NUT_SLIDE + 0.8 + NUT_FLOOR;
+        let body = in_base(m, split, post, low, wider);
+        m.base.push(body);
+        let body = standing(m, post, |by| wider(by, OUT));
+        split.round_posts.push(post.node(wider(SLIT + 2.0 * LIP_GAP, OUT), None));
         m.lid.push(body);
         // A lower seat for the head sends the nut as much lower.
-        let nut_at = stack.length - seat - screw.nut_height - PAST_NUT;
+        let nut_at = nut_level(&stack, seat);
         let nut_at = if down >= nut_at + screw.nut_height { nut_at } else { stack.base };
-        split.base_cuts.push(post.on_split(m, split, union(vec![screw.hole(-nut_at - 1.0, 1.0), screw.nut_room(-OUT, -nut_at)])));
+        let nut = match slot {
+            Some(degrees) => {
+                slots += 1;
+                let from = -nut_at - screw.nut_height - NUT_SLIDE;
+                // The screw comes out of the nut into a little room.
+                union(vec![screw.hole(from - 0.8, 1.0), super::spun(screw.nut_slot(from, screw.post() + SLIT + 0.5), degrees)])
+            }
+            None => union(vec![screw.hole(-nut_at - 1.0, 1.0), screw.nut_room(-OUT, -nut_at)]),
+        };
+        split.base_cuts.push(post.on_split(m, split, nut));
         split.lid_cuts.push(post.on_split(m, split, union(vec![screw.hole(-1.0, seat + 1.0), screw.head_room(seat, OUT)])));
         put += 1;
     }
     if put > 0 {
-        m.report.made.push(format!("{put} {} screws from the lid into nuts held in the base", screw.name));
+        let how = if slots > 0 { format!("; {slots} of the nuts slide into slots in the posts, from inside, so nothing shows outside the base") } else { String::new() };
+        m.report.made.push(format!("{put} {} screws from the lid into nuts held in the base{how}", screw.name));
         m.report.need(put, &format!("{} x {} mm cap screw, to close the case", screw.name, say(stack.length)));
         m.report.need(put, &format!("{} nut, to close the case", screw.name));
     }
@@ -712,7 +845,6 @@ fn screws(m: &mut Maker, split: &mut Split, posts: &[Post], screw: Screw) -> Res
 }
 
 fn snaps(m: &mut Maker, split: &mut Split, posts: &[Post]) -> Result<(), String> {
-    const OUT: f64 = 150.0;
     let mut put = 0;
     let mut bend = 0f64;
     for (i, post) in posts.iter().enumerate() {
@@ -723,13 +855,14 @@ fn snaps(m: &mut Maker, split: &mut Split, posts: &[Post]) -> Result<(), String>
             m.report.skip(format!("snap {}", i + 1), format!("the case is {} mm deep there under the split, and a hook that bends without breaking needs {}", say(down), say(snap::SHALLOWEST + snap::TIP + PAST_NUT + m.value(WALL))));
             continue;
         }
-        let block = |by: f64| {
-            let profile = Profile::Rect { plane: OriginPlane::XY, offset: mm(-OUT), center: [Num::ZERO, Num::ZERO], size: snap::POST.map(|s| mm(s + 2.0 * by)), round: mm(1.0 + by) };
-            field(Shape::Extrude { profile, distance: mm(2.0 * OUT), symmetric: false, round: Num::ZERO })
+        let block = |by: f64, low: f64| {
+            let profile = Profile::Rect { plane: OriginPlane::XY, offset: mm(-low), center: [Num::ZERO, Num::ZERO], size: snap::POST.map(|s| mm(s + 2.0 * by)), round: mm(1.0 + by) };
+            field(Shape::Extrude { profile, distance: mm(low + OUT), symmetric: false, round: Num::ZERO })
         };
-        let body = standing(m, post, block);
-        split.round_posts.push(post.node(block(SLIT + 2.0 * LIP_GAP), None));
-        m.base.push(body.clone());
+        let body = in_base(m, split, post, deep + snap::TIP + PAST_NUT + m.value(WALL), block);
+        m.base.push(body);
+        let body = standing(m, post, |by| block(by, OUT));
+        split.round_posts.push(post.node(block(SLIT + 2.0 * LIP_GAP, OUT), None));
         m.lid.push(body);
         let (hook, slot) = snap_shapes(deep);
         split.base_cuts.push(post.on_split(m, split, slot));

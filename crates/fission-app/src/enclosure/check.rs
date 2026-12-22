@@ -71,7 +71,7 @@ const FEW: usize = 6;
 
 /// The points of a mesh, and the middles of its larger triangles; at most
 /// about `most`.
-fn sample(mesh: &Mesh, most: usize) -> Vec<Vec3> {
+pub(crate) fn sample(mesh: &Mesh, most: usize) -> Vec<Vec3> {
     let corner = |i: u32| mesh.positions[i as usize].map(f64::from);
     let middles = mesh.indices.chunks_exact(3).map(|t| {
         let [a, b, c] = [corner(t[0]), corner(t[1]), corner(t[2])];
@@ -89,7 +89,7 @@ fn sample(mesh: &Mesh, most: usize) -> Vec<Vec3> {
 }
 
 /// `f` at every point, on all cores.
-fn everywhere<T: Send>(points: &[Vec3], f: impl Fn(Vec3) -> T + Sync) -> Vec<T> {
+pub(crate) fn everywhere<T: Send>(points: &[Vec3], f: impl Fn(Vec3) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     let share = points.len().div_ceil(threads).max(1);
     std::thread::scope(|s| {
@@ -100,7 +100,7 @@ fn everywhere<T: Send>(points: &[Vec3], f: impl Fn(Vec3) -> T + Sync) -> Vec<T> 
 
 /// How thick what is under `from` is, straight along `way`: to where that
 /// comes out of the solid again.
-fn thickness(solid: &Field, from: Vec3, way: Vec3, most: f64) -> f64 {
+pub(crate) fn thickness(solid: &Field, from: Vec3, way: Vec3, most: f64) -> f64 {
     const STEP: f64 = 0.02;
     let mut t = STEP;
     while t < most {
@@ -139,18 +139,30 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
     let cutters: Vec<_> = trees.collect();
     let measure = |tree: &_, points: &[Vec3]| fission_kernel::Kernel::scene_distance(kernel, tree, points).map_err(|e| e.to_string());
 
+    // Under every bump of a sculpt the hollow is as round as its cells are small.
+    let slack = if kernel.keeps(&skin) { SLACK.max(0.2 * doc.scene_cell().unwrap_or(Ok(0.0))?) } else { SLACK };
+
     // Which way it opens: the lid is printed the other way up.
-    let up = printed.iter().find(|p| p.name != LID).and_then(|p| p.up).unwrap_or([0.0, 0.0, 1.0]);
+    // The way in is drawn along it; a piece may be printed another way up.
+    let way = scene.define.iter().find(|d| d.name == super::WAY_IN).and_then(|d| match &d.node {
+        Node::Union { nodes, .. } => nodes.iter().find_map(|n| if let Node::Column { along, .. } = n { Some(along.clone()) } else { None }),
+        _ => None,
+    });
+    let way = way.and_then(|w| w.iter().map(|n| if let fission_model::Num::Value(v) = n { Some(*v) } else { None }).collect::<Option<Vec<f64>>>()).and_then(|w| w.try_into().ok());
+    let up = way.or_else(|| printed.iter().find(|p| p.name != LID).and_then(|p| p.up)).unwrap_or([0.0, 0.0, 1.0]);
     let frame = Isometry::frame([0.0; 3], up, None).ok_or("the case has no up")?;
 
     for p in printed {
         let (lo, hi) = own_bounds(&p.mesh, &frame).ok_or_else(|| format!("{} is empty", p.name))?;
-        let mut piece = PieceCheck { name: p.name.clone(), closed: p.report.closed, loose: p.report.pieces, size: std::array::from_fn(|k| tidy(hi[k] - lo[k])), volume: p.mesh.volume, wall: None, thinnest_at: None };
+        let mut piece = PieceCheck { name: p.name.clone(), closed: p.report.closed, loose: if printed.len() > 1 { p.report.pieces - p.report.hollows.min(p.report.pieces) } else { p.report.pieces }, size: std::array::from_fn(|k| tidy(hi[k] - lo[k])), volume: p.mesh.volume, wall: None, thinnest_at: None };
         if !p.report.closed {
             out.problems.push(format!("{} isn't closed ({} open edges, {} shared by more than two triangles)", p.name, p.report.open_edges, p.report.shared_edges));
         }
         let hollow = printed.len() == 1 && p.report.genus < 0;
-        if p.report.pieces != 1 && !hollow {
+        if printed.len() > 1 && p.report.hollows > 0 {
+            out.notes.push(format!("{} has {} closed inside it, with no way in: solid enough, but powder or resin would stay in there", p.name, if p.report.hollows == 1 { "a pocket".into() } else { format!("{} pockets", p.report.hollows) }));
+        }
+        if p.report.pieces - p.report.hollows.min(p.report.pieces - 1) != 1 && !hollow {
             let loose: Vec<String> = loose(&p.mesh, &frame).iter().skip(1).take(3).map(|(size, at)| format!("{} x {} x {} mm at {}", say(size[0]), say(size[1]), say(size[2]), spot(*at))).collect();
             out.problems.push(format!("{} is in {} pieces, not one; apart from the largest: {}", p.name, p.report.pieces, loose.join(", ")));
         }
@@ -170,7 +182,7 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         let thick = everywhere(&at, |p| thickness(&solid, p, ways[&p.map(f64::to_bits)], 4.0 * wall));
         // What is thin only as the rim of a hole is no thin wall.
         let cutters = &cutters[usize::from(p.name == LID)];
-        let thin: Vec<usize> = (0..at.len()).filter(|i| thick[*i] < wall - SLACK).collect();
+        let thin: Vec<usize> = (0..at.len()).filter(|i| thick[*i] < wall - slack).collect();
         let rims = if let (false, Some(cutters)) = (thin.is_empty(), cutters) {
             let samples: Vec<Sample> = thin.iter().map(|&i| Sample { at: at[i], out: outside[i].1, thick: thick[i] }).collect();
             rims(&samples, |points| measure(cutters, points), |points| measure(&skin, points))?
@@ -187,7 +199,7 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         }
         if let Some((i, least)) = thick.iter().copied().enumerate().filter(|(i, _)| !rims.contains(i)).min_by(|a, b| a.1.total_cmp(&b.1)) {
             (piece.wall, piece.thinnest_at) = (Some(tidy(least)), Some(at[i].map(tidy)));
-            if least < wall - SLACK {
+            if least < wall - slack {
                 out.problems.push(format!("{}'s wall is only {} mm thick at {}, not {}", p.name, say(least), spot(at[i]), say(wall)));
             }
         }
@@ -256,7 +268,7 @@ fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, s
 }
 
 /// A triangle's middle and its normal, unless it is a sliver.
-fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
+pub(crate) fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
     let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[t[i] as usize].map(f64::from));
     let (u, v): (Vec3, Vec3) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
     let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
@@ -264,9 +276,8 @@ fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
     (len > 1e-3).then(|| (std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0), n.map(|x| x / len)))
 }
 
-/// The pieces a mesh is in, the largest first: how big each is along the
-/// case's own axes, and where its middle is.
-fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
+/// Which of a mesh's surfaces each corner is on, by one of its corners.
+pub(crate) fn joined(mesh: &Mesh) -> Vec<u32> {
     fn root(of: &mut [u32], mut i: u32) -> u32 {
         while of[i as usize] != i {
             of[i as usize] = of[of[i as usize] as usize];
@@ -282,11 +293,18 @@ fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
             of[a as usize] = b;
         }
     }
+    (0..of.len() as u32).map(|i| root(&mut of, i)).collect()
+}
+
+/// The pieces a mesh is in, the largest first: how big each is along the
+/// case's own axes, and where its middle is.
+fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
+    let of = joined(mesh);
     let back = frame.inverse();
     let mut boxes: std::collections::HashMap<u32, (Vec3, Vec3)> = Default::default();
     for (i, p) in mesh.positions.iter().enumerate() {
         let p = back.apply(p.map(f64::from));
-        let (lo, hi) = boxes.entry(root(&mut of, i as u32)).or_insert((p, p));
+        let (lo, hi) = boxes.entry(of[i]).or_insert((p, p));
         for k in 0..3 {
             (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
         }

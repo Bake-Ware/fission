@@ -1,0 +1,51 @@
+// A carved head, all of it fields: a stand-in for a sculpt from somewhere else,
+// for trying out what Fission does with one. Export it as a mesh, and from then
+// on nothing knows how it was made:
+//
+//   fission-app export docs/examples/carved-head.fission head.stl
+//   fission-app mesh report head.stl
+//   fission-app mesh add case.fission head.stl --license CC0
+(
+    name: "Carved head",
+    marker: 0,
+    features: [],
+    scene: Some((
+        cell: 0.6,
+        root: Intersect(nodes: [
+            Union(nodes: [
+                Cut(from: Union(nodes: [
+                    Field(shape: Ellipsoid(center: (0, 0, 72), radii: (34, 38, 46)), blend: 0),
+                    Field(shape: Ellipsoid(center: (0, -8, 44), radii: (26, 30, 26)), blend: 14),
+                    Field(shape: Ellipsoid(center: (0, 2, 14), radii: (33, 30, 20)), blend: 12),
+                    Field(shape: Tube(points: [(0, -36, 88), (0, -44, 72), (0, -46, 63)], radius: 5, end_radius: 8), blend: 6),
+                    Field(shape: Ellipsoid(center: (0, -32, 36), radii: (13, 12, 9)), blend: 8),
+                    Field(shape: Ellipsoid(center: (16, -28, 62), radii: (11, 10, 12)), blend: 8),
+                    Field(shape: Tube(points: [(8, -37, 93), (16, -36, 97), (27, -26, 91)], radius: 4, end_radius: 2.6), blend: 5),
+                    Field(shape: Ellipsoid(center: (36, 2, 76), radii: (6, 9, 15)), blend: 5),
+                    Field(shape: Ellipsoid(center: (-16, -28, 62), radii: (11, 10, 12)), blend: 8),
+                    Field(shape: Tube(points: [(-8, -37, 93), (-16, -36, 97), (-27, -26, 91)], radius: 4, end_radius: 2.6), blend: 5),
+                    Field(shape: Ellipsoid(center: (-36, 2, 76), radii: (6, 9, 15)), blend: 5),
+                    Field(shape: Tube(points: [(10, -38, 49), (0, -41, 51), (-10, -38, 49)], radius: 2.6), blend: 2),
+                    Field(shape: Tube(points: [(9, -37, 43), (0, -41, 42), (-9, -37, 43)], radius: 3), blend: 2),
+                    Field(shape: Tube(points: [(9.6, 2.1, 117.2), (19.5, 3.3, 111), (27.4, 4.2, 100.9), (33.8, 5, 83.4), (34.6, 5.1, 67.1), (32.3, 4.8, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(8.6, 5.9, 117.2), (17.4, 10.9, 111), (24.6, 15, 100.9), (30.3, 18.2, 83.4), (31, 18.6, 67.1), (28.9, 17.4, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(6.5, 9, 117.2), (13.1, 17.2, 111), (18.5, 23.8, 100.9), (22.7, 29.1, 83.4), (23.3, 29.8, 67.1), (21.7, 27.9, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(3.5, 11, 117.2), (7, 21.4, 111), (9.9, 29.7, 100.9), (12.2, 36.3, 83.4), (12.5, 37.2, 67.1), (11.6, 34.8, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(0, 11.7, 117.2), (0, 22.8, 111), (0, 31.7, 100.9), (0, 38.8, 83.4), (0, 39.8, 67.1), (0, 37.2, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(-3.5, 11, 117.2), (-7, 21.4, 111), (-9.9, 29.7, 100.9), (-12.2, 36.3, 83.4), (-12.5, 37.2, 67.1), (-11.6, 34.8, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(-6.5, 9, 117.2), (-13.1, 17.2, 111), (-18.5, 23.8, 100.9), (-22.7, 29.1, 83.4), (-23.3, 29.8, 67.1), (-21.7, 27.9, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(-8.6, 5.9, 117.2), (-17.4, 10.9, 111), (-24.6, 15, 100.9), (-30.3, 18.2, 83.4), (-31, 18.6, 67.1), (-28.9, 17.4, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5),
+                    Field(shape: Tube(points: [(-9.6, 2.1, 117.2), (-19.5, 3.3, 111), (-27.4, 4.2, 100.9), (-33.8, 5, 83.4), (-34.6, 5.1, 67.1), (-32.3, 4.8, 54.4)], radius: 3.2, end_radius: 2.4), blend: 2.5)
+                ]), tools: [
+                    Field(shape: Ellipsoid(center: (42, -1, 77), radii: (4, 5, 9)), blend: 1.5),
+                    Field(shape: Ellipsoid(center: (-42, -1, 77), radii: (4, 5, 9)), blend: 1.5),
+                    Field(shape: Tube(points: [(33.5, 2, 5), (23.7, 23.6, 5), (0, 32.5, 5), (-23.7, 23.6, 5), (-33.5, 2, 5), (-23.7, -19.6, 5), (-0, -28.5, 5), (23.7, -19.6, 5)], radius: 2, closed: true), blend: 1.5),
+                    Field(shape: Tube(points: [(33.5, 2, 10), (23.7, 23.6, 10), (0, 32.5, 10), (-23.7, 23.6, 10), (-33.5, 2, 10), (-23.7, -19.6, 10), (-0, -28.5, 10), (23.7, -19.6, 10)], radius: 2, closed: true), blend: 1.5)
+                ]),
+                Field(shape: Ellipsoid(center: (14, -29, 82), radii: (7.5, 8, 5.5)), blend: 1.5),
+                Field(shape: Ellipsoid(center: (-14, -29, 82), radii: (7.5, 8, 5.5)), blend: 1.5),
+            ]),
+            Field(shape: Box(center: (0, 0, 75), size: (200, 200, 150))),
+        ]),
+    )),
+)

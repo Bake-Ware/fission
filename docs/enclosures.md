@@ -53,6 +53,7 @@ report says what, where, and by how much.
 | Option | Default | |
 |---|---|---|
 | `--parts NAME,NAME` | every library part | Bodies of the design can go in too. They name no ports or holes. |
+| `--ports KIND,KIND` | all the library names | Openings for these only, by kind or name; `none` for none. |
 | `--style box\|soft\|hug` | `box` | |
 | `--wall`, `--clearance` | 2, 0.5 mm | |
 | `--corner`, `--blend` | 5, 6 mm | The upright corners; a hugging case's seams. |
@@ -112,7 +113,38 @@ A skin that is too small is not made larger. The report says so:
 `Board doesn't fit inside this skin: it goes 0.8 mm into the wall at (21, 4, 9),
 and needs 1.3 mm more room there`.
 
-STL files can't be the skin yet; there is no reader for them.
+### A sculpt as the outside
+
+A mesh from an STL, 3MF or OBJ file can be the skin as well
+([meshes.md](meshes.md) has how to get one into a design and large enough):
+
+```sh
+fission-app enclosure case.fission --skin Mesh1 --up 0,0,-1 --export case.3mf
+```
+
+Here `--up 0,0,-1` puts the lid underneath, where it doesn't show. It is the same
+case as any other, with these differences:
+
+- **The surface is the file's own.** Only the openings and the split cut it. The
+  report says how far the finished outside is from the original.
+- **Standoffs** go on whichever of the base and the lid is nearer, as a sculpt can
+  be many times taller than the board.
+- **A part without mounting holes** lies in a cradle on the nearer side. Ribs to
+  keep it down are left out where the other side is more than 45 mm away, and the
+  report says so.
+- **Screw posts** stand along the wall, near the split, joined to it. Their nuts
+  slide in from inside, so no nut shows on the outside.
+- **A port deep behind the surface** gets a funnel: from 10 mm in front of the
+  socket the opening widens outwards, with a wall of its own, so a plug and the
+  fingers on it reach. That works to 45 mm deep. Further in, the opening is made
+  and the report warns.
+- **What a case can't have is left out and said**: an opening the wall runs
+  alongside, a screw with no room for its post.
+- **Each piece prints the way up it has something flat to stand on.** A sculpt with
+  none stands on the split.
+
+`--ports ethernet,usb-c` makes only those openings; `--ports none` leaves the
+surface whole.
 
 ## The steps on their own
 
@@ -137,7 +169,8 @@ a snap hook where two pieces meet. Each adds to the design's scene.
   are printed, and counts as thin when it is more than 0.06 mm short. Where a
   hole comes out of a slanting wall there is always a sharp edge; the report
   notes the bad ones.
-- A port far behind its wall gets its opening and a warning. A button more
+- A port far behind the wall of a case that was grown round the parts gets its
+  opening and a warning; in a skin of your own it gets a funnel. A button more
   than 30 mm behind it, or behind a wall that runs along with the way to it,
   gets none.
 - Parts go straight down into the base. One that has to be tilted in is

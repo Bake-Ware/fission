@@ -20,6 +20,9 @@ use crate::viewport::{DisplayBody, Highlights, Pick, Viewport};
 /// Linear deflection for exported meshes, in mm.
 pub const EXPORT_TOLERANCE: f64 = 0.01;
 
+/// Mesh files that can be imported, by extension.
+pub const MESH_FILES: &[&str] = &["stl", "3mf", "obj"];
+
 /// The geometry kernel: OpenCascade, with field bodies beside its B-rep solids.
 pub type Geometry = fission_field::Hybrid<Occt>;
 /// A body of [`Geometry`]: a B-rep solid or a field.
@@ -1701,10 +1704,11 @@ impl FissionApp {
 
     pub fn open_dialog(&mut self) {
         let file = rfd::FileDialog::new()
-            .add_filter("Designs", &["fission", "f3d", "step", "stp"])
+            .add_filter("Designs", &["fission", "f3d", "step", "stp", "stl", "3mf", "obj"])
             .add_filter("Fission design", &["fission"])
             .add_filter("Fusion archive", &["f3d"])
             .add_filter("STEP", &["step", "stp"])
+            .add_filter("Meshes", MESH_FILES)
             .pick_file();
         if let Some(path) = file {
             self.open_path(&path);
@@ -1755,7 +1759,7 @@ impl FissionApp {
                 Err(e) => log::warn!("f3d timeline: {e}; importing its bodies instead"),
             }
         }
-        if matches!(ext.as_str(), "f3d" | "step" | "stp") {
+        if matches!(ext.as_str(), "f3d" | "step" | "stp") || MESH_FILES.contains(&ext.as_str()) {
             // Someone else's format: a new design holding it as an import.
             self.new_document();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
@@ -1767,7 +1771,7 @@ impl FissionApp {
         }
         let result = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|text| Document::from_ron(&text).map_err(|e| e.to_string()));
+            .and_then(|text| Document::read_from(path, &text).map_err(|e| e.to_string()));
         match result {
             Ok(doc) => {
                 self.finish_edit(false);
@@ -1797,7 +1801,7 @@ impl FissionApp {
                 .save_file(),
         };
         let Some(path) = path else { return };
-        let result = self.doc.to_ron().map_err(|e| e.to_string()).and_then(|text| {
+        let result = self.doc.written_to(&path).map_err(|e| e.to_string()).and_then(|text| {
             std::fs::write(&path, text).map_err(|e| e.to_string())
         });
         match result {
@@ -1811,11 +1815,12 @@ impl FissionApp {
         }
     }
 
-    /// Add a STEP or Fusion .f3d file to the timeline as an Import feature.
+    /// Add a STEP or Fusion .f3d file, or a mesh, to the timeline.
     pub fn import_step_dialog(&mut self) {
         let file = rfd::FileDialog::new()
-            .add_filter("CAD files", &["step", "stp", "f3d"])
+            .add_filter("CAD files and meshes", &["step", "stp", "f3d", "stl", "3mf", "obj"])
             .add_filter("STEP", &["step", "stp"])
+            .add_filter("Meshes", MESH_FILES)
             .add_filter("Fusion 360 archive", &["f3d"])
             .pick_file();
         if let Some(path) = file {
@@ -1883,11 +1888,28 @@ impl FissionApp {
     }
 
     pub fn import_step_path(&mut self, path: &Path) {
+        if fission_model::meshfile::is_mesh(path) {
+            return self.import_mesh_path(path);
+        }
         let operation = Operation::NewBody;
         self.finish_edit(true);
         self.commit(|doc| {
             doc.push(FeatureKind::ImportStep { path: path.display().to_string(), operation, hidden_parts: Vec::new() });
         });
+    }
+
+    /// Add a mesh file to the timeline, standing on the ground plane.
+    fn import_mesh_path(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        match crate::mesh::feature(&path) {
+            Ok(mesh) => {
+                self.finish_edit(true);
+                self.commit(|doc| {
+                    doc.push(mesh);
+                });
+            }
+            Err(e) => self.notify(e, true),
+        }
     }
 
     pub fn export_dialog(&mut self, extension: &str) {
