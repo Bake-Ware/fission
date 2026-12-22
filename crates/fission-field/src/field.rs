@@ -1078,11 +1078,10 @@ impl Field {
             Node::Section { a, flat, level, along } => a.eval(add_scaled(p, *along, level - dot(*flat, p))) / dot(*along, *along).sqrt(),
             Node::Measured { a, mesh } => {
                 let deep = mesh.distance(p).0;
-                match under(deep) {
-                    0.0 => a.eval(p),
-                    1.0 => deep,
-                    t => (1.0 - t) * a.eval(p).min(0.0) + t * deep,
-                }
+                let t = under(deep);
+                let x = a.eval(p);
+                // Which side of its surface a point is on, it knows better.
+                if t == 0.0 || x >= 0.0 { x } else { (1.0 - t) * x + t * deep }
             }
             Node::Sphere { center, radius } => fission_kernel::dist(p, *center) - radius,
             Node::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb).0,
@@ -1143,14 +1142,13 @@ impl Field {
             Node::Shared { a, id } => once(*id, p, |s| &mut s.look, || a.look(p)),
             Node::Measured { a, mesh } => {
                 let (deep, down) = mesh.distance(p);
-                match under(deep) {
-                    0.0 => a.look(p),
-                    1.0 => (deep, down),
-                    t => {
-                        let (x, g) = a.look(p);
-                        ((1.0 - t) * x.min(0.0) + t * deep, add_scaled(g, sub(down, g), t))
-                    }
+                let t = under(deep);
+                if t == 1.0 {
+                    let x = a.eval(p);
+                    return if x >= 0.0 { a.look(p) } else { (deep, down) };
                 }
+                let (x, g) = a.look(p);
+                if t == 0.0 || x >= 0.0 { (x, g) } else { ((1.0 - t) * x + t * deep, add_scaled(g, sub(down, g), t)) }
             }
             Node::Sphere { center, .. } => (self.eval(p), away(p, *center)),
             Node::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb),
