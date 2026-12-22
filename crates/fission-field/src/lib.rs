@@ -19,6 +19,7 @@
 //! [`Profile`]: fission_kernel::Profile
 //! [`Kernel`]: fission_kernel::Kernel
 
+mod column;
 mod field;
 mod fields;
 mod hash;

@@ -97,6 +97,21 @@ impl Isometry {
         }
     }
 
+    /// Turns the z axis to point along `z` and the x axis as near `x` as
+    /// square to that allows (without one, level: along the world's X for an
+    /// upright z), then goes to `at`. None if `z` has no direction.
+    pub fn frame(at: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Isometry> {
+        let z = unit(z)?;
+        let square = |v: Vec3| {
+            let along: f64 = (0..3).map(|k| v[k] * z[k]).sum();
+            unit(std::array::from_fn(|k| v[k] - z[k] * along)).filter(|_| along.abs() < 0.9999 * (0..3).map(|k| v[k] * v[k]).sum::<f64>().sqrt())
+        };
+        let level = [-z[1], z[0], 0.0];
+        let x = x.and_then(square).or_else(|| if z[2].abs() > 0.9999 { square([1.0, 0.0, 0.0]) } else { unit(level) })?;
+        let y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+        Some(Isometry { turn: std::array::from_fn(|r| [x[r], y[r], z[r]]), shift: at })
+    }
+
     pub fn inverse(&self) -> Isometry {
         let turn: [Vec3; 3] = std::array::from_fn(|i| std::array::from_fn(|j| self.turn[j][i]));
         let back = Isometry { turn, shift: [0.0; 3] }.apply(self.shift);
@@ -203,9 +218,62 @@ pub enum Tree<S> {
     /// Always a field: a B-rep solid is taken as its recipe, or measured
     /// from its mesh.
     Grow { node: Box<Tree<S>>, by: f64 },
+    /// A shape built as a B-rep solid, so its sharp seams are cut exactly:
+    /// an extrusion, a full or partial revolve, or a box, none of them rounded.
+    Exact(Shape),
+    /// A node's outline, straight up and down.
+    Column(Box<Column<S>>),
+    /// The node, turned as `frame` says, at a point of the box round `of`:
+    /// the box lies square to `frame`'s axes, and `side` picks the point,
+    /// from -1 to 1 along each (0: the middle). `frame`'s shift counts from
+    /// there, along those axes too.
+    Beside { node: Box<Tree<S>>, of: Box<Tree<S>>, side: Vec3, frame: Isometry },
     /// Grown by `by` where it touches `near`, easing off to nothing `reach`
     /// mm away from it.
     Swell { node: Box<Tree<S>>, near: Box<Near<S>>, by: f64, reach: f64 },
+}
+
+/// A node's outline as seen along a direction, made into a solid with
+/// straight sides along it. A field, but its numbers are the outline's.
+#[derive(Clone, Debug)]
+pub struct Column<S> {
+    pub node: Tree<S>,
+    pub along: Vec3,
+    /// Which way a [`Outline::Box`] lies: one side runs along this.
+    pub across: Option<Vec3>,
+    pub from: End<S>,
+    pub to: End<S>,
+    /// Stretched, where it doesn't, to reach here too.
+    pub through: Option<End<S>>,
+    /// How much wider it is than the outline, all round.
+    pub grow: f64,
+    pub outline: Outline,
+    /// The radius of its upright corners. It is made wider rather than cut
+    /// into the node (and its `grow`).
+    pub round: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outline {
+    /// The node's own, with notches narrower than twice this filled in.
+    Close(f64),
+    /// The rectangle round it.
+    Box,
+}
+
+/// Where a [`Column`] ends.
+#[derive(Clone, Debug)]
+pub enum End<S> {
+    /// This far past the node's lowest or highest point along the column.
+    Bottom(f64),
+    Top(f64),
+    /// The same of another node.
+    BottomOf(Tree<S>, f64),
+    TopOf(Tree<S>, f64),
+    /// At this distance along the direction, from the origin.
+    At(f64),
+    /// Out past everything.
+    Past,
 }
 
 /// What a [`Tree::Swell`] keeps its distance by.

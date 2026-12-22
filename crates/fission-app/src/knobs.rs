@@ -66,7 +66,7 @@ pub fn problems(doc: &Document, regen: &worker::RegenResult) -> Vec<String> {
         fission_model::FeatureStatus::Error(e) => Some(format!("{}: {e}", f.name)),
         _ => None,
     });
-    let scene = regen.errors.iter().filter(|_| doc.scene.is_some() && regen.scene.is_none()).cloned();
+    let scene = regen.errors.iter().filter(|_| doc.scene.is_some() && regen.scene.is_empty()).cloned();
     features.chain(scene).collect()
 }
 

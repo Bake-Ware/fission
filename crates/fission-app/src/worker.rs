@@ -35,8 +35,14 @@ const QUICK_TOLERANCE: f64 = 0.1;
 /// with the drawing on top, about ten a second.
 const QUICK_MS: f64 = 70.0;
 
-/// `created_by` of the scene's display body: no feature makes it.
+/// `created_by` of the scene's display body: no feature makes it. A scene
+/// in several pieces counts down from here.
 pub const SCENE_BODY: usize = usize::MAX;
+
+/// Which of the scene's pieces a body made by `created_by` is.
+pub fn scene_piece(created_by: usize) -> Option<usize> {
+    Some(SCENE_BODY - created_by).filter(|i| *i < 10_000)
+}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
@@ -48,13 +54,24 @@ enum Request {
     Stop(u64),
     /// Regenerate and export bodies whose creating feature isn't in
     /// `hidden`; library parts only with `include_parts`.
-    Export { doc: String, hidden: Vec<usize>, path: String, include_parts: bool },
+    Export { doc: String, hidden: Vec<usize>, path: String, include_parts: bool, how: PrintAs },
     /// Sweep a joint (by name; empty: the only one) through `values`.
     Sweep { doc: String, joint: String, values: Vec<f64>, tolerance: f64 },
     /// Check the design as built for bodies that run into each other.
     Overlaps { doc: String, tolerance: f64 },
     /// The box round a STEP file's geometry.
     Measure { path: String },
+    /// Make a case, or one step of one, and check it if asked to.
+    Enclosure { doc: String, task: crate::enclosure::cli::Task, check: bool },
+}
+
+/// How a scene in several pieces is exported.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PrintAs {
+    /// As they go together, instead of each on the bed the way it's printed.
+    pub assembled: bool,
+    /// Only the piece with this name.
+    pub piece: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,7 +91,7 @@ enum Reply {
         part_faces: Vec<Vec<(usize, usize)>>,
         bodies: Vec<MeshBody>,
         base: Option<Vec<MeshBody>>,
-        scene: Option<MeshBody>,
+        scene: Vec<MeshBody>,
         coarse: bool,
         stopped: bool,
         errors: Vec<String>,
@@ -84,6 +101,7 @@ enum Reply {
     Sweep(Result<fission_model::motion::Sweep, String>),
     Overlaps(Result<fission_model::overlap::Overlaps, String>),
     Measure(Result<fission_parts::Measured, String>),
+    Enclosure(Result<Box<crate::enclosure::cli::Answer>, String>),
 }
 
 pub struct RegenResult {
@@ -93,8 +111,9 @@ pub struct RegenResult {
     pub part_faces: Vec<Vec<(usize, usize)>>,
     pub bodies: Vec<MeshBody>,
     pub base: Option<Vec<MeshBody>>,
-    /// The design's scene as one mesh (`created_by` is [`SCENE_BODY`]).
-    pub scene: Option<MeshBody>,
+    /// The design's scene, a mesh for each piece (`created_by` counts down
+    /// from [`SCENE_BODY`]). Empty without a scene, or if it doesn't build.
+    pub scene: Vec<MeshBody>,
     /// The scene is a quick look: its cells are larger than asked for.
     pub coarse: bool,
     /// Given up on the way, by [`Stopper::stop`]: nothing here is worth showing.
@@ -157,9 +176,10 @@ pub fn run_worker(port: &str) -> ExitCode {
         let reply = match request {
             Request::Regen { doc, base_marker, quick, id } => state.regen(&doc, Want { base_marker, quick, id }),
             Request::Stop(_) => continue,
-            Request::Export { doc, hidden, path, include_parts } => Reply::Export(state.export(&doc, &hidden, Path::new(&path), include_parts)),
+            Request::Export { doc, hidden, path, include_parts, how } => Reply::Export(state.export(&doc, &hidden, Path::new(&path), include_parts, &how)),
             Request::Overlaps { doc, tolerance } => Reply::Overlaps(parse(&doc).and_then(|doc| state.overlaps(&doc, tolerance))),
             Request::Measure { path } => Reply::Measure(measure(&state.kernel, Path::new(&path))),
+            Request::Enclosure { doc, task, check } => Reply::Enclosure(parse(&doc).and_then(|doc| state.enclosure(&doc, &task, check)).map(Box::new)),
             Request::Sweep { doc, joint, values, tolerance } => Reply::Sweep(parse(&doc).and_then(|doc| {
                 let joint = doc.joint(&joint)?;
                 let regen = doc.regenerate_cached(&state.kernel, &mut state.cache);
@@ -191,9 +211,12 @@ pub(crate) struct Worker {
     cache: RegenCache<Solid>,
     /// By solid identity; holding the solid keeps its address from being reused.
     meshes: MeshCache,
-    /// The last scene display mesh, by its key (see [`scene_key`]), with the
-    /// solids it was made from (holding them keeps their addresses).
-    scene: Option<(u64, Vec<Solid>, Mesh)>,
+    /// The last scene's display meshes, by its key (see [`scene_key`]), with
+    /// the solids it was made from (holding them keeps their addresses).
+    scene: Option<(u64, Vec<Solid>, Vec<Mesh>)>,
+    /// The last pieces meshed for printing, by the scene and how finely, with
+    /// the solids they were made from: a case is checked, then exported.
+    print: Option<(u64, Vec<Solid>, Vec<Printed>)>,
     /// The highest regeneration number nobody wants any more.
     stopped: Arc<AtomicU64>,
     /// How many times larger a quick look's cells are; follows how long
@@ -201,12 +224,13 @@ pub(crate) struct Worker {
     coarser: f64,
     /// The most they can be without the picture tearing: see [`Self::quick_scene`].
     roomiest: f64,
-    /// Pieces and holes of the last scene meshed with its own cells.
-    topology: Option<(usize, i32)>,
+    /// Loose parts and holes of the last scene meshed with its own cells,
+    /// for each of its pieces.
+    topology: Vec<(usize, i32)>,
 }
 
 /// A scene to show, and whether it's only a quick look.
-type SceneMesh = Result<(MeshBody, bool), KernelError>;
+type SceneMesh = Result<(Vec<MeshBody>, bool), KernelError>;
 
 /// A scene's display mesh is the same while the scene and the solids of the
 /// bodies it names are.
@@ -215,7 +239,7 @@ fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // Its expressions' values too: the parameters behind them. Not its
     // appearance, which doesn't change the mesh.
-    let scene = doc.scene.as_ref().map(|s| (&s.cell, &s.root));
+    let scene = doc.scene.as_ref().map(|s| (&s.cell, &s.define, &s.root, s.pieces.iter().map(|p| (&p.name, &p.node, &p.up)).collect::<Vec<_>>()));
     ron::to_string(&(scene, &doc.parameters)).unwrap_or_default().hash(&mut h);
     for s in solids {
         (std::rc::Rc::as_ptr(s) as usize).hash(&mut h);
@@ -225,10 +249,10 @@ fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
 
 /// What to show for a design with a scene: the scene, then the bodies it
 /// doesn't name, and every library part (never in the scene itself).
-pub fn scene_display(doc: &Document, bodies: Vec<MeshBody>, scene: MeshBody) -> Vec<MeshBody> {
-    let named = doc.scene.as_ref().map(|s| s.root.bodies()).unwrap_or_default();
+pub fn scene_display(doc: &Document, bodies: Vec<MeshBody>, scene: Vec<MeshBody>) -> Vec<MeshBody> {
+    let named = doc.scene.as_ref().map(|s| s.bodies()).unwrap_or_default();
     let taken: Vec<usize> = named.iter().filter_map(|n| doc.find_named(bodies.iter().map(|b| (b.name.as_str(), b.created_by)), n)).collect();
-    std::iter::once(scene).chain(bodies.into_iter().enumerate().filter(|(i, b)| b.part.is_some() || !taken.contains(i)).map(|(_, b)| b)).collect()
+    scene.into_iter().chain(bodies.into_iter().enumerate().filter(|(i, b)| b.part.is_some() || !taken.contains(i)).map(|(_, b)| b)).collect()
 }
 
 /// One line on what a scene came out as.
@@ -254,7 +278,7 @@ type MeshCache = HashMap<usize, (Solid, Mesh)>;
 
 impl Worker {
     pub(crate) fn new(stopped: Arc<AtomicU64>) -> Worker {
-        Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None, stopped, coarser: 3.0, roomiest: COARSEST, topology: None }
+        Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None, print: None, stopped, coarser: 3.0, roomiest: COARSEST, topology: Vec::new() }
     }
 
     fn mesh_bodies(&self, bodies: Vec<fission_model::Body<Solid>>, fresh: &mut MeshCache, errors: &mut Vec<String>) -> Vec<MeshBody> {
@@ -283,43 +307,48 @@ impl Worker {
             .collect()
     }
 
-    /// The scene's display mesh, made again only when it changed.
+    /// The scene's display meshes, made again only when it changed.
     fn scene_mesh(&mut self, doc: &Document, bodies: &[fission_model::Body<Solid>], want: Want) -> Option<SceneMesh> {
         let failed = |reason: String| Some(Err(KernelError::Io(io::Error::other(reason))));
         let scene = doc.scene.as_ref()?;
-        let names = scene.root.all_bodies();
-        let solids: Vec<Solid> = names.iter().filter_map(|n| doc.find_body(bodies, n)).map(|i| bodies[i].solid.clone()).collect();
+        let solids: Vec<Solid> = scene.all_bodies().iter().filter_map(|n| doc.find_body(bodies, n)).map(|i| bodies[i].solid.clone()).collect();
         let key = scene_key(doc, &solids);
-        let body = |mesh| MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh, part: None };
-        match &self.scene {
-            Some((k, _, mesh)) if *k == key => Some(Ok((body(mesh.clone()), false))),
-            _ => {
-                let (tree, cell) = match (doc.scene_tree(bodies)?, doc.scene_cell()?) {
-                    (Ok(tree), Ok(cell)) => (tree, cell),
-                    (Err(e), _) | (_, Err(e)) => return failed(e),
-                };
-                let stopped = self.stopped.clone();
-                let stop = move || want.id != 0 && stopped.load(Ordering::Relaxed) >= want.id;
-                let mesh = if want.quick {
-                    self.quick_scene(&tree, cell, &stop)
-                } else {
-                    let how = Meshing { tolerance: DISPLAY_TOLERANCE, cell, coarser: 1.0, careful: false, stop: &stop };
-                    self.kernel.mesh_scene_with(&tree, how).map(|(mesh, report)| {
-                        let topology = Some((report.pieces, report.genus));
-                        if self.topology != topology {
-                            (self.topology, self.roomiest) = (topology, COARSEST);
-                        }
-                        self.scene = Some((key, solids, mesh.clone()));
-                        mesh
-                    })
-                };
-                match mesh {
-                    Ok(mesh) => Some(Ok((body(mesh), want.quick))),
-                    Err(KernelError::Stopped) => Some(Err(KernelError::Stopped)),
-                    Err(e) => failed(format!("scene: {e}")),
-                }
-            }
+        let named = |meshes: Vec<Mesh>| -> Vec<MeshBody> {
+            let names = scene.piece_names();
+            names.iter().zip(meshes).enumerate().map(|(i, (name, mesh))| MeshBody { name: name.to_string(), created_by: SCENE_BODY - i, mesh, part: None }).collect()
+        };
+        if let Some((_, _, meshes)) = self.scene.as_ref().filter(|(k, ..)| *k == key) {
+            return Some(Ok((named(meshes.clone()), false)));
         }
+        let (trees, cell) = match (doc.scene_pieces(bodies)?, doc.scene_cell()?) {
+            (Ok(pieces), Ok(cell)) => (pieces.into_iter().map(|p| p.tree).collect::<Vec<_>>(), cell),
+            (Err(e), _) | (_, Err(e)) => return failed(e),
+        };
+        let stopped = self.stopped.clone();
+        let stop = move || want.id != 0 && stopped.load(Ordering::Relaxed) >= want.id;
+        let meshes = if want.quick {
+            self.quick_scene(&trees, cell, &stop)
+        } else {
+            let how = Meshing { tolerance: DISPLAY_TOLERANCE, cell, coarser: 1.0, careful: false, stop: &stop };
+            self.mesh_all(&trees, how).map(|(meshes, topology)| {
+                if self.topology != topology {
+                    (self.topology, self.roomiest) = (topology, COARSEST);
+                }
+                self.scene = Some((key, solids, meshes.clone()));
+                meshes
+            })
+        };
+        match meshes {
+            Ok(meshes) => Some(Ok((named(meshes), want.quick))),
+            Err(KernelError::Stopped) => Some(Err(KernelError::Stopped)),
+            Err(e) => failed(format!("scene: {e}")),
+        }
+    }
+
+    /// Every piece's mesh, and its loose parts and holes.
+    fn mesh_all(&self, trees: &[fission_kernel::Tree<Solid>], how: Meshing) -> Result<(Vec<Mesh>, Vec<(usize, i32)>), KernelError> {
+        let made = trees.iter().map(|t| self.kernel.mesh_scene_with(t, how)).collect::<Result<Vec<_>, _>>()?;
+        Ok(made.into_iter().map(|(mesh, report)| (mesh, (report.pieces, report.genus))).unzip())
     }
 
     /// The scene with larger cells. Cells too large for a thin wall tear it
@@ -327,15 +356,14 @@ impl Worker {
     /// own cells: then it's made again with smaller ones, and later looks
     /// stay below what tore. If even the smallest come out different, the
     /// change is taken to be the design's own.
-    fn quick_scene(&mut self, tree: &fission_kernel::Tree<Solid>, cell: f64, stop: &(dyn Fn() -> bool + Sync)) -> Result<Mesh, KernelError> {
+    fn quick_scene(&mut self, trees: &[fission_kernel::Tree<Solid>], cell: f64, stop: &(dyn Fn() -> bool + Sync)) -> Result<Vec<Mesh>, KernelError> {
         let before = self.roomiest;
         loop {
             let started = Instant::now();
             let coarser = self.coarser.min(self.roomiest);
             let how = Meshing { tolerance: QUICK_TOLERANCE, cell, coarser, careful: false, stop };
-            let (mesh, report) = self.kernel.mesh_scene_with(tree, how)?;
-            let topology = Some((report.pieces, report.genus));
-            if self.topology.is_some() && self.topology != topology {
+            let (meshes, topology) = self.mesh_all(trees, how)?;
+            if !self.topology.is_empty() && self.topology != topology {
                 if coarser > FINEST_QUICK {
                     self.roomiest = (0.7 * coarser).max(FINEST_QUICK);
                     continue;
@@ -343,28 +371,28 @@ impl Worker {
                 (self.topology, self.roomiest) = (topology, before);
             }
             self.coarser = next_coarser(coarser, started.elapsed().as_secs_f64() * 1e3);
-            return Ok(mesh);
+            return Ok(meshes);
         }
     }
 
     fn regen(&mut self, doc: &str, want: Want) -> Reply {
         let doc = match parse(doc) {
             Ok(doc) => doc,
-            Err(e) => return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: None, coarse: false, stopped: false, errors: vec![e] },
+            Err(e) => return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: vec![], coarse: false, stopped: false, errors: vec![e] },
         };
         let mut errors = Vec::new();
         let full = doc.regenerate_cached(&self.kernel, &mut self.cache);
         let (scene, coarse) = match self.scene_mesh(&doc, &full.bodies, want) {
-            Some(Ok((scene, coarse))) => (Some(scene), coarse),
+            Some(Ok((scene, coarse))) => (scene, coarse),
             Some(Err(KernelError::Stopped)) => {
                 // What the timeline built stays cached for the next one.
-                return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: None, coarse: false, stopped: true, errors };
+                return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: vec![], coarse: false, stopped: true, errors };
             }
             Some(Err(e)) => {
                 errors.push(e.to_string());
-                (None, false)
+                (vec![], false)
             }
-            None => (None, false),
+            None => (vec![], false),
         };
         // The model just before a feature being edited comes from the cache.
         let base = want.base_marker.map(|m| {
@@ -386,24 +414,73 @@ impl Worker {
         Reply::Regen { status: full.status, parts: full.parts, part_faces: full.part_faces, bodies, base, scene, coarse, stopped: false, errors }
     }
 
+    /// The scene's pieces, meshed to `tolerance`, with what each came out as.
+    pub(crate) fn printed(&mut self, doc: &Document, bodies: &[fission_model::Body<Solid>], tolerance: f64) -> Option<Result<Vec<Printed>, String>> {
+        use std::hash::{Hash, Hasher};
+        let scene = doc.scene.as_ref()?;
+        let solids: Vec<Solid> = scene.all_bodies().iter().filter_map(|n| doc.find_body(bodies, n)).map(|i| bodies[i].solid.clone()).collect();
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (scene_key(doc, &solids), tolerance.to_bits()).hash(&mut key);
+        let key = key.finish();
+        if let Some((_, _, pieces)) = self.print.as_ref().filter(|(k, ..)| *k == key) {
+            return Some(Ok(pieces.clone()));
+        }
+        let mut made = || -> Result<Vec<Printed>, String> {
+            let cell = doc.scene_cell().unwrap_or(Ok(0.0))?;
+            let one = |p: fission_model::scene::PieceTree<Solid>| {
+                let (mesh, report) = self.kernel.mesh_scene(&p.tree, tolerance, cell).map_err(|e| if p.name == fission_model::scene::WHOLE { format!("scene: {e}") } else { format!("scene: {}: {e}", p.name) })?;
+                Ok(Printed { name: p.name, mesh, report, up: p.up })
+            };
+            let pieces: Vec<Printed> = doc.scene_pieces(bodies).expect("there is a scene")?.into_iter().map(one).collect::<Result<_, String>>()?;
+            self.print = Some((key, solids.clone(), pieces.clone()));
+            Ok(pieces)
+        };
+        Some(made())
+    }
+
     /// Export the scene if the design has one, else its bodies (those whose
     /// creating feature isn't in `hidden`). Library parts are there for
-    /// reference and stay out unless asked for.
-    pub(crate) fn export(&mut self, doc: &str, hidden: &[usize], path: &Path, include_parts: bool) -> Result<String, String> {
+    /// reference and stay out unless asked for. A scene in several pieces
+    /// goes on the bed as each is printed, unless `how` says otherwise.
+    pub(crate) fn export(&mut self, doc: &str, hidden: &[usize], path: &Path, include_parts: bool, how: &PrintAs) -> Result<String, String> {
         let doc = parse(doc)?;
         let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
         let shown = regen.bodies.iter().filter(|b| !hidden.contains(&b.created_by));
         let (parts, made): (Vec<_>, Vec<_>) = shown.partition(|b| b.part.is_some());
         let note = parts_note(&parts, include_parts);
         let extra = if include_parts { parts } else { Vec::new() };
-        if let Some(tree) = doc.scene_tree(&regen.bodies) {
-            let cell = doc.scene_cell().unwrap_or(Ok(0.0))?;
-            let (mesh, report) = self.kernel.mesh_scene(&tree?, crate::app::EXPORT_TOLERANCE, cell).map_err(|e| format!("scene: {e}"))?;
-            let summary = scene_summary(&mesh, &report);
-            let mut meshes = vec![(doc.name.clone(), mesh)];
+        if let Some(pieces) = self.printed(&doc, &regen.bodies, crate::app::EXPORT_TOLERANCE) {
+            let mut pieces = pieces?;
+            if let [whole] = &pieces[..] {
+                if how.piece.is_none() && whole.name == fission_model::scene::WHOLE {
+                    let summary = scene_summary(&whole.mesh, &whole.report);
+                    let mut meshes = vec![(doc.name.clone(), whole.mesh.clone())];
+                    meshes.extend(extra.iter().filter_map(|b| Some((b.name.clone(), b.part.as_ref()?.mesh()))));
+                    crate::app::write_meshes(&meshes, path)?;
+                    return Ok(format!("exported the scene to {}: {summary}{note}", path.display()));
+                }
+            }
+            if let Some(name) = &how.piece {
+                let names = pieces.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
+                pieces.retain(|p| p.name.eq_ignore_ascii_case(name));
+                if pieces.is_empty() {
+                    return Err(format!("the scene has no piece \"{name}\" (pieces: {names})"));
+                }
+            }
+            // Parts only make sense where they are.
+            let assembled = how.assembled || include_parts;
+            let lines: Vec<String> = pieces.iter().map(|p| format!("  {}: {}", p.name, scene_summary(&p.mesh, &p.report))).collect();
+            if !assembled {
+                crate::export::lay_out(&mut pieces);
+            }
+            let mut meshes: Vec<(String, Mesh)> = pieces.into_iter().map(|p| (p.name, p.mesh)).collect();
             meshes.extend(extra.iter().filter_map(|b| Some((b.name.clone(), b.part.as_ref()?.mesh()))));
-            crate::app::write_meshes(&meshes, path)?;
-            return Ok(format!("exported the scene to {}: {summary}{note}", path.display()));
+            let files = crate::export::write_pieces(&meshes, path)?;
+            let way = if assembled { "as they go together" } else { "each the way up it prints" };
+            return Ok(format!("exported {} piece(s), {way}, to {}\n{}{note}", lines.len(), files.join(", "), lines.join("\n")));
+        }
+        if let Some(name) = &how.piece {
+            return Err(format!("the design has no scene with pieces, so there is no piece \"{name}\""));
         }
         if made.is_empty() && extra.is_empty() && !note.is_empty() {
             return Err(format!("nothing to export: the design has only library parts, which aren't printed{note}"));
@@ -411,6 +488,29 @@ impl Worker {
         let bodies: Vec<_> = made.into_iter().chain(extra).map(|b| (b.name.clone(), b.solid.clone())).collect();
         crate::app::export(&self.kernel, &bodies, path)?;
         Ok(format!("exported {} bodies to {}{note}", bodies.len(), path.display()))
+    }
+
+    /// Make a case round the design's parts, or a step of one, and check it.
+    pub(crate) fn enclosure(&mut self, doc: &Document, task: &crate::enclosure::cli::Task, check: bool) -> Result<crate::enclosure::cli::Answer, String> {
+        use crate::enclosure::{self, cli::Task};
+        let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
+        for (feature, status) in doc.features.iter().zip(&regen.status) {
+            if let FeatureStatus::Error(e) = status {
+                return Err(format!("{}: {e}", feature.name));
+            }
+        }
+        let (made, report) = match task {
+            Task::Case(options) => enclosure::make(&self.kernel, doc, &regen.bodies, options)?,
+            Task::Alone(what) => enclosure::alone::make(doc, &regen.bodies, what)?,
+            Task::Check => (doc.clone(), Default::default()),
+        };
+        let printed = match self.printed(&made, &regen.bodies, crate::app::EXPORT_TOLERANCE) {
+            Some(printed) if check => printed?,
+            _ => vec![],
+        };
+        let check = if check && enclosure::is_case(&made) || *task == Task::Check { Some(enclosure::check::check(&self.kernel, &made, &regen.bodies, &printed)?) } else { None };
+        let pieces = printed.iter().map(|p| format!("{}: {}", p.name, scene_summary(&p.mesh, &p.report))).collect();
+        Ok(enclosure::cli::Answer { doc: made.to_ron().map_err(|e| e.to_string())?, report, check, pieces })
     }
 
     /// Bodies that run into each other as built. With a scene, what it
@@ -424,15 +524,20 @@ impl Worker {
                 return Err(format!("{}: {e}", feature.name));
             }
         }
-        let printed = match doc.scene_tree(&regen.bodies) {
-            Some(tree) => {
-                let cell = doc.scene_cell().unwrap_or(Ok(0.0))?;
-                Some(("Scene", self.kernel.mesh_scene(&tree?, DISPLAY_TOLERANCE, cell).map_err(|e| format!("scene: {e}"))?.0))
-            }
-            None => None,
-        };
-        Ok(overlaps(&self.kernel, &regen.bodies, printed, tolerance))
+        let printed = self.printed(doc, &regen.bodies, DISPLAY_TOLERANCE).transpose()?;
+        let printed: Option<Vec<(String, Mesh)>> = printed.map(|p| p.into_iter().map(|p| (p.name, p.mesh)).collect());
+        Ok(overlaps(&self.kernel, &regen.bodies, printed.as_deref(), tolerance))
     }
+}
+
+/// One of a scene's pieces, meshed.
+#[derive(Clone)]
+pub(crate) struct Printed {
+    pub name: String,
+    pub mesh: Mesh,
+    pub report: fission_kernel::SceneReport,
+    /// Which way is up when it is printed.
+    pub up: Option<[f64; 3]>,
 }
 
 /// What an export says about the design's library parts: whether they are in
@@ -553,9 +658,9 @@ impl KernelClient {
         }
     }
 
-    fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path, include_parts: bool) -> Result<Result<String, String>, Crashed> {
+    fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path, include_parts: bool, how: &PrintAs) -> Result<Result<String, String>, Crashed> {
         let text = doc.to_ron().map_err(|_| Crashed)?;
-        match self.call(&Request::Export { doc: text, hidden: hidden.to_vec(), path: path.display().to_string(), include_parts })? {
+        match self.call(&Request::Export { doc: text, hidden: hidden.to_vec(), path: path.display().to_string(), include_parts, how: how.clone() })? {
             Reply::Export(result) => Ok(result),
             _ => Err(Crashed),
         }
@@ -565,6 +670,14 @@ impl KernelClient {
         let text = doc.to_ron().map_err(|_| Crashed)?;
         match self.call(&Request::Overlaps { doc: text, tolerance })? {
             Reply::Overlaps(result) => Ok(result),
+            _ => Err(Crashed),
+        }
+    }
+
+    fn enclosure(&mut self, doc: &Document, task: &crate::enclosure::cli::Task, check: bool) -> Result<Result<Box<crate::enclosure::cli::Answer>, String>, Crashed> {
+        let text = doc.to_ron().map_err(|_| Crashed)?;
+        match self.call(&Request::Enclosure { doc: text, task: task.clone(), check })? {
+            Reply::Enclosure(result) => Ok(result),
             _ => Err(Crashed),
         }
     }
@@ -733,6 +846,17 @@ impl Kernel {
         }
     }
 
+    /// Make a case round the design's parts, or one step of one.
+    pub fn enclosure(&mut self, doc: &Document, task: &crate::enclosure::cli::Task, check: bool) -> Result<crate::enclosure::cli::Answer, String> {
+        match self.client()?.enclosure(doc, task, check) {
+            Ok(result) => result.map(|a| *a),
+            Err(Crashed) => {
+                self.client = None;
+                Err("the geometry kernel crashed while making the case".into())
+            }
+        }
+    }
+
     /// The box round a STEP file's geometry.
     pub fn measure(&mut self, path: &Path) -> Result<fission_parts::Measured, String> {
         match self.client()?.measure(path) {
@@ -747,9 +871,9 @@ impl Kernel {
     /// Export the design's scene, or without one its bodies not in
     /// `hidden`; a line on what was written. Library parts are left out
     /// unless `include_parts`.
-    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path, include_parts: bool) -> Result<String, String> {
+    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path, include_parts: bool, how: &PrintAs) -> Result<String, String> {
         let safe = self.safe_doc(doc);
-        match self.client()?.export(&safe, hidden, path, include_parts) {
+        match self.client()?.export(&safe, hidden, path, include_parts, how) {
             Ok(result) => result,
             Err(Crashed) => {
                 self.client = None;
@@ -772,7 +896,7 @@ mod tests {
         )
     }
 
-    fn regen(worker: &mut Worker, doc: &str, quick: bool, id: u64) -> (Option<MeshBody>, bool, bool) {
+    fn regen(worker: &mut Worker, doc: &str, quick: bool, id: u64) -> (Vec<MeshBody>, bool, bool) {
         match worker.regen(doc, Want { base_marker: None, quick, id }) {
             Reply::Regen { scene, coarse, stopped, errors, .. } => {
                 assert!(errors.is_empty(), "{errors:?}");
@@ -785,7 +909,7 @@ mod tests {
     #[test]
     fn a_quick_look_is_coarse_and_a_fine_scene_is_kept() {
         let mut worker = Worker::new(Default::default());
-        let triangles = |s: &Option<MeshBody>| s.as_ref().unwrap().mesh.triangle_count();
+        let triangles = |s: &Vec<MeshBody>| s[0].mesh.triangle_count();
         let (quick, coarse, _) = regen(&mut worker, &scene(20.0, 0.5), true, 1);
         assert!(coarse);
         let (fine, coarse, _) = regen(&mut worker, &scene(20.0, 0.5), false, 2);
@@ -794,7 +918,7 @@ mod tests {
         let (again, coarse, _) = regen(&mut worker, &scene(20.0, 0.5), true, 3);
         assert!(!coarse && triangles(&again) == triangles(&fine));
         // The quick one is the same shape to within its cells.
-        let volume = |s: &Option<MeshBody>| s.as_ref().unwrap().mesh.volume;
+        let volume = |s: &Vec<MeshBody>| s[0].mesh.volume;
         assert!((volume(&quick) / volume(&fine) - 1.0).abs() < 0.02);
     }
 
@@ -807,12 +931,12 @@ mod tests {
         };
         let mut worker = Worker::new(Default::default());
         regen(&mut worker, &doc(20.0), false, 1);
-        let whole = worker.topology;
+        let whole = worker.topology.clone();
         worker.coarser = 8.0;
         let (quick, coarse, _) = regen(&mut worker, &doc(21.0), true, 2);
         assert!(coarse && worker.topology == whole && worker.roomiest < 8.0);
         let wall = 4.0 / 3.0 * std::f64::consts::PI * (21f64.powi(3) - 19.4f64.powi(3));
-        let volume = quick.unwrap().mesh.volume;
+        let volume = quick[0].mesh.volume;
         assert!((volume / wall - 1.0).abs() < 0.06, "{volume} vs {wall}");
     }
 
@@ -821,14 +945,14 @@ mod tests {
         // The bore isn't cut out: the ball keeps 2 mm away from it.
         let doc = |radius: f64| scene(20.0, 1.0).replace("tools: [Body(\"Bore\")]", "tools: [Grow(node: Body(\"Bore\"), by: 2)]").replace("radius: 3)", &format!("radius: {radius})"));
         let mut worker = Worker::new(Default::default());
-        let volume = |s: Option<MeshBody>| s.unwrap().mesh.volume;
+        let volume = |s: Vec<MeshBody>| s[0].mesh.volume;
         let first = volume(regen(&mut worker, &doc(3.0), false, 1).0);
         let wider = volume(regen(&mut worker, &doc(6.0), false, 2).0);
         assert!(wider < 0.9 * first, "{first} then {wider}");
         // And it stays on show beside the scene.
         let design = Document::from_ron(&doc(3.0)).unwrap();
         let body = |name: &str, created_by| MeshBody { name: name.into(), created_by, mesh: Mesh::default(), part: None };
-        let shown = scene_display(&design, vec![body("Body1", 0)], body("Scene", SCENE_BODY));
+        let shown = scene_display(&design, vec![body("Body1", 0)], vec![body("Scene", SCENE_BODY)]);
         assert_eq!(shown.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Scene", "Body1"]);
     }
 
@@ -844,11 +968,11 @@ mod tests {
             send.send(()).unwrap();
             let t = Instant::now();
             let (shown, _, stopped) = regen(&mut worker, &scene(60.0, 0.05), false, 7);
-            assert!(stopped && shown.is_none());
+            assert!(stopped && shown.is_empty());
             let took = t.elapsed();
             // The next one isn't affected.
             let (next, _, stopped) = regen(&mut worker, &scene(20.0, 1.0), true, 8);
-            assert!(next.is_some() && !stopped);
+            assert!(!next.is_empty() && !stopped);
             took
         });
         started.recv().unwrap();

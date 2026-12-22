@@ -148,14 +148,14 @@ pub struct Overlaps {
 }
 
 /// Every pair of `bodies`, checked for an overlap over `tolerance` mm³.
-/// With `printed` (what a scene comes out as), that stands in for the
+/// With `printed` (the pieces a scene comes out as), those stand in for the
 /// printed bodies, which overlap each other by design.
-pub fn overlaps<K: Kernel>(kernel: &K, bodies: &[Body<K::Solid>], printed: Option<(&str, Mesh)>, tolerance: f64) -> Overlaps {
+pub fn overlaps<K: Kernel>(kernel: &K, bodies: &[Body<K::Solid>], printed: Option<&[(String, Mesh)]>, tolerance: f64) -> Overlaps {
     let scene = printed.is_some();
     let bodies: Vec<&Body<K::Solid>> = bodies.iter().filter(|b| !scene || b.part.is_some()).collect();
     let any_part = bodies.iter().any(|b| b.part.is_some());
     // Name, solid when it is a printed body's, and pieces when needed.
-    let mut all: Vec<(&str, Option<&K::Solid>, Pieces)> = printed.into_iter().map(|(name, mesh)| (name, None, Pieces::of_mesh(mesh))).collect();
+    let mut all: Vec<(&str, Option<&K::Solid>, Pieces)> = printed.into_iter().flatten().map(|(name, mesh)| (name.as_str(), None, Pieces::of_mesh(mesh.clone()))).collect();
     for b in bodies {
         let pieces = if any_part { Pieces::of(kernel, b) } else { Pieces::default() };
         all.push((&b.name, b.part.is_none().then_some(&b.solid), pieces));

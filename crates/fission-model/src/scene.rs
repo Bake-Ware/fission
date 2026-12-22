@@ -27,7 +27,7 @@
 //! )),
 //! ```
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 use fission_kernel::{BooleanOp, Isometry, Tree};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,9 @@ use crate::expr::Quantity;
 use crate::num::{point, Num, Num3, Values};
 use crate::{Body, Document, SketchOutput};
 
+mod frame;
 mod shapes;
+pub use frame::{End, On, Outline};
 pub use shapes::{Profile, Shape};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,12 +46,103 @@ pub struct Scene {
     /// Mesh cell size for field parts, in mm (0: their longest side over 256).
     #[serde(default)]
     pub cell: Num,
+    /// Nodes with names, to be used in more than one place (`Use("Skin")`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub define: Vec<Named>,
+    /// What is printed, when that is one piece.
+    #[serde(default = "nothing", skip_serializing_if = "is_nothing")]
     pub root: Node,
-    /// Appearance, like a feature's: an sRGB color and a material.
+    /// What is printed, when that is several, each a file or an object of
+    /// its own: a case's base and its lid. Instead of `root`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<Piece>,
+    /// Appearance, like a feature's: an sRGB color and a material. A piece's
+    /// own come first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<crate::Material>,
+}
+
+impl Default for Scene {
+    fn default() -> Scene {
+        Scene { cell: Num::ZERO, define: vec![], root: nothing(), pieces: vec![], color: None, material: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Named {
+    pub name: String,
+    pub node: Node,
+}
+
+/// One of several things a scene prints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    pub name: String,
+    pub node: Node,
+    /// Which of its sides is up when it is printed (not given: as it lies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<Num3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<crate::Material>,
+}
+
+fn nothing() -> Node {
+    Node::Union { nodes: vec![], blend: Num::ZERO }
+}
+
+fn is_nothing(node: &Node) -> bool {
+    matches!(node, Node::Union { nodes, .. } if nodes.is_empty())
+}
+
+/// What a scene without pieces of its own calls the one it is.
+pub const WHOLE: &str = "Scene";
+
+impl Scene {
+    /// Every body that is part of what is printed: joined into it or cut
+    /// from it. One that is only measured (grown, or swollen near) isn't.
+    pub fn bodies(&self) -> Vec<&str> {
+        self.names(false)
+    }
+
+    /// Every body the scene looks at, measured ones too.
+    pub fn all_bodies(&self) -> Vec<&str> {
+        self.names(true)
+    }
+
+    fn names(&self, measured: bool) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for node in std::iter::once(&self.root).chain(self.pieces.iter().map(|p| &p.node)) {
+            node.visit(&self.define, self.define.len(), false, &mut |name, only_measured| {
+                if (measured || !only_measured) && !out.contains(&name) {
+                    out.push(name);
+                }
+            });
+        }
+        out
+    }
+
+    /// Its pieces' names, in order.
+    pub fn piece_names(&self) -> Vec<&str> {
+        if self.pieces.is_empty() { vec![WHOLE] } else { self.pieces.iter().map(|p| p.name.as_str()).collect() }
+    }
+
+    /// The color and material piece `i` is shown in.
+    pub fn look(&self, i: usize) -> (Option<[f32; 3]>, Option<crate::Material>) {
+        let piece = self.pieces.get(i);
+        (piece.and_then(|p| p.color).or(self.color), piece.and_then(|p| p.material.clone()).or(self.material.clone()))
+    }
+}
+
+/// A piece ready to be meshed.
+pub struct PieceTree<S> {
+    pub name: String,
+    pub tree: Tree<S>,
+    /// Which way is up when it is printed.
+    pub up: Option<[f64; 3]>,
 }
 
 /// A node of the scene's tree.
@@ -123,6 +216,63 @@ pub enum Node {
         #[serde(default)]
         blend: Num,
     },
+    /// One of the scene's `define`d nodes, by its name.
+    Use(String),
+    /// A shape cut (or joined) exactly, as a B-rep body is, instead of as a
+    /// field: a Box, an Extrude or a Revolve with nothing rounded by its own
+    /// `round` (its profile may have round corners).
+    Exact(Shape),
+    /// A node drawn at the origin, put somewhere: its z axis along `z`, its
+    /// x axis as near `x` as that allows (not given: level), its origin at
+    /// `at`, all counted from what it is `on`.
+    Place {
+        node: Box<Node>,
+        #[serde(default)]
+        on: On,
+        #[serde(default)]
+        at: Num3,
+        #[serde(default = "z_axis")]
+        z: Num3,
+        #[serde(default)]
+        x: Option<Num3>,
+    },
+    /// The outline a node has when seen along `along`, as a solid with
+    /// straight sides from one end to the other: room for something that is
+    /// put in from that side. The node is only measured, as Grow's is.
+    Column {
+        node: Box<Node>,
+        #[serde(default = "z_axis")]
+        along: Num3,
+        /// Which way a Box outline lies.
+        #[serde(default)]
+        across: Option<Num3>,
+        #[serde(default = "own_bottom")]
+        from: End,
+        #[serde(default = "own_top")]
+        to: End,
+        /// Longer, where it doesn't, to reach here too.
+        #[serde(default)]
+        through: Option<End>,
+        /// Wider than the outline by this all round.
+        #[serde(default)]
+        grow: Num,
+        #[serde(default)]
+        outline: Outline,
+        /// The radius of its upright corners. It gets wider for them where
+        /// they would cut into the node (and `grow` round it).
+        #[serde(default)]
+        round: Num,
+        #[serde(default)]
+        blend: Num,
+    },
+}
+
+fn own_bottom() -> End {
+    End::Bottom(Num::ZERO)
+}
+
+fn own_top() -> End {
+    End::Top(Num::ZERO)
 }
 
 fn z_axis() -> Num3 {
@@ -177,8 +327,8 @@ impl Node {
     /// The radius this node asks to meet its neighbours with.
     fn own_blend(&self, v: &Values) -> Result<f64, String> {
         match self {
-            Node::Field { blend, .. } | Node::Grow { blend, .. } | Node::Swell { blend, .. } => blend_radius(blend, v),
-            Node::Move { node, .. } | Node::Pattern { node, .. } => node.own_blend(v),
+            Node::Field { blend, .. } | Node::Column { blend, .. } | Node::Grow { blend, .. } | Node::Swell { blend, .. } => blend_radius(blend, v),
+            Node::Move { node, .. } | Node::Pattern { node, .. } | Node::Place { node, .. } => node.own_blend(v),
             _ => Ok(0.0),
         }
     }
@@ -196,47 +346,52 @@ impl Node {
             Node::Pattern { .. } => "Pattern".into(),
             Node::Grow { .. } => "Grow".into(),
             Node::Swell { .. } => "Swell".into(),
+            Node::Use(name) => format!("Use \"{name}\""),
+            Node::Exact(shape) => format!("Exact {}", shape.label()),
+            Node::Place { .. } => "Place".into(),
+            Node::Column { .. } => "Column".into(),
         }
     }
 
-    /// Every body that is part of this node: joined into it or cut from it.
-    /// One that is only measured (grown, or swollen near) isn't.
-    pub fn bodies(&self) -> Vec<&str> {
-        self.names(false)
-    }
-
-    /// Every body this node looks at, measured ones too.
-    pub fn all_bodies(&self) -> Vec<&str> {
-        self.names(true)
-    }
-
-    fn names(&self, measured: bool) -> Vec<&str> {
-        let mut out = Vec::new();
-        self.visit(false, &mut |name, only_measured| {
-            if measured || !only_measured {
-                out.push(name);
-            }
-        });
-        out
-    }
-
-    /// Every body named, and whether it is only measured there.
-    fn visit<'a>(&'a self, measured: bool, f: &mut impl FnMut(&'a str, bool)) {
+    /// Every body named, and whether it is only measured there. `deep`:
+    /// how many more `defined` nodes to look into (more than there are would
+    /// be going round in circles).
+    fn visit<'a>(&'a self, defined: &'a [Named], deep: usize, measured: bool, f: &mut dyn FnMut(&'a str, bool)) {
         match self {
+            Node::Use(name) => {
+                if let Some(d) = defined.iter().find(|d| d.name == *name).filter(|_| deep > 0) {
+                    d.node.visit(defined, deep - 1, measured, f);
+                }
+            }
+            Node::Exact(_) => {}
+            Node::Place { node, on, .. } => {
+                node.visit(defined, deep, measured, f);
+                match on {
+                    On::World => {}
+                    On::Part(name) => f(name, true),
+                    On::Box { of, .. } => of.visit(defined, deep, true, f),
+                }
+            }
+            Node::Column { node, from, to, through, .. } => {
+                node.visit(defined, deep, true, f);
+                for end in [Some(from), Some(to), through.as_ref()].into_iter().flatten().filter_map(End::node) {
+                    end.visit(defined, deep, true, f);
+                }
+            }
             Node::Body(name) => f(name, measured),
             Node::Field { .. } => {}
-            Node::Union { nodes, .. } | Node::Intersect { nodes, .. } => nodes.iter().for_each(|n| n.visit(measured, f)),
+            Node::Union { nodes, .. } | Node::Intersect { nodes, .. } => nodes.iter().for_each(|n| n.visit(defined, deep, measured, f)),
             Node::Cut { from, tools, .. } => {
-                from.visit(measured, f);
-                tools.iter().for_each(|n| n.visit(measured, f));
+                from.visit(defined, deep, measured, f);
+                tools.iter().for_each(|n| n.visit(defined, deep, measured, f));
             }
-            Node::Shell { node, .. } | Node::Move { node, .. } | Node::Pattern { node, .. } => node.visit(measured, f),
-            Node::Grow { node, .. } => node.visit(true, f),
+            Node::Shell { node, .. } | Node::Move { node, .. } | Node::Pattern { node, .. } => node.visit(defined, deep, measured, f),
+            Node::Grow { node, .. } => node.visit(defined, deep, true, f),
             Node::Swell { node, near, .. } => {
-                node.visit(measured, f);
+                node.visit(defined, deep, measured, f);
                 match near {
                     Near::Body(name) | Near::Face { body: name, .. } => f(name, true),
-                    Near::Node(node) => node.visit(true, f),
+                    Near::Node(node) => node.visit(defined, deep, true, f),
                 }
             }
         }
@@ -278,9 +433,43 @@ impl Document {
     /// result it is left out. It counts where it cuts, and where it is only
     /// measured (grown by a clearance, or swollen near).
     pub fn scene_tree<S: Clone>(&self, bodies: &[Body<S>]) -> Option<Result<Tree<S>, String>> {
-        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new() };
-        let tree = build.tree(&self.scene.as_ref()?.root, Role::Printed);
-        Some(tree.and_then(|t| t.ok_or_else(|| "the scene holds only library parts, which aren't printed".into())).map_err(|e| format!("scene: {e}")))
+        Some(self.scene_pieces(bodies)?.and_then(|mut pieces| match pieces.len() {
+            1 => Ok(pieces.remove(0).tree),
+            n => Err(format!("scene: it is {n} pieces, not one")),
+        }))
+    }
+
+    /// [`Document::scene_tree`] for each piece the scene prints, in order.
+    pub fn scene_pieces<S: Clone>(&self, bodies: &[Body<S>]) -> Option<Result<Vec<PieceTree<S>>, String>> {
+        let scene = self.scene.as_ref()?;
+        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default() };
+        let one = |name: &str, node: &Node, up: &Option<Num3>| -> Result<PieceTree<S>, String> {
+            let tree = build.tree(node, Role::Printed)?.ok_or("the scene holds only library parts, which aren't printed")?;
+            let up = up.as_ref().map(|up| point(up, &build.values, "up")).transpose()?;
+            Ok(PieceTree { name: name.into(), tree, up })
+        };
+        let all = || -> Result<Vec<PieceTree<S>>, String> {
+            if scene.pieces.is_empty() {
+                return Ok(vec![one(WHOLE, &scene.root, &None)?]);
+            }
+            if !is_nothing(&scene.root) {
+                return Err("it has both a root and pieces: make the root one of the pieces".into());
+            }
+            for (i, p) in scene.pieces.iter().enumerate() {
+                if p.name.trim().is_empty() || scene.pieces[..i].iter().any(|q| q.name == p.name) {
+                    return Err(format!("piece {} needs a name of its own", i + 1));
+                }
+            }
+            scene.pieces.iter().map(|p| one(&p.name, &p.node, &p.up).map_err(|e| format!("{}: {e}", p.name))).collect()
+        };
+        Some(all().map_err(|e| format!("scene: {e}")))
+    }
+
+    /// The tree of `node` on its own, only to be measured: it may be one of
+    /// the scene's own definitions, and library parts count in it.
+    pub fn measured_tree<S: Clone>(&self, bodies: &[Body<S>], node: &Node) -> Result<Tree<S>, String> {
+        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default() };
+        build.tree(node, Role::Measured)?.ok_or_else(|| "there is nothing in it".into())
     }
 }
 
@@ -296,12 +485,16 @@ struct Build<'a, S> {
     values: Values,
     /// The timeline's sketches, solved if a node asks for one.
     sketches: OnceCell<Vec<Option<SketchOutput>>>,
+    /// The defined nodes being worked out, so one can't go into itself.
+    inside: RefCell<Vec<String>>,
+    /// Those that have been, by name and role.
+    used: RefCell<Vec<(String, Role, Option<Tree<S>>)>>,
 }
 
 /// What the space a node covers is for, which decides whether a library part
 /// may be there.
 #[derive(Clone, Copy, PartialEq)]
-enum Role {
+pub(super) enum Role {
     /// It ends up in the print.
     Printed,
     /// It is taken away.
@@ -335,6 +528,20 @@ impl<S: Clone> Build<'_, S> {
                 let body = self.body(name)?;
                 Ok((role != Role::Printed || body.part.is_none()).then(|| Tree::Solid(body.solid.clone())))
             }
+            Node::Use(name) => self.defined(name, role).map_err(|e| format!("{} > {e}", node.label())),
+            Node::Exact(shape) => {
+                let built = shape.resolve(v, &|name| self.sketch(name)).map_err(here)?;
+                use fission_kernel::Shape as Built;
+                match built {
+                    Built::Box { round: 0.0, .. } | Built::Extrude { round: 0.0, .. } | Built::Revolve { round: 0.0, .. } => Ok(Some(Tree::Exact(built))),
+                    _ => Err(here("only a Box, an Extrude or a Revolve can be exact, and not with a `round`".into())),
+                }
+            }
+            Node::Place { node: inner, on, at, z, x } => match self.within(node, "node", inner, role)? {
+                Some(tree) => self.placed(node, tree, on, at, z, x).map(Some),
+                None => Ok(None),
+            },
+            Node::Column { .. } => self.column(node).map(Some),
             Node::Field { shape, .. } => shape.resolve(v, &|name| self.sketch(name)).map(|s| Some(Tree::Shape(s))).map_err(here),
             Node::Union { nodes, blend } => self.group(node, BooleanOp::Union, numbered("node", nodes, role), blend),
             Node::Intersect { nodes, blend } => self.group(node, BooleanOp::Intersect, numbered("node", nodes, role), blend),
@@ -388,6 +595,39 @@ impl<S: Clone> Build<'_, S> {
                 Ok(self.within(node, "node", inner, role)?.map(|t| Tree::Swell { node: Box::new(t), near: Box::new(near), by, reach }))
             }
         }
+    }
+
+    /// The bodies `node` is made of.
+    fn named_in<'a>(&'a self, node: &'a Node) -> Vec<&'a str> {
+        let define = self.doc.scene.as_ref().map_or(&[][..], |s| &s.define[..]);
+        let mut out = Vec::new();
+        node.visit(define, define.len(), false, &mut |name, measured| {
+            if !measured {
+                out.push(name);
+            }
+        });
+        out
+    }
+
+    /// The tree of the scene's defined node `name`.
+    fn defined(&self, name: &str, role: Role) -> Result<Option<Tree<S>>, String> {
+        if let Some((_, _, tree)) = self.used.borrow().iter().find(|(n, r, _)| n == name && *r == role) {
+            return Ok(tree.clone());
+        }
+        let define = self.doc.scene.as_ref().map_or(&[][..], |s| &s.define[..]);
+        let Some(found) = define.iter().find(|d| d.name == name) else {
+            let names: Vec<&str> = define.iter().map(|d| d.name.as_str()).collect();
+            return Err(format!("the scene doesn't define \"{name}\" (it defines: {})", names.join(", ")));
+        };
+        if self.inside.borrow().iter().any(|n| n == name) {
+            return Err(format!("\"{name}\" is made from itself"));
+        }
+        self.inside.borrow_mut().push(name.into());
+        let tree = self.tree(&found.node, role);
+        self.inside.borrow_mut().pop();
+        let tree = tree?;
+        self.used.borrow_mut().push((name.into(), role, tree.clone()));
+        Ok(tree)
     }
 
     fn placement(&self, by: &Num3, axis: &Num3, degrees: &Num, about: &Num3) -> Result<Isometry, String> {
@@ -462,7 +702,7 @@ impl<S: Clone> Build<'_, S> {
                 Some(tree) => kept.push((tree, blend.max(own))),
                 // What it is cut from, or shared with, can't be left out.
                 None if op == BooleanOp::Intersect || (op == BooleanOp::Subtract && i == 0) => {
-                    return Err(here(format!("{place} would print the shape of a library part ({}); parts are only for cutting with, growing by a clearance, or a Union", n.bodies().join(", "))));
+                    return Err(here(format!("{place} would print the shape of a library part ({}); parts are only for cutting with, growing by a clearance, or a Union", self.named_in(n).join(", "))));
                 }
                 None => {}
             }

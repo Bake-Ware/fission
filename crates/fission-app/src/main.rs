@@ -1,4 +1,5 @@
 mod app;
+mod enclosure;
 mod export;
 mod gizmo;
 mod knobs;
@@ -23,11 +24,14 @@ const USAGE: &str = "\
 usage:
   fission-app [design.fission]          open the editor
   fission-app export <design|design.f3d|--sample> <out.stl|out.3mf|out.obj|out.step> [--bodies]
-                     [--include-parts]
+                     [--include-parts] [--assembled] [--piece NAME]
                                         regenerate a design and export it headless: its
                                         scene as one watertight mesh if it has one, else
                                         its bodies (--bodies: the bodies even so).
-                                        Library parts stay out unless --include-parts
+                                        Library parts stay out unless --include-parts.
+                                        A scene in pieces (a case's base and lid) goes on
+                                        the bed the way each prints, an .stl for each;
+                                        --assembled: where they go together; --piece: one
   fission-app interfere <design> [--joint NAME] [--from A] [--to B] [--steps N]
                         [--tolerance MM3] [--still] [--json]
                                         sweep a joint (default: its limits) and report
@@ -38,6 +42,11 @@ usage:
                                         the library of real parts (boards, screens,
                                         switches) to design around: see
                                         fission-app parts --help
+  fission-app enclosure <design> [--parts NAME,NAME] [--style box|soft|hug] ...
+                                        a case round the parts placed in a design: a base and
+                                        a lid with standoffs, openings and screws or snaps,
+                                        checked and ready to print: see
+                                        fission-app enclosure --help
   fission-app render <design> <out.png> [--view front] [--mode wireframe|xray] [--section x]
                                         one picture, headless
   fission-app animate <design> --out <out.gif|out.mp4|folder> [--joint NAME | --sweep x]
@@ -64,10 +73,13 @@ fn main() -> ExitCode {
                 Ok(taken) => taken,
                 Err(e) => return fail(e),
             };
-            let (bodies, parts) = (args.iter().any(|a| a == "--bodies"), args.iter().any(|a| a == "--include-parts"));
-            let rest: Vec<&String> = args.iter().filter(|a| *a != "--bodies" && *a != "--include-parts").collect();
-            match rest.as_slice() {
-                [input, output] => export_cli(input, Path::new(output), bodies, parts, &sets),
+            let f = match flags_and_rest(&args, &["bodies", "include-parts", "assembled"]) {
+                Ok(f) => f,
+                Err(e) => return fail(e),
+            };
+            let how = worker::PrintAs { assembled: f.on("assembled"), piece: f.values.get("piece").cloned() };
+            match (f.design.as_deref(), f.rest.as_slice()) {
+                (Some(input), [output]) if f.values.keys().all(|k| k == "piece") => export_cli(input, Path::new(output), f.on("bodies"), f.on("include-parts"), &how, &sets),
                 _ => usage_error(),
             }
         }
@@ -75,6 +87,7 @@ fn main() -> ExitCode {
         Some("animate") => render::cli::animate(&args[1..]),
         Some("render") => render::cli::render(&args[1..]),
         Some("review") => render::cli::review(&args[1..]),
+        Some("enclosure") => enclosure::cli::run(&args[1..]),
         Some("knobs") => knobs::cli(&args[1..]),
         Some("parts") => parts::run(&args[1..]),
         Some("install-desktop") => install_desktop(),
@@ -200,10 +213,20 @@ struct Flags {
     design: Option<String>,
     values: std::collections::HashMap<String, String>,
     switches: Vec<String>,
+    /// What comes after the design.
+    rest: Vec<String>,
 }
 
 fn flags(args: &[String], switches: &[&str]) -> Result<Flags, String> {
-    let mut out = Flags { design: None, values: Default::default(), switches: Vec::new() };
+    let f = flags_and_rest(args, switches)?;
+    match f.rest.first() {
+        Some(a) => Err(format!("unexpected argument '{a}'")),
+        None => Ok(f),
+    }
+}
+
+fn flags_and_rest(args: &[String], switches: &[&str]) -> Result<Flags, String> {
+    let mut out = Flags { design: None, values: Default::default(), switches: Vec::new(), rest: Vec::new() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if let Some(name) = a.strip_prefix("--").filter(|&n| n != "sample") {
@@ -216,7 +239,7 @@ fn flags(args: &[String], switches: &[&str]) -> Result<Flags, String> {
         } else if out.design.is_none() {
             out.design = Some(a.clone());
         } else {
-            return Err(format!("unexpected argument '{a}'"));
+            out.rest.push(a.clone());
         }
     }
     Ok(out)
@@ -315,7 +338,7 @@ pub(crate) fn report_problems(doc: &fission_model::Document, status: &[fission_m
     failed
 }
 
-fn export_cli(input: &str, output: &Path, bodies_only: bool, include_parts: bool, sets: &knobs::Sets) -> ExitCode {
+fn export_cli(input: &str, output: &Path, bodies_only: bool, include_parts: bool, how: &worker::PrintAs, sets: &knobs::Sets) -> ExitCode {
     // All kernel work goes through the worker process, so a design that
     // crashes OpenCascade loses only the crashing feature, as in the editor.
     let mut kernel = worker::Kernel::new();
@@ -342,7 +365,7 @@ fn export_cli(input: &str, output: &Path, bodies_only: bool, include_parts: bool
     if failed && !sets.is_empty() {
         return fail(format!("the design doesn't build with {}, so nothing was exported", knobs::describe(sets)));
     }
-    match kernel.export(&doc, &[], output, include_parts) {
+    match kernel.export(&doc, &[], output, include_parts, how) {
         Ok(summary) => {
             println!("{summary}");
             if failed { ExitCode::from(3) } else { ExitCode::SUCCESS }

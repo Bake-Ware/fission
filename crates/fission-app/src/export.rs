@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use fission_kernel::Mesh;
+use fission_kernel::{Isometry, Mesh};
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -95,6 +95,47 @@ pub fn write_obj(path: &Path, bodies: &[(String, Mesh)]) -> Result<(), String> {
         w.flush()
     };
     out().map_err(|e| e.to_string())
+}
+
+/// Set each piece on the bed the way up it is printed, in a row with a gap
+/// between them.
+pub fn lay_out(pieces: &mut [crate::worker::Printed]) {
+    const GAP: f64 = 5.0;
+    let mut x = 0.0;
+    for piece in pieces {
+        // The turn that takes `up` to straight up: a frame's inverse. One
+        // that is up already isn't turned at all.
+        let up = piece.up.unwrap_or([0.0, 0.0, 1.0]);
+        let turn = Isometry::frame([0.0; 3], up, None).unwrap_or(Isometry::NONE).inverse();
+        piece.mesh = std::mem::take(&mut piece.mesh).placed(&turn);
+        let Some((lo, hi)) = fission_kernel::mesh_bounds(&piece.mesh.positions) else { continue };
+        piece.mesh = std::mem::take(&mut piece.mesh).placed(&Isometry::shift([x - lo[0], -lo[1], -lo[2]]));
+        x += hi[0] - lo[0] + GAP;
+    }
+}
+
+/// Write pieces: 3MF and OBJ keep them apart in one file, an STL can't, so
+/// each gets its own (`case-base.stl`). The files written.
+pub fn write_pieces(pieces: &[(String, Mesh)], path: &Path) -> Result<Vec<String>, String> {
+    let stl = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    if !stl || pieces.len() < 2 {
+        crate::app::write_meshes(pieces, path)?;
+        return Ok(vec![path.display().to_string()]);
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("piece");
+    let mut out: Vec<String> = Vec::new();
+    for piece in pieces {
+        let name: String = piece.0.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        let mut file = path.with_file_name(format!("{stem}-{name}.stl"));
+        let mut n = 2;
+        while out.contains(&file.display().to_string()) {
+            file = path.with_file_name(format!("{stem}-{name}-{n}.stl"));
+            n += 1;
+        }
+        crate::app::write_meshes(std::slice::from_ref(piece), &file)?;
+        out.push(file.display().to_string());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

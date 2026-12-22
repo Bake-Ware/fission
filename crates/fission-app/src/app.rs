@@ -555,7 +555,7 @@ impl FissionApp {
         for e in &result.errors {
             self.notify(e.clone(), true);
         }
-        self.scene_error = result.errors.first().filter(|_| job.doc.scene.is_some() && result.scene.is_none()).cloned();
+        self.scene_error = result.errors.first().filter(|_| job.doc.scene.is_some() && result.scene.is_empty()).cloned();
         self.status = result.status;
         self.import_parts = result.parts;
         self.import_part_faces = result.part_faces;
@@ -565,18 +565,18 @@ impl FissionApp {
 
         // A dialog picking on the model shows the bodies, not the scene.
         let (shown, scene) = match result.base {
-            Some(base) if self.editing_pick_feature() && !self.edit_preview => (base, None),
+            Some(base) if self.editing_pick_feature() && !self.edit_preview => (base, vec![]),
             _ => (result.bodies, result.scene),
         };
-        let named = job.doc.scene.as_ref().map(|s| s.root.bodies()).unwrap_or_default();
-        self.scene_takes = match &scene {
-            Some(_) => named
+        let named = job.doc.scene.as_ref().map(|s| s.bodies()).unwrap_or_default();
+        self.scene_takes = match &scene[..] {
+            [_, ..] => named
                 .iter()
                 .filter_map(|n| job.doc.find_named(shown.iter().map(|b| (b.name.as_str(), b.created_by)), n))
                 .filter(|&i| shown[i].part.is_none())
                 .map(|i| shown[i].created_by)
                 .collect(),
-            None => Vec::new(),
+            [] => Vec::new(),
         };
         self.bodies = scene
             .into_iter()
@@ -598,7 +598,9 @@ impl FissionApp {
 
     /// Whether a body is shown: not hidden, and not taken into a shown scene.
     pub fn body_shown(&self, created_by: usize) -> bool {
-        let in_scene = self.scene_takes.contains(&created_by) && !self.hidden.contains(&crate::worker::SCENE_BODY);
+        let pieces = self.doc.scene.as_ref().map_or(0, |s| s.piece_names().len());
+        let on_show = |i: usize| !self.hidden.contains(&(crate::worker::SCENE_BODY - i));
+        let in_scene = self.scene_takes.contains(&created_by) && (0..pieces).any(on_show);
         !self.hidden.contains(&created_by) && !in_scene
     }
 
@@ -1895,7 +1897,7 @@ impl FissionApp {
             .save_file();
         if let Some(path) = file {
             let hidden: Vec<usize> = self.hidden.iter().copied().collect();
-            let exported = self.kernel().export(&self.doc, &hidden, &path, false);
+            let exported = self.kernel().export(&self.doc, &hidden, &path, false, &Default::default());
             match exported {
                 Ok(summary) => self.notify(summary, false),
                 Err(e) => self.notify(format!("Export failed: {e}"), true),
@@ -2088,11 +2090,11 @@ impl eframe::App for FissionApp {
                 .iter()
                 .map(|b| {
                     let (color, material) = match (&self.doc.scene, self.doc.features.get(b.created_by)) {
-                        (Some(s), _) if b.created_by == crate::worker::SCENE_BODY => (s.color, s.material.as_ref()),
-                        (_, Some(f)) => (f.color, f.material.as_ref()),
+                        (Some(s), None) => crate::worker::scene_piece(b.created_by).map(|i| s.look(i)).unwrap_or_default(),
+                        (_, Some(f)) => (f.color, f.material.clone()),
                         _ => (None, None),
                     };
-                    crate::render::look::plain_look(color, material, &b.mesh)
+                    crate::render::look::plain_look(color, material.as_ref(), &b.mesh)
                 })
                 .collect();
             let events = self.viewport.show(ui, &rs, &self.bodies, &extra);

@@ -9,7 +9,7 @@
 //! tessellation cuts, joins or trims it exactly, so holes keep the B-rep's
 //! precision whatever the field's cell size.
 
-use fission_kernel::{BooleanOp, FaceHint, Kernel, KernelError, Mesh, Meshing, Near, Result, SceneReport, Tree, Vec3};
+use fission_kernel::{BooleanOp, FaceHint, Isometry, Kernel, KernelError, Mesh, Meshing, Near, Result, SceneReport, Tree, Vec3};
 
 use crate::fields::{finer, FieldSolid, Fields};
 use crate::hybrid::{Hybrid, Solid};
@@ -57,72 +57,55 @@ fn pick_face(mesh: &Mesh, normal: Vec3, at: Option<Vec3>) -> Result<u32> {
     facing.min_by(|(_, a), (_, b)| cost(a).total_cmp(&cost(b))).map(|(i, _)| i as u32).ok_or_else(|| failed(format!("no face of the body points along {normal:?}")))
 }
 
-impl<K: Kernel> Scene<'_, K> {
-    fn eval(&mut self, tree: &Tree<Solid<K::Solid>>) -> Result<Part> {
-        let cell = self.how.cell;
-        Ok(match tree {
-            Tree::Solid(body) => match self.kernel.exact_mesh(body, self.how.tolerance)? {
-                Some(solid) => Part::Exact(solid),
-                None => Part::Field(FieldSolid::new(body.field().expect("a body is B-rep or field").clone(), cell)),
-            },
-            Tree::Moved { node, by } => match self.eval(node)? {
-                Part::Field(f) => Part::Field(FieldSolid::new(f.field().placed(by), f.cell())),
-                Part::Exact(solid) => Part::Exact(solid.placed(by)),
-            },
-            // Only a field can be these, so everything under them is one.
-            Tree::Shape(_) | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => Part::Field(FieldSolid::new(self.field(tree)?, cell)),
-            Tree::Combine { op, nodes } => {
-                // Up to the last blended seam it can only be a field.
-                let blended = nodes.iter().skip(1).rposition(|(_, blend)| *blend != 0.0).map_or(0, |i| i + 2);
-                let (first, rest) = if blended > 0 {
-                    (Part::Field(FieldSolid::new(self.group(*op, &nodes[..blended])?, cell)), &nodes[blended..])
-                } else {
-                    let Some(((first, _), rest)) = nodes.split_first() else { return Err(failed(NOTHING.into())) };
-                    (self.eval(first)?, rest)
-                };
-                let rest = rest.iter().map(|(n, _)| self.eval(n)).collect::<Result<Vec<_>>>()?;
-                self.combine_sharp(first, rest, *op)?
-            }
-        })
+impl Part {
+    fn placed(self, by: &Isometry) -> Part {
+        match self {
+            Part::Field(f) => Part::Field(FieldSolid::new(f.field().placed(by), f.cell())),
+            Part::Exact(solid) => Part::Exact(solid.placed(by)),
+        }
     }
+}
 
+impl<K: Kernel> Hybrid<K> {
     /// `tree` as one field, B-rep bodies and all: each body's recipe, or
     /// failing that its measure.
-    fn field(&self, tree: &Tree<Solid<K::Solid>>) -> Result<Field> {
+    pub(crate) fn node_field(&self, tree: &Tree<Solid<K::Solid>>) -> Result<Field> {
         Ok(match tree {
-            Tree::Solid(body) => self.kernel.as_field(body, "scene")?.field().clone(),
-            Tree::Shape(shape) => Field::shape(shape).map_err(failed)?,
-            Tree::Moved { node, by } => self.field(node)?.placed(by),
-            Tree::Combine { op, nodes } => self.group(*op, nodes)?,
+            Tree::Solid(body) => self.as_field(body, "scene")?.field().clone(),
+            Tree::Shape(shape) | Tree::Exact(shape) => Field::shape(shape).map_err(failed)?,
+            Tree::Moved { node, by } => self.node_field(node)?.placed(by),
+            Tree::Beside { node, of, side, frame } => self.node_field(node)?.placed(&self.beside(of, *side, frame)?),
+            Tree::Column(column) => self.column(column)?,
+            Tree::Combine { op, nodes } => self.node_group(*op, nodes)?,
             Tree::Shell { node, thickness } => {
                 if !(*thickness > 0.0 && thickness.is_finite()) {
                     return Err(failed("a shell needs a positive thickness".into()));
                 }
-                self.field(node)?.shell(*thickness, &[])
+                self.node_field(node)?.shell(*thickness, &[])
             }
             Tree::Grow { node, by } => {
                 if !by.is_finite() {
                     return Err(failed(format!("nothing can grow by {by}")));
                 }
-                self.field(node)?.grown(*by)
+                self.node_field(node)?.grown(*by)
             }
             Tree::Swell { node, near, by, reach } => {
                 if !(by.is_finite() && *reach > 0.0 && reach.is_finite()) {
                     return Err(failed("a swelling needs a positive reach".into()));
                 }
                 let near = match &**near {
-                    Near::Node(node) => self.field(node)?,
+                    Near::Node(node) => self.node_field(node)?,
                     Near::Face { solid, normal, at } => {
-                        let mesh = self.kernel.fine_mesh(solid)?;
+                        let mesh = self.fine_mesh(solid)?;
                         Field::face(&mesh, pick_face(&mesh, *normal, *at)?).map_err(failed)?
                     }
                 };
-                self.field(node)?.swollen(&near, *by, *reach)
+                self.node_field(node)?.swollen(&near, *by, *reach)
             }
         })
     }
 
-    fn group(&self, op: BooleanOp, nodes: &[(Tree<Solid<K::Solid>>, f64)]) -> Result<Field> {
+    fn node_group(&self, op: BooleanOp, nodes: &[(Tree<Solid<K::Solid>>, f64)]) -> Result<Field> {
         // Neighbours with the same radius are rounded together, so it doesn't
         // matter which order they come in.
         let mut acc: Vec<Field> = Vec::new();
@@ -137,12 +120,47 @@ impl<K: Kernel> Scene<'_, K> {
             if i > 0 {
                 radius = *blend;
             }
-            acc.push(self.field(node)?);
+            acc.push(self.node_field(node)?);
         }
         if acc.is_empty() {
             return Err(failed(NOTHING.into()));
         }
         Ok(Field::blended(acc, op, radius))
+    }
+}
+
+impl<K: Kernel> Scene<'_, K> {
+    fn eval(&mut self, tree: &Tree<Solid<K::Solid>>) -> Result<Part> {
+        let cell = self.how.cell;
+        Ok(match tree {
+            Tree::Solid(body) => match self.kernel.exact_mesh(body, self.how.tolerance)? {
+                Some(solid) => Part::Exact(solid),
+                None => Part::Field(FieldSolid::new(body.field().expect("a body is B-rep or field").clone(), cell)),
+            },
+            Tree::Moved { node, by } => self.eval(node)?.placed(by),
+            Tree::Beside { node, of, side, frame } => {
+                let by = self.kernel.beside(of, *side, frame)?;
+                self.eval(node)?.placed(&by)
+            }
+            Tree::Exact(shape) => match self.kernel.exact_shape(shape, self.how.tolerance)? {
+                Some(mesh) => Part::Exact(MeshSolid::new(&mesh).map_err(failed)?),
+                None => return Err(failed("only an extrusion, a revolve or a box, with nothing rounded, can be cut exactly".into())),
+            },
+            // Only a field can be these, so everything under them is one.
+            Tree::Shape(_) | Tree::Column(_) | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
+            Tree::Combine { op, nodes } => {
+                // Up to the last blended seam it can only be a field.
+                let blended = nodes.iter().skip(1).rposition(|(_, blend)| *blend != 0.0).map_or(0, |i| i + 2);
+                let (first, rest) = if blended > 0 {
+                    (Part::Field(FieldSolid::new(self.kernel.node_group(*op, &nodes[..blended])?, cell)), &nodes[blended..])
+                } else {
+                    let Some(((first, _), rest)) = nodes.split_first() else { return Err(failed(NOTHING.into())) };
+                    (self.eval(first)?, rest)
+                };
+                let rest = rest.iter().map(|(n, _)| self.eval(n)).collect::<Result<Vec<_>>>()?;
+                self.combine_sharp(first, rest, *op)?
+            }
+        })
     }
 
     /// `first` joined to, less, or intersected with each of `parts`. Fields
@@ -200,10 +218,10 @@ impl<K: Kernel> Scene<'_, K> {
 /// other, so it can't come out with holes.
 fn thinnest<S>(tree: &Tree<S>) -> f64 {
     match tree {
-        Tree::Solid(_) | Tree::Shape(_) => f64::INFINITY,
+        Tree::Solid(_) | Tree::Shape(_) | Tree::Exact(_) | Tree::Column(_) => f64::INFINITY,
         Tree::Combine { nodes, .. } => nodes.iter().map(|(n, _)| thinnest(n)).fold(f64::INFINITY, f64::min),
         Tree::Shell { node, thickness } => thinnest(node).min(*thickness),
-        Tree::Moved { node, .. } => thinnest(node),
+        Tree::Moved { node, .. } | Tree::Beside { node, .. } => thinnest(node),
         // Shrinking a wall takes from both its sides.
         Tree::Grow { node, by } | Tree::Swell { node, by, .. } => match thinnest(node) + 2.0 * by.min(0.0) {
             left if left > 0.0 => left,

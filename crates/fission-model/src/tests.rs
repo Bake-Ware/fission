@@ -1329,7 +1329,7 @@ fn scene_doc(root: Node) -> Document {
     });
     doc.features[0].name = "Plate".into();
     doc.features[1].body_name = Some("Bore".into());
-    doc.scene = Some(Scene { cell: Num::ZERO, root, color: None, material: None });
+    doc.scene = Some(Scene { root, ..Scene::default() });
     doc
 }
 
@@ -1354,7 +1354,7 @@ fn a_scene_names_bodies_and_carries_blends() {
     // larger of the group's blend and its own.
     assert!(matches!(&joined[0].0, Tree::Solid(s) if s == "extrude(4@0)"));
     assert_eq!(joined.iter().map(|n| n.1).collect::<Vec<_>>(), [0.5, 2.0, 0.5]);
-    assert_eq!(doc.scene.as_ref().unwrap().root.bodies(), ["Plate", "Bore"]);
+    assert_eq!(doc.scene.as_ref().unwrap().bodies(), ["Plate", "Bore"]);
 }
 
 #[test]
@@ -1455,9 +1455,9 @@ fn a_scene_moves_patterns_grows_and_swells() {
     let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
     let Tree::Combine { nodes, .. } = tree else { panic!() };
     // The board is only measured, so it stays a body of its own.
-    let root = &doc.scene.as_ref().unwrap().root;
+    let root = doc.scene.as_ref().unwrap();
     assert_eq!(root.bodies(), ["Bore"]);
-    assert_eq!(root.all_bodies(), ["Board", "Bore", "Board"]);
+    assert_eq!(root.all_bodies(), ["Board", "Bore"]);
     let (Tree::Grow { node, by }, blend) = &nodes[2] else { panic!() };
     assert!(matches!(&**node, Tree::Solid(s) if s == "extrude(4@0)") && *by == 1.5 && *blend == 0.5);
     let Tree::Combine { nodes, .. } = &nodes[0].0 else { panic!() };
@@ -1486,4 +1486,49 @@ fn a_scene_moves_patterns_grows_and_swells() {
     assert!(fails("normal: (1, 0, 0)", "normal: (0, 0, 0)").contains("Pattern: normal has no direction"));
     assert!(fails("reach: 5", "reach: 0").contains("reach must be more than zero"));
     assert!(fails("radius: 2, end_radius: 1", "radii: [2, 1, 1]").contains("goes through 2 points but has 3 radii"));
+}
+
+#[test]
+fn a_scene_can_define_nodes_and_print_several_pieces() {
+    let text = |define: &str, rest: &str| format!(r#"(name: "T", features: [], marker: 0, parameters: [(name: "split", expression: "4")], scene: Some((define: [{define}], {rest})))"#);
+    let box_ = r#"(name: "Skin", node: Field(shape: Box(center: (0, 0, 5), size: (20, 10, 10))))"#;
+    let half = |up: &str| format!(r#"Cut(from: Shell(node: Use("Skin"), thickness: 2), tools: [
+        Place(node: Exact(Extrude(profile: Rect(center: (0, 0), size: (99, 99)), distance: 99)), on: Box(of: Use("Skin"), side: (0, 0, "{up}")), at: (0, 0, "split * 1"), z: (0, 0, "{up} * -1"))])"#);
+    let doc = Document::from_ron(&text(box_, &format!(r#"pieces: [(name: "Base", node: {}), (name: "Lid", node: {}, up: Some((0, 0, -1)), color: Some((1, 0, 0)))]"#, half("-1"), half("1")))).unwrap();
+    let pieces = doc.scene_pieces::<String>(&[]).unwrap().unwrap();
+    assert_eq!(pieces.iter().map(|p| (p.name.as_str(), p.up)).collect::<Vec<_>>(), [("Base", None), ("Lid", Some([0.0, 0.0, -1.0]))]);
+    let Tree::Combine { nodes, .. } = &pieces[0].tree else { panic!() };
+    let Tree::Beside { side, frame, .. } = &nodes[1].0 else { panic!("{:?}", nodes[1].0) };
+    assert_eq!((side[2], frame.shift[2], frame.turn[2][2]), (-1.0, 4.0, 1.0));
+    // It survives saving, and one that isn't several pieces says so.
+    assert_eq!(Document::from_ron(&doc.to_ron().unwrap()).unwrap().scene, doc.scene);
+    assert!(doc.scene_tree::<String>(&[]).unwrap().unwrap_err().contains("2 pieces"));
+    let scene = doc.scene.as_ref().unwrap();
+    assert_eq!((scene.piece_names(), scene.look(1).0, scene.look(0).0), (vec!["Base", "Lid"], Some([1.0, 0.0, 0.0]), None));
+
+    let error = |define: &str, rest: &str| Document::from_ron(&text(define, rest)).unwrap().scene_pieces::<String>(&[]).unwrap().map(|_| ()).unwrap_err();
+    assert_eq!(error(box_, r#"root: Use("Skim")"#), "scene: Use \"Skim\" > the scene doesn't define \"Skim\" (it defines: Skin)");
+    assert!(error(r#"(name: "A", node: Grow(node: Use("B"), by: 1)), (name: "B", node: Use("A"))"#, r#"root: Use("A")"#).contains("\"A\" is made from itself"));
+    assert!(error(box_, r#"root: Use("Skin"), pieces: [(name: "A", node: Use("Skin"))]"#).contains("both a root and pieces"));
+    assert!(error(box_, r#"pieces: [(name: "A", node: Use("Skin")), (name: "A", node: Use("Skin"))]"#).contains("piece 2 needs a name of its own"));
+    assert!(error("", "root: Exact(Sphere(center: (0, 0, 0), radius: 1))").contains("Exact Sphere: only a Box"));
+    assert!(error("", "root: Exact(Box(center: (0, 0, 0), size: (3, 3, 3), round: 1))").contains("Exact Box: only a Box"));
+}
+
+#[test]
+fn columns_only_measure_what_they_go_round() {
+    let text = r#"(name: "T", features: [], marker: 0, scene: Some((
+        define: [(name: "Things", node: Union(nodes: [Body("Board"), Body("Cell")]))],
+        root: Cut(
+            from: Column(node: Use("Things"), from: Bottom(-2), to: TopOf(Body("Lamp"), 1), through: Some(At(9)), grow: 2, outline: Box, round: 3),
+            tools: [Body("Bore"), Place(node: Exact(Extrude(profile: Hexagon(center: (0, 0), across: 5), distance: 3)), on: Part("Board"), at: (1, 2, 3))],
+        ))))"#;
+    let doc = Document::from_ron(text).unwrap();
+    let scene = doc.scene.as_ref().unwrap();
+    assert_eq!(scene.bodies(), ["Bore"]);
+    assert_eq!(scene.all_bodies(), ["Board", "Cell", "Lamp", "Bore"]);
+    assert_eq!(Document::from_ron(&doc.to_ron().unwrap()).unwrap().scene, doc.scene);
+    let bodies: Vec<Body<String>> = ["Board", "Cell", "Lamp", "Bore"].iter().enumerate().map(|(i, n)| Body { solid: n.to_string(), created_by: i, name: n.to_string(), part: None }).collect();
+    let e = doc.scene_tree(&bodies).unwrap().unwrap_err();
+    assert_eq!(e, "scene: Cut > tool 2: Place: \"Board\" isn't a library part, so it has no coordinates of its own");
 }

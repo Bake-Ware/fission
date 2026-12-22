@@ -417,7 +417,7 @@ fn a_grown_group_blends_shells_and_cuts_like_any_node() {
         let (least, _) = clearance(&mesh, &kernel, &solids, |p| p[2] > 0.1);
         assert!((least - 1.4).abs() < 0.03, "{least}");
         // Both stay bodies beside it.
-        assert!(doc.scene.as_ref().unwrap().root.bodies().is_empty());
+        assert!(doc.scene.as_ref().unwrap().bodies().is_empty());
     }
 }
 

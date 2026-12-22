@@ -1,7 +1,7 @@
 //! The scene's field shapes as the design file has them, and their numbers
 //! worked out for the kernel.
 
-use fission_kernel::{dist, Plane, Profile as Flat, Seg2, Vec3};
+use fission_kernel::{dist, rounded_rect, Plane, Profile as Flat, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::curve::spline_points;
@@ -97,6 +97,19 @@ pub enum Profile {
         offset: Num,
         center: [Num; 2],
         size: [Num; 2],
+        /// The radius of its corners.
+        #[serde(default)]
+        round: Num,
+    },
+    /// Six equal sides, `across` from one to the one opposite (a nut's
+    /// size), a corner on the x axis.
+    Hexagon {
+        #[serde(default = "xy")]
+        plane: OriginPlane,
+        #[serde(default)]
+        offset: Num,
+        center: [Num; 2],
+        across: Num,
     },
     Circle {
         #[serde(default = "xy")]
@@ -202,12 +215,27 @@ impl Profile {
                 let at = at.iter().enumerate().map(|(i, p)| pair(p, &format!("point {}", i + 1))).collect::<Result<Vec<_>, _>>()?;
                 from_sketch(&sketch(name)?, &at).map_err(|e| format!("sketch \"{name}\": {e}"))
             }
-            Profile::Rect { plane, offset, center, size } => {
+            Profile::Rect { plane, offset, center, size, round } => {
                 let (c, s) = (pair(center, "center")?, pair(size, "size")?);
                 if !(s[0] > 0.0 && s[1] > 0.0) {
                     return Err("a rectangle needs a positive size".into());
                 }
-                Ok(Flat::rect(on(plane, offset)?, [c[0] - s[0] / 2.0, c[1] - s[1] / 2.0], [c[0] + s[0] / 2.0, c[1] + s[1] / 2.0]))
+                let round = round.length(v, "round")?;
+                if round < 0.0 {
+                    return Err("a rectangle's corners can't be rounded by a negative radius".into());
+                }
+                let (lo, hi) = ([c[0] - s[0] / 2.0, c[1] - s[1] / 2.0], [c[0] + s[0] / 2.0, c[1] + s[1] / 2.0]);
+                let plane = on(plane, offset)?;
+                Ok(if round > 0.0 { Flat::Region { plane, outer: rounded_rect([lo, hi], round), holes: vec![] } } else { Flat::rect(plane, lo, hi) })
+            }
+            Profile::Hexagon { plane, offset, center, across } => {
+                let (c, across) = (pair(center, "center")?, across.length(v, "across")?);
+                if !(across > 0.0) {
+                    return Err("a hexagon needs a positive size".into());
+                }
+                let r = across / 3f64.sqrt();
+                let points = (0..6).map(|i| (f64::from(i) * std::f64::consts::FRAC_PI_3).sin_cos()).map(|(s, co)| [c[0] + r * co, c[1] + r * s]).collect();
+                Ok(Flat::Polygon { plane: on(plane, offset)?, points })
             }
             Profile::Circle { plane, offset, center, radius } => {
                 let radius = radius.length(v, "radius")?;

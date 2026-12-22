@@ -325,10 +325,10 @@ fn exports_leave_parts_out_unless_asked() {
         let ron = doc.to_ron().unwrap();
         let file = |name: &str| shelf.dir.join(name);
         for ext in ["stl", "3mf", "obj", "step"] {
-            let said = worker.export(&ron, &[], &file(&format!("t.{ext}")), false).unwrap();
+            let said = worker.export(&ron, &[], &file(&format!("t.{ext}")), false, &Default::default()).unwrap();
             assert!(said.contains("exported 1 bodies") && said.contains("left out 1 library part(s): Board b"), "{said}");
             assert!(!said.contains("WARNING"), "{said}");
-            let said = worker.export(&ron, &[], &file(&format!("p.{ext}")), true).unwrap();
+            let said = worker.export(&ron, &[], &file(&format!("p.{ext}")), true, &Default::default()).unwrap();
             assert!(said.contains("exported 2 bodies") && said.contains("aren't for printing: Board b"), "{said}");
         }
         assert_eq!(objects(&file("t.3mf")), ["Body1"]);
@@ -343,7 +343,7 @@ fn exports_leave_parts_out_unless_asked() {
         // Nothing but parts is nothing to print.
         let mut only = Document::default();
         only.push(placed(&board, [0.0; 3], [0.0; 3]));
-        let e = worker.export(&only.to_ron().unwrap(), &[], &file("none.stl"), false).unwrap_err();
+        let e = worker.export(&only.to_ron().unwrap(), &[], &file("none.stl"), false, &Default::default()).unwrap_err();
         assert!(e.contains("only library parts") && !file("none.stl").exists(), "{e}");
     });
 }
@@ -361,9 +361,9 @@ fn a_scene_never_prints_a_part() {
         // Under the slab, so it would show in the lowest point.
         doc.push(placed(&board, [-10.0, -5.0, -8.0], [0.0; 3]));
         let mut out = |root: Node, include: bool| {
-            let doc = Document { scene: Some(Scene { color: None, material: None, cell: 0.5.into(), root }), ..doc.clone() };
+            let doc = Document { scene: Some(Scene { cell: 0.5.into(), root, ..Scene::default() }), ..doc.clone() };
             let path = shelf.dir.join("s.3mf");
-            worker.export(&doc.to_ron().unwrap(), &[], &path, include).map(|said| (objects(&path), said))
+            worker.export(&doc.to_ron().unwrap(), &[], &path, include, &Default::default()).map(|said| (objects(&path), said))
         };
         let volume = |said: &str| said.split("volume ").nth(1).unwrap().split(' ').next().unwrap().parse::<f64>().unwrap();
         // Beside the scene, and named in its Union: gone either way.
@@ -408,11 +408,11 @@ fn a_part_cuts_a_scene_and_is_checked_against_it() {
         let part = doc.push(placed(&board, [-10.0, -5.0, 3.0], [0.0; 3]));
         doc.push(FeatureKind::Pocket { part, clearance: 0.3, shape: PocketShape::Outline, up: [0.0, 0.0, 1.0], open: true, operation: Operation::NewBody });
         let body = |n: &str| Node::Body(n.into());
-        doc.scene = Some(Scene { color: None, material: None, cell: 0.0.into(), root: Node::Cut { from: Box::new(body("Body1")), tools: vec![body("Pocket1")], blend: 0.0.into() } });
+        doc.scene = Some(Scene { cell: 0.0.into(), root: Node::Cut { from: Box::new(body("Body1")), tools: vec![body("Pocket1")], blend: 0.0.into() }, ..Scene::default() });
         let found = worker.overlaps(&doc, 0.01).unwrap();
         assert!(found.pairs.is_empty() && found.unchecked.is_empty(), "{found:?}");
         // With nothing cut for it, the whole board is in the way.
-        let solid = Document { scene: Some(Scene { color: None, material: None, cell: 0.0.into(), root: body("Body1") }), ..doc.clone() };
+        let solid = Document { scene: Some(Scene { cell: 0.0.into(), root: body("Body1"), ..Scene::default() }), ..doc.clone() };
         let found = worker.overlaps(&solid, 0.01).unwrap();
         assert!((found.pairs[0].2 - 232.0).abs() < 0.1 && found.pairs[0].0 == "Scene", "{found:?}");
     });
@@ -430,9 +430,9 @@ fn a_scene_may_measure_a_part_anywhere() {
         let part = || Box::new(Node::Body("Board b".into()));
         let grown = |by: &str| Node::Grow { node: part(), by: by.into(), blend: 0.0.into() };
         // A skin round the part, printed: the part is only measured.
-        doc.scene = Some(Scene { color: None, material: None, cell: 0.3.into(), root: Node::Shell { node: Box::new(grown("gap + 1")), thickness: 1.0.into() } });
+        doc.scene = Some(Scene { cell: 0.3.into(), root: Node::Shell { node: Box::new(grown("gap + 1")), thickness: 1.0.into() }, ..Scene::default() });
         let path = shelf.dir.join("skin.3mf");
-        let said = worker.export(&doc.to_ron().unwrap(), &[], &path, false).unwrap();
+        let said = worker.export(&doc.to_ron().unwrap(), &[], &path, false, &Default::default()).unwrap();
         assert!(said.contains("closed") && said.contains("left out 1 library part(s)"), "{said}");
         assert_eq!(objects(&path), ["Skin"]);
         assert_eq!(worker.overlaps(&doc, 0.01).unwrap(), Default::default());
@@ -442,7 +442,7 @@ fn a_scene_may_measure_a_part_anywhere() {
         assert!(!worker.overlaps(&doc, 0.01).unwrap().pairs.is_empty());
         // Grown by nothing, it would be the part itself.
         doc.scene.as_mut().unwrap().root = grown("0");
-        let e = worker.export(&doc.to_ron().unwrap(), &[], &path, false).unwrap_err();
+        let e = worker.export(&doc.to_ron().unwrap(), &[], &path, false, &Default::default()).unwrap_err();
         assert!(e.contains("only library parts"), "{e}");
     });
 }
@@ -532,7 +532,7 @@ fn an_unverified_part_is_flagged_where_it_is_placed_and_exported() {
         let doc = tray(&board);
         let regen = doc.regenerate(&kernel());
         assert!(warning(&regen.status[1]).contains("community upload, unverified"), "{:?}", regen.status);
-        let said = Worker::new(Default::default()).export(&doc.to_ron().unwrap(), &[], &shelf.dir.join("t.stl"), false).unwrap();
+        let said = Worker::new(Default::default()).export(&doc.to_ron().unwrap(), &[], &shelf.dir.join("t.stl"), false, &Default::default()).unwrap();
         assert!(said.contains("WARNING: built around unverified geometry (Board b)"), "{said}");
         // Said to be the maker's own, it no longer is.
         library.save(&Manifest { trust: Trust::Maker, ..board.manifest.clone() }).unwrap();

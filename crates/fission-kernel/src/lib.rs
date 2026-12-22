@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub mod scene;
-pub use scene::{Isometry, Meshing, Near, SceneReport, Shape, Tree};
+pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, Shape, Tree};
 
 pub type Vec3 = [f64; 3];
 
@@ -131,6 +131,35 @@ impl Profile {
         let points = vec![min, [max[0], min[1]], max, [min[0], max[1]]];
         Profile::Polygon { plane, points }
     }
+}
+
+/// The outline of the rectangle between two corners, counter-clockwise, its
+/// own corners arcs of radius `round` (as much as fits).
+pub fn rounded_rect([lo, hi]: [[f64; 2]; 2], round: f64) -> Vec<Seg2> {
+    let r = round.min((hi[0] - lo[0]) / 2.0).min((hi[1] - lo[1]) / 2.0);
+    let corners = [[hi[0], lo[1]], hi, [lo[0], hi[1]], lo];
+    if r < 1e-6 {
+        return (0..4).map(|i| Seg2::Line(corners[(i + 3) % 4], corners[i])).collect();
+    }
+    let mut ring = Vec::with_capacity(8);
+    let arc = |i: usize| {
+        // Each corner turns from one side's direction to the next's.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let c: [f64; 2] = std::array::from_fn(|k| if corners[i][k] == hi[k] { hi[k] - r } else { lo[k] + r });
+        let on = |t: f64| [c[0] + r * t.cos(), c[1] + r * t.sin()];
+        let from = (i as f64 - 1.0) * quarter;
+        (on(from), on(from + quarter / 2.0), on(from + quarter))
+    };
+    for i in 0..4 {
+        let (start, mid, end) = arc(i);
+        let next = arc((i + 1) % 4).0;
+        ring.push(Seg2::Arc { start, mid, end });
+        // A side as long as its two corners' roundings has no line left.
+        if dist([end[0], end[1], 0.0], [next[0], next[1], 0.0]) > 1e-6 {
+            ring.push(Seg2::Line(end, next));
+        }
+    }
+    ring
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +341,38 @@ impl Mesh {
         self.indices.len() / 3
     }
 
+    /// The mesh somewhere else: every corner, normal, edge and face hint.
+    pub fn placed(mut self, by: &Isometry) -> Mesh {
+        let point = |p: [f64; 3]| by.apply(p);
+        let turn = Isometry { shift: [0.0; 3], ..*by };
+        let single = |p: [f64; 3]| p.map(|c| c as f32);
+        self.positions.iter_mut().chain(self.edges.iter_mut().flatten()).for_each(|p| *p = single(point(p.map(f64::from))));
+        self.normals.iter_mut().for_each(|n| *n = single(turn.apply(n.map(f64::from))));
+        self.face_hints.iter_mut().for_each(|h| *h = FaceHint { center: point(h.center), normal: turn.apply(h.normal) });
+        let t = by.turn;
+        let volume: f64 = (0..3).map(|k| t[0][k] * (t[1][(k + 1) % 3] * t[2][(k + 2) % 3] - t[1][(k + 2) % 3] * t[2][(k + 1) % 3])).sum();
+        if volume < 0.0 {
+            // A mirror image's triangles would face inwards.
+            self.indices.chunks_exact_mut(3).for_each(|t| t.swap(1, 2));
+        }
+        self
+    }
+
+    /// Another mesh's faces after this one's.
+    pub fn append(&mut self, other: Mesh) {
+        let (vertices, faces) = (self.positions.len() as u32, self.face_hints.len() as u32);
+        self.positions.extend(other.positions);
+        self.normals.extend(other.normals);
+        self.indices.extend(other.indices.iter().map(|i| i + vertices));
+        self.face_ids.extend(other.face_ids.iter().map(|f| f + faces));
+        self.edges.extend(other.edges);
+        self.face_hints.extend(other.face_hints);
+        self.face_areas.extend(other.face_areas);
+        self.face_colors.extend(other.face_colors);
+        self.skipped_faces += other.skipped_faces;
+        self.volume += other.volume;
+    }
+
     /// Binary STL. Lives here rather than in a backend so every kernel gets it.
     pub fn write_stl(&self, mut out: impl Write) -> io::Result<()> {
         out.write_all(&[0u8; 80])?;
@@ -397,6 +458,20 @@ pub trait Kernel {
         Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
     }
 
+    /// The signed distance of a scene's tree at each of `points`: negative
+    /// inside. It can read short near where parts of it meet, never long.
+    fn scene_distance(&self, tree: &Tree<Self::Solid>, points: &[Vec3]) -> Result<Vec<f64>> {
+        let _ = (tree, points);
+        Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
+    }
+
+    /// How far a scene's tree reaches along `dir` (a unit vector): from and
+    /// to, counted from the origin.
+    fn scene_reach(&self, tree: &Tree<Self::Solid>, dir: Vec3) -> Result<(f64, f64)> {
+        let _ = (tree, dir);
+        Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
+    }
+
     /// Hollow a solid to `thickness`, opening the given faces (none = closed void).
     fn shell(&self, solid: &Self::Solid, thickness: f64, open: &[FaceHint]) -> Result<Self::Solid>;
     /// Tilt `faces` by `degrees` (Fusion's Draft): they stay put where they
@@ -461,6 +536,12 @@ pub trait Kernel {
     fn load_solid(&self, path: &Path) -> Result<Self::Solid> {
         let _ = path;
         Err(KernelError::Operation { op: "load", reason: "not supported by this kernel".into() })
+    }
+
+    /// A mesh of the solid within about 0.02 mm of it is at hand already:
+    /// a kernel that measures bodies by their mesh needn't make one.
+    fn keep_mesh(&self, solid: &Self::Solid, mesh: &Mesh) {
+        let _ = (solid, mesh);
     }
 
     /// The solid put somewhere else, its shape untouched: turned by the

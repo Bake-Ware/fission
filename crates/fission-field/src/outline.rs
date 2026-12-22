@@ -17,7 +17,91 @@ const COARSE: f64 = 0.01;
 const MITER: f64 = 2.0;
 
 /// See [`fission_kernel::Kernel::outline`].
-pub fn outline(mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]>>, String> {
+pub fn outline(mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Loops, String> {
+    let whole = seen(mesh, plane)?;
+    let grown = whole.offset_with_params(grow + CLOSE + COARSE, 2, MITER, 0);
+    kept(grown.offset_with_params(-CLOSE, 2, MITER, 0), &grown)
+}
+
+/// Closed outlines, counter-clockwise, none inside another.
+pub type Loops = Vec<Vec<[f64; 2]>>;
+
+/// The outline in `loops` (one to a body, they may overlap) with notches
+/// narrower than twice `close` filled, `grow` wider all round, its outward
+/// corners rounded to `round` at least. It goes round the outlines and
+/// their `grow` whatever `round` is.
+pub fn shaped(loops: &[Vec<[f64; 2]>], close: f64, grow: f64, round: f64) -> Result<Loops, String> {
+    let each: Vec<CrossSection> = loops.iter().map(|l| CrossSection::new(vec![l.iter().map(|p| Vec2::new(p[0], p[1])).collect()])).collect();
+    let whole = CrossSection::batch_boolean(&each, OpType::Add);
+    // Round joins, so a corner stands no further off than its sides; the
+    // chords of their arcs are within COARSE, made up for by going past it.
+    let arcs = |r: f64| ((std::f64::consts::PI / (1.0 - (COARSE / r.max(0.1)).min(0.5)).acos()).ceil() as i32).clamp(16, 256);
+    let wide = whole.offset_with_params(close + grow + 3.0 * COARSE, 1, MITER, arcs(close + grow));
+    let grown = CrossSection::new(wide.to_polygons().into_iter().filter(|p| area(p) > 0.0).collect()).offset_with_params(-close, 1, MITER, arcs(close));
+    // What `grow` itself hasn't rounded: rounding a corner by r pulls it in
+    // by r (1 / sin(half its angle) - 1), so go out by enough first: the
+    // least that keeps all of the outline and its `grow`.
+    let left = (round - grow.max(0.0)).max(0.0);
+    let out = if left > 0.0 {
+        let eased = |room: f64| {
+            grown.offset_with_params(room + left, 2, 4.0, 0).offset_with_params(-(left + round), 2, 4.0, 0).offset_with_params(round + COARSE, 1, MITER, arcs(round))
+        };
+        let core = grown.offset_with_params(-2.0 * COARSE, 2, MITER, 0);
+        let holds = |out: &CrossSection| CrossSection::batch_boolean(&[core.clone(), out.clone()], OpType::Subtract).area() < 1e-3;
+        let (mut low, mut high) = (0.0, left);
+        for _ in 0..8 {
+            let mid = (low + high) / 2.0;
+            if holds(&eased(mid)) { high = mid } else { low = mid }
+        }
+        // A corner sharper than about 60 degrees keeps its point.
+        CrossSection::batch_boolean(&[eased(high), grown.clone()], OpType::Add)
+    } else {
+        grown.clone()
+    };
+    kept(out, &grown)
+}
+
+/// The rectangle round the outlines, `grow` wider all round, and wider still
+/// if its corners, rounded to `round`, would otherwise cut into them (and
+/// their `grow`). Its lowest and highest corners.
+pub fn boxed(loops: &[Vec<[f64; 2]>], grow: f64, round: f64) -> Result<[[f64; 2]; 2], String> {
+    let points = || loops.iter().flatten();
+    let least = |k: usize| points().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+    let most = |k: usize| points().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max);
+    let (lo, hi) = ([least(0), least(1)], [most(0), most(1)]);
+    if lo[0] > hi[0] {
+        return Err("the outline came out empty".into());
+    }
+    // Wider by `more`, a corner's arc has its middle this far in from the
+    // outlines' own corner; a point nearer the corner than that must still
+    // be within the arc.
+    let clear = |more: f64| {
+        let r = round.min((hi[0] - lo[0]) / 2.0 + more).min((hi[1] - lo[1]) / 2.0 + more);
+        let c = r - more;
+        c <= 0.0
+            || points().all(|p| {
+                let d: [f64; 2] = std::array::from_fn(|k| c - (p[k] - lo[k]).min(hi[k] - p[k]));
+                d[0] <= 0.0 || d[1] <= 0.0 || d[0].hypot(d[1]) <= r - grow
+            })
+    };
+    let (mut a, mut b) = (grow, grow.max(round));
+    if !clear(a) {
+        for _ in 0..30 {
+            let mid = (a + b) / 2.0;
+            if clear(mid) { b = mid } else { a = mid }
+        }
+        a = b;
+    }
+    Ok([lo.map(|x| x - a), hi.map(|x| x + a)])
+}
+
+/// The mesh's own outline on the plane, its holes filled.
+pub fn silhouette(mesh: &Mesh, plane: &Plane) -> Result<Loops, String> {
+    let whole = seen(mesh, plane)?;
+    kept(whole.clone(), &whole)
+}
+
+fn seen(mesh: &Mesh, plane: &Plane) -> Result<CrossSection, String> {
     let (x, y) = (plane.x_dir, plane.y_dir());
     let flat: Vec<Vec2> = mesh
         .positions
@@ -55,12 +139,18 @@ pub fn outline(mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]
     })
     .map_err(|_| "the outline couldn't be joined up")?;
     let whole = CrossSection::batch_boolean(&pieces, OpType::Add);
-    let grown = whole.offset_with_params(grow + CLOSE + COARSE, 2, MITER, 0);
-    let filled = CrossSection::new(grown.to_polygons().into_iter().filter(|p| area(p) > 0.0).collect());
-    let closed = filled.offset_with_params(-CLOSE, 2, MITER, 0).simplify(COARSE);
-    let loops: Vec<Vec<[f64; 2]>> =
-        closed.to_polygons().into_iter().filter(|p| p.len() >= 3 && area(p) > 0.0).map(|p| p.iter().map(|v| [v.x, v.y]).collect()).collect();
-    if loops.is_empty() { Err("the outline came out empty".into()) } else { Ok(loops) }
+    Ok(whole)
+}
+
+/// As [`Loops`]: outer loops only, with no more points than they need.
+fn kept(section: CrossSection, or: &CrossSection) -> Result<Loops, String> {
+    let filled = CrossSection::new(section.to_polygons().into_iter().filter(|p| area(p) > 0.0).collect()).simplify(COARSE);
+    let loops = |s: &CrossSection| -> Loops {
+        s.to_polygons().into_iter().filter(|p| p.len() >= 3 && area(p) > 0.0).map(|p| p.iter().map(|v| [v.x, v.y]).collect()).collect()
+    };
+    // Something thinner than what was taken back comes out as nothing.
+    let out = Some(loops(&filled)).filter(|l| !l.is_empty()).unwrap_or_else(|| loops(or));
+    if out.is_empty() { Err("the outline came out empty".into()) } else { Ok(out) }
 }
 
 fn area(p: &[Vec2]) -> f64 {

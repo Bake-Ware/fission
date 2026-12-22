@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use fission_kernel::{Kernel, Mesh, Plane, Profile};
+use fission_kernel::{Isometry, Kernel, Mesh, Plane, Profile};
 use fission_parts::{Library, Placement, Trust};
 use serde::{Deserialize, Serialize};
 
@@ -35,19 +35,7 @@ impl PlacedPart {
     pub fn mesh(&self) -> Mesh {
         let mut out = Mesh::default();
         for place in &self.places {
-            let m = &self.shape.0;
-            let (vertices, faces) = (out.positions.len() as u32, out.face_hints.len() as u32);
-            let point = |p: &[f32; 3]| place.point(p.map(f64::from)).map(|c| c as f32);
-            out.positions.extend(m.positions.iter().map(point));
-            out.normals.extend(m.normals.iter().map(|n| place.dir(n.map(f64::from)).map(|c| c as f32)));
-            out.indices.extend(m.indices.iter().map(|i| i + vertices));
-            out.face_ids.extend(m.face_ids.iter().map(|f| f + faces));
-            out.edges.extend(m.edges.iter().map(|e| e.iter().map(point).collect()));
-            out.face_hints.extend(m.face_hints.iter().map(|h| fission_kernel::FaceHint { center: place.point(h.center), normal: place.dir(h.normal) }));
-            out.face_areas.extend(&m.face_areas);
-            out.face_colors.extend(&m.face_colors);
-            out.skipped_faces += m.skipped_faces;
-            out.volume += m.volume;
+            out.append(self.shape.0.clone().placed(&Isometry { turn: place.turn, shift: place.by }));
         }
         out
     }
@@ -89,11 +77,12 @@ pub enum PocketShape {
     Box,
 }
 
-/// How finely parts are meshed for display, in mm (as other bodies are).
-const MESH_TOLERANCE: f64 = 0.05;
+/// How finely parts are meshed, in mm: finely enough to be measured from
+/// too, so a detailed board is only ever meshed once.
+const MESH_TOLERANCE: f64 = 0.02;
 
 /// Part of a cached shape's name: change it when what is cached changes.
-const CACHE_VERSION: &str = "v2";
+const CACHE_VERSION: &str = "v3";
 
 /// What of the library's part `id` a build depends on, for telling whether
 /// an earlier build is still good.
@@ -147,6 +136,7 @@ pub(crate) fn load<K: Kernel>(kernel: &K, id: &str, sha256: &str, source: &str, 
             (solid, shape)
         }
     };
+    kernel.keep_mesh(&solid, &shape.0);
     let placed = PlacedPart { id: id.into(), name: m.title(), trust: m.trust, shape: shape.into(), places: vec![Placement::IDENTITY] };
     Ok((solid, placed))
 }
@@ -163,6 +153,14 @@ fn from_cache<K: Kernel>(kernel: &K, base: &Path) -> Option<(K::Solid, Shape)> {
 fn to_cache<K: Kernel>(kernel: &K, base: &Path, solid: &K::Solid, shape: &Shape) {
     let keep = || -> Option<()> {
         std::fs::create_dir_all(base.parent()?).ok()?;
+        // What an earlier version kept of this file is no use any more.
+        let (hash, _) = base.file_name()?.to_str()?.rsplit_once('-')?;
+        for old in std::fs::read_dir(base.parent()?).ok()?.flatten() {
+            let stale = |n: &str| n.starts_with(hash) && !n.contains(&format!("-{CACHE_VERSION}."));
+            if old.file_name().to_str().is_some_and(stale) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
         let own = std::process::id();
         let brep = base.with_extension(format!("brep.{own}"));
         kernel.save_solid(solid, &brep).ok()?;

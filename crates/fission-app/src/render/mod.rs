@@ -27,7 +27,7 @@ pub use view::View;
 
 use crate::motion::moved_mesh;
 use crate::viewport::{Camera, Frame, Hatch, Style, Surface, ViewportRenderer};
-use crate::worker::{self, SCENE_BODY};
+use crate::worker;
 use look::Appearance;
 
 /// What a picture shows, for stills and animations alike.
@@ -103,15 +103,15 @@ impl Model {
             eprintln!("fission: {e}");
         }
         // A scene shows as itself, beside the bodies it doesn't take in.
-        if let Some(scene) = regen.scene.take() {
-            regen.bodies = worker::scene_display(&doc, regen.bodies, scene);
+        if !regen.scene.is_empty() {
+            regen.bodies = worker::scene_display(&doc, regen.bodies, regen.scene);
         }
         let parts = regen
             .bodies
             .into_iter()
             .map(|b| {
                 let (color, mut material) = match (&doc.scene, doc.features.get(b.created_by)) {
-                    (Some(s), _) if b.created_by == SCENE_BODY => (s.color, s.material.clone()),
+                    (Some(s), None) => worker::scene_piece(b.created_by).map(|i| s.look(i)).unwrap_or_default(),
                     (_, Some(f)) => (f.color, f.material.clone()),
                     _ => (None, None),
                 };

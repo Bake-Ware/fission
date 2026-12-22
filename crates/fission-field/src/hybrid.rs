@@ -12,7 +12,7 @@ use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
-use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Meshing, Plane, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
+use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Isometry, Kernel, KernelError, Mesh, Meshing, Plane, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
 
 use crate::fields::{Fields, FieldSolid};
 use crate::meshbool::MeshSolid;
@@ -33,6 +33,8 @@ pub struct Body<S> {
     /// made once if a scene or a blend asks.
     mesh: OnceCell<Rc<Mesh>>,
     measured: OnceCell<Field>,
+    /// Its outlines on the planes through the origin along these two axes.
+    pub(crate) outlines: RefCell<Vec<([Vec3; 2], crate::outline::Loops)>>,
 }
 
 /// A B-rep solid of the wrapped kernel, or a field body.
@@ -40,7 +42,7 @@ pub type Solid<S> = Rc<Body<S>>;
 
 impl<S> Body<S> {
     fn new(brep: Option<S>, field: Option<FieldSolid>) -> Rc<Body<S>> {
-        Rc::new(Body { brep, field, exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new() })
+        Rc::new(Body { brep, field, exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new(), outlines: Default::default() })
     }
 
     /// Whether this is a field body (no B-rep faces or edges).
@@ -108,6 +110,15 @@ impl<K: Kernel> Hybrid<K> {
         }
     }
 
+    /// A move that keeps the solid's shape: its mesh goes along, if it has
+    /// one, since making another can take seconds.
+    fn carried(&self, from: &Solid<K::Solid>, to: Solid<K::Solid>, by: Option<Isometry>) -> Solid<K::Solid> {
+        if let (Some(mesh), Some(by)) = (from.mesh.get(), by) {
+            let _ = to.mesh.set(Rc::new((**mesh).clone().placed(&by)));
+        }
+        to
+    }
+
     /// A move: applied to the solid and to its recipe alike.
     fn moved(&self, solid: &Solid<K::Solid>, brep_move: impl FnOnce(&K::Solid) -> K::Solid, field_move: impl FnOnce(&FieldSolid) -> FieldSolid) -> Solid<K::Solid> {
         Body::new(solid.brep.as_ref().map(brep_move), solid.field.as_ref().map(field_move))
@@ -156,6 +167,20 @@ impl<K: Kernel> Kernel for Hybrid<K> {
 
     fn mesh_scene_with(&self, tree: &Tree<Self::Solid>, how: Meshing) -> Result<(Mesh, SceneReport)> {
         crate::scene::mesh_scene(self, tree, how)
+    }
+
+    fn scene_reach(&self, tree: &Tree<Self::Solid>, dir: Vec3) -> Result<(f64, f64)> {
+        self.reach(tree, dir)
+    }
+
+    fn scene_distance(&self, tree: &Tree<Self::Solid>, points: &[Vec3]) -> Result<Vec<f64>> {
+        let field = self.node_field(tree)?;
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let share = points.len().div_ceil(threads).max(1);
+        Ok(std::thread::scope(|s| {
+            let work: Vec<_> = points.chunks(share).map(|part| s.spawn(|| part.iter().map(|p| field.eval(*p)).collect::<Vec<_>>())).collect();
+            work.into_iter().flat_map(|w| w.join().expect("measuring a distance doesn't fail")).collect()
+        }))
     }
 
     fn fillet(&self, solid: &Self::Solid, edges: EdgeSelection, radius: f64) -> Result<Self::Solid> {
@@ -211,7 +236,7 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn translate(&self, solid: &Self::Solid, by: Vec3) -> Self::Solid {
-        self.moved(solid, |b| self.0.translate(b, by), |f| Fields.translate(f, by))
+        self.carried(solid, self.moved(solid, |b| self.0.translate(b, by), |f| Fields.translate(f, by)), Some(Isometry::shift(by)))
     }
 
     fn scale(&self, solid: &Self::Solid, center: Vec3, factor: f64) -> Self::Solid {
@@ -219,7 +244,7 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn rotate(&self, solid: &Self::Solid, origin: Vec3, axis: Vec3, degrees: f64) -> Self::Solid {
-        self.moved(solid, |b| self.0.rotate(b, origin, axis, degrees), |f| Fields.rotate(f, origin, axis, degrees))
+        self.carried(solid, self.moved(solid, |b| self.0.rotate(b, origin, axis, degrees), |f| Fields.rotate(f, origin, axis, degrees)), Isometry::rotation(origin, axis, degrees))
     }
 
     fn mirror(&self, solid: &Self::Solid, origin: Vec3, normal: Vec3) -> Self::Solid {
@@ -231,7 +256,13 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         match breps {
             Some(breps) => {
                 let recipes: Option<Vec<FieldSolid>> = solids.iter().map(|s| s.field.clone()).collect();
-                Body::new(Some(self.0.compound(&breps)), recipes.map(|r| Fields.compound(&r)))
+                let whole = Body::new(Some(self.0.compound(&breps)), recipes.map(|r| Fields.compound(&r)));
+                if let Some(meshes) = solids.iter().map(|s| s.mesh.get()).collect::<Option<Vec<_>>>() {
+                    let mut all = Mesh::default();
+                    meshes.into_iter().for_each(|m| all.append((**m).clone()));
+                    let _ = whole.mesh.set(Rc::new(all));
+                }
+                whole
             }
             // With a field body among them, they group as fields. One that
             // can't be measured is left out; grouping can't report it.
@@ -295,8 +326,12 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         Ok(brep(self.0.load_solid(path)?, None))
     }
 
+    fn keep_mesh(&self, solid: &Self::Solid, mesh: &Mesh) {
+        let _ = solid.mesh.set(Rc::new(mesh.clone()));
+    }
+
     fn place(&self, solid: &Self::Solid, turn: [[f64; 3]; 3], by: Vec3) -> Self::Solid {
-        self.moved(solid, |b| self.0.place(b, turn, by), |f| Fields.place(f, turn, by))
+        self.carried(solid, self.moved(solid, |b| self.0.place(b, turn, by), |f| Fields.place(f, turn, by)), Some(Isometry { turn, shift: by }))
     }
 
     fn face_solids(&self, solid: &Self::Solid) -> Vec<Option<u32>> {
