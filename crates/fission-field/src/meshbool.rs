@@ -9,7 +9,7 @@ use std::rc::Rc;
 use fission_kernel::{BooleanOp, Isometry, Mesh, Vec3};
 use manifold_rust::linalg::{Mat3x4, Vec3 as V3};
 use manifold_rust::manifold::Manifold;
-use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType};
+use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType, WindingRule};
 
 use crate::hash::IntMap;
 
@@ -57,6 +57,23 @@ impl MeshSolid {
         }
     }
 
+    /// A closed mesh that may run through itself, or have pieces inside each
+    /// other: what crosses is joined, and walls with material on both sides
+    /// go. Also whether there was any of that; without, every triangle
+    /// stays as it is.
+    pub fn sorted_out(positions: &[Vec3], triangles: &[[u32; 3]], buried: bool) -> Result<(MeshSolid, bool), String> {
+        let made = MeshSolid::from_surface(positions, triangles)?;
+        let crossing = buried || made.0.has_self_intersections();
+        if !crossing && !made.0.as_impl().is_soup {
+            return Ok((made, false));
+        }
+        let rebuilt = made.0.rebuild_solid(WindingRule::Positive);
+        match rebuilt.status() {
+            Error::NoError => Ok((MeshSolid(Rc::new(rebuilt)), crossing)),
+            e => Err(format!("the mesh's crossing shells couldn't be joined ({e:?})")),
+        }
+    }
+
     /// `careful` first looks for places where either mesh passes through
     /// itself (a field's mesh can, where a wall is thinner than a cell), and
     /// if there are any takes the slower engine that sorts them out. That
@@ -77,8 +94,16 @@ impl MeshSolid {
     }
 
     pub fn placed(&self, by: &Isometry) -> MeshSolid {
+        self.scaled(1.0, by)
+    }
+
+    /// Grown `scale` times about the origin, then moved.
+    pub fn scaled(&self, scale: f64, by: &Isometry) -> MeshSolid {
+        if scale == 1.0 && *by == Isometry::NONE {
+            return self.clone();
+        }
         // Columns: where x, y and z go, then the shift.
-        let column = |k: usize| V3::new(by.turn[0][k], by.turn[1][k], by.turn[2][k]);
+        let column = |k: usize| V3::new(scale * by.turn[0][k], scale * by.turn[1][k], scale * by.turn[2][k]);
         let m = Mat3x4::from_cols(column(0), column(1), column(2), V3::new(by.shift[0], by.shift[1], by.shift[2]));
         MeshSolid(Rc::new(self.0.transform(&m)))
     }
@@ -98,6 +123,18 @@ impl MeshSolid {
         } else {
             self.0.decompose().len()
         }
+    }
+
+    /// With fewer triangles, none of it moved by more than about `tolerance`.
+    pub fn simpler(&self, tolerance: f64) -> MeshSolid {
+        let out = self.0.simplify(tolerance);
+        if out.status() == Error::NoError && !out.is_empty() { MeshSolid(Rc::new(out)) } else { self.clone() }
+    }
+
+    /// How many separate solids it is: closed surfaces less those that go
+    /// round a hollow in one.
+    pub fn bodies(&self) -> usize {
+        if self.0.is_empty() { 0 } else { self.0.decompose().iter().filter(|p| outward(p)).count() }
     }
 
     /// The solid without the loose bits no printer can make, and how many
@@ -132,6 +169,19 @@ impl MeshSolid {
         separate_pinches(&mut positions, &triangles);
         (positions, triangles)
     }
+}
+
+/// Whether a closed surface has its solid inside it, not round it.
+fn outward(piece: &Manifold) -> bool {
+    let gl = piece.get_mesh_gl64(0);
+    let n = gl.num_prop as usize;
+    let p = |i: u64| -> Vec3 { std::array::from_fn(|k| gl.vert_properties[i as usize * n + k]) };
+    let from = gl.tri_verts.first().map_or([0.0; 3], |&i| p(i));
+    let six = |t: &[u64]| {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|i| crate::vector::sub(p(i), from));
+        crate::vector::dot(a, crate::vector::cross(b, c))
+    };
+    gl.tri_verts.chunks_exact(3).map(six).sum::<f64>() > 0.0
 }
 
 /// A position as an f32 file would store it.

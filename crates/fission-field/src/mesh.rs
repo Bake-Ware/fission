@@ -62,7 +62,7 @@ struct Crossing {
 }
 
 /// Run `f` over `items` on every core, keeping their order, until `stop`.
-fn par_map<T: Sync, R: Send>(items: &[T], stop: Stop, f: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, Stopped> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], stop: Stop, f: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, Stopped> {
     /// Items a core takes at a time: few enough to share uneven work out.
     const CHUNK: usize = 4;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32).min(items.len().div_ceil(CHUNK));

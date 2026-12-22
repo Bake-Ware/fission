@@ -16,6 +16,7 @@ use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Isometry, Ker
 
 use crate::fields::{Fields, FieldSolid};
 use crate::meshbool::MeshSolid;
+use crate::sculpt::PlacedSculpt;
 use crate::Field;
 
 /// A wrapped kernel `K` with field bodies added.
@@ -27,6 +28,9 @@ pub struct Body<S> {
     /// The body as a field: all a field body is, and a B-rep body's recipe
     /// while it has one.
     field: Option<FieldSolid>,
+    /// A body that is still a mesh from a file, and nothing but moved and
+    /// scaled since: that mesh. Such a body has a field and no B-rep.
+    sculpt: Option<PlacedSculpt>,
     /// The B-rep solid's own mesh for scenes, by tolerance, made once.
     exact: RefCell<Vec<(f64, MeshSolid)>>,
     /// Its mesh to [`SAMPLED_TOLERANCE`], and as a field measured from that,
@@ -42,7 +46,21 @@ pub type Solid<S> = Rc<Body<S>>;
 
 impl<S> Body<S> {
     fn new(brep: Option<S>, field: Option<FieldSolid>) -> Rc<Body<S>> {
-        Rc::new(Body { brep, field, exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new(), outlines: Default::default() })
+        Rc::new(Body { brep, field, sculpt: None, exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new(), outlines: Default::default() })
+    }
+
+    fn of_sculpt(sculpt: PlacedSculpt) -> Rc<Body<S>> {
+        let field = Some(FieldSolid::new(sculpt.field(), 0.0));
+        Rc::new(Body { brep: None, field, sculpt: Some(sculpt), exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new(), outlines: Default::default() })
+    }
+
+    pub(crate) fn sculpt(&self) -> Option<&PlacedSculpt> {
+        self.sculpt.as_ref()
+    }
+
+    /// Whether this is still a mesh from a file, whole.
+    pub fn is_sculpt(&self) -> bool {
+        self.sculpt.is_some()
     }
 
     /// Whether this is a field body (no B-rep faces or edges).
@@ -90,16 +108,27 @@ impl<K: Kernel> Hybrid<K> {
         Ok(solid.mesh.get().unwrap().clone())
     }
 
-    /// A body's B-rep solid as a closed mesh to `tolerance`, for scenes.
-    /// None for a field body.
+    /// A body's B-rep solid as a closed mesh to `tolerance`, for scenes, or
+    /// the mesh from a file that it is. None for a field body.
     pub(crate) fn exact_mesh(&self, solid: &Solid<K::Solid>, tolerance: f64) -> Result<Option<MeshSolid>> {
-        let Some(brep) = &solid.brep else { return Ok(None) };
+        if solid.brep.is_none() && solid.sculpt.is_none() {
+            return Ok(None);
+        }
         if let Some((_, mesh)) = solid.exact.borrow().iter().find(|(t, _)| *t == tolerance) {
             return Ok(Some(mesh.clone()));
         }
-        let mesh = MeshSolid::new(&self.0.tessellate(brep, tolerance)?).map_err(|reason| KernelError::Operation { op: "scene", reason })?;
+        let mesh = match (&solid.sculpt, &solid.brep) {
+            (Some(sculpt), _) => sculpt.solid(tolerance),
+            (_, Some(brep)) => MeshSolid::new(&self.0.tessellate(brep, tolerance)?).map_err(|reason| KernelError::Operation { op: "scene", reason })?,
+            _ => return Ok(None),
+        };
         solid.exact.borrow_mut().push((tolerance, mesh.clone()));
         Ok(Some(mesh))
+    }
+
+    /// Whether a mesh from a file still lies along the axes as it did.
+    fn is_level(&self, solid: &Solid<K::Solid>) -> bool {
+        solid.sculpt.as_ref().is_some_and(|s| s.by.turn.iter().flatten().all(|x| *x == 0.0 || x.abs() == 1.0))
     }
 
     /// A B-rep-only operation: refused on a field body, and the result has no recipe.
@@ -120,7 +149,10 @@ impl<K: Kernel> Hybrid<K> {
     }
 
     /// A move: applied to the solid and to its recipe alike.
-    fn moved(&self, solid: &Solid<K::Solid>, brep_move: impl FnOnce(&K::Solid) -> K::Solid, field_move: impl FnOnce(&FieldSolid) -> FieldSolid) -> Solid<K::Solid> {
+    fn moved(&self, solid: &Solid<K::Solid>, brep_move: impl FnOnce(&K::Solid) -> K::Solid, field_move: impl FnOnce(&FieldSolid) -> FieldSolid, sculpt_move: impl FnOnce(&PlacedSculpt) -> Option<PlacedSculpt>) -> Solid<K::Solid> {
+        if let Some(sculpt) = solid.sculpt.as_ref().and_then(sculpt_move) {
+            return Body::of_sculpt(sculpt);
+        }
         Body::new(solid.brep.as_ref().map(brep_move), solid.field.as_ref().map(field_move))
     }
 }
@@ -236,19 +268,19 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn translate(&self, solid: &Self::Solid, by: Vec3) -> Self::Solid {
-        self.carried(solid, self.moved(solid, |b| self.0.translate(b, by), |f| Fields.translate(f, by)), Some(Isometry::shift(by)))
+        self.carried(solid, self.moved(solid, |b| self.0.translate(b, by), |f| Fields.translate(f, by), |s| Some(s.moved(&Isometry::shift(by)))), Some(Isometry::shift(by)))
     }
 
     fn scale(&self, solid: &Self::Solid, center: Vec3, factor: f64) -> Self::Solid {
-        self.moved(solid, |b| self.0.scale(b, center, factor), |f| Fields.scale(f, center, factor))
+        self.moved(solid, |b| self.0.scale(b, center, factor), |f| Fields.scale(f, center, factor), |s| (factor > 0.0).then(|| s.scaled(center, factor)))
     }
 
     fn rotate(&self, solid: &Self::Solid, origin: Vec3, axis: Vec3, degrees: f64) -> Self::Solid {
-        self.carried(solid, self.moved(solid, |b| self.0.rotate(b, origin, axis, degrees), |f| Fields.rotate(f, origin, axis, degrees)), Isometry::rotation(origin, axis, degrees))
+        self.carried(solid, self.moved(solid, |b| self.0.rotate(b, origin, axis, degrees), |f| Fields.rotate(f, origin, axis, degrees), |s| Isometry::rotation(origin, axis, degrees).map(|by| s.moved(&by))), Isometry::rotation(origin, axis, degrees))
     }
 
     fn mirror(&self, solid: &Self::Solid, origin: Vec3, normal: Vec3) -> Self::Solid {
-        self.moved(solid, |b| self.0.mirror(b, origin, normal), |f| Fields.mirror(f, origin, normal))
+        self.moved(solid, |b| self.0.mirror(b, origin, normal), |f| Fields.mirror(f, origin, normal), |s| Isometry::mirror(origin, normal).map(|by| s.moved(&by)))
     }
 
     fn compound(&self, solids: &[Self::Solid]) -> Self::Solid {
@@ -271,6 +303,9 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn tessellate(&self, solid: &Self::Solid, tolerance: f64) -> Result<Mesh> {
+        if let Some(sculpt) = &solid.sculpt {
+            return Ok(sculpt.mesh(tolerance));
+        }
         match (&solid.brep, &solid.field) {
             (Some(b), _) => self.0.tessellate(b, tolerance),
             (None, Some(f)) => Fields.tessellate(f, tolerance),
@@ -279,6 +314,9 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn face_count(&self, solid: &Self::Solid) -> usize {
+        if solid.sculpt.is_some() {
+            return 1;
+        }
         match (&solid.brep, &solid.field) {
             (Some(b), _) => self.0.face_count(b),
             (None, Some(f)) => Fields.face_count(f),
@@ -291,6 +329,9 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn volume(&self, solid: &Self::Solid) -> f64 {
+        if let Some(sculpt) = &solid.sculpt {
+            return sculpt.volume();
+        }
         match (&solid.brep, &solid.field) {
             (Some(b), _) => self.0.volume(b),
             (None, Some(f)) => Fields.volume(f),
@@ -331,7 +372,7 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn place(&self, solid: &Self::Solid, turn: [[f64; 3]; 3], by: Vec3) -> Self::Solid {
-        self.carried(solid, self.moved(solid, |b| self.0.place(b, turn, by), |f| Fields.place(f, turn, by)), Some(Isometry { turn, shift: by }))
+        self.carried(solid, self.moved(solid, |b| self.0.place(b, turn, by), |f| Fields.place(f, turn, by), |s| Some(s.moved(&Isometry { turn, shift: by }))), Some(Isometry { turn, shift: by }))
     }
 
     fn face_solids(&self, solid: &Self::Solid) -> Vec<Option<u32>> {
@@ -347,10 +388,24 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
+        if let (Some(_), Some(field)) = (&solid.sculpt, solid.field()) {
+            // Turned, its box is only one it lies inside; its mesh knows.
+            return Ok(if self.is_level(solid) { field.bounds() } else { fission_kernel::mesh_bounds(&self.fine_mesh(solid)?.positions) });
+        }
         match &solid.brep {
             Some(b) => self.0.bounds(b),
             None => Ok(fission_kernel::mesh_bounds(&self.tessellate(solid, SAMPLED_TOLERANCE)?.positions)),
         }
+    }
+
+    fn mesh_body(&self, name: &str, anyway: bool, read: &mut dyn FnMut() -> std::result::Result<fission_kernel::Soup, String>) -> Result<(Self::Solid, fission_kernel::MeshReport)> {
+        let failed = |reason: String| KernelError::Operation { op: "mesh", reason };
+        let sculpt = crate::sculpt::kept(name, read).map_err(failed)?;
+        let report = sculpt.report.clone();
+        if let Some(why) = report.too_open.as_ref().filter(|_| !anyway) {
+            return Err(failed(format!("it is too open to tell inside from outside: {why}")));
+        }
+        Ok((Body::of_sculpt(PlacedSculpt { sculpt, scale: 1.0, by: Isometry::NONE }), report))
     }
 
     fn outline(&self, mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]>>> {

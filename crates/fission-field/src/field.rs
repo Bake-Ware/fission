@@ -10,6 +10,7 @@ use fission_kernel::{BooleanOp, FaceHint, Isometry, Mesh, Profile, Vec3};
 use crate::organic::{ellipsoid, Tube};
 use crate::profile::Shape2;
 use crate::sampled::MeshSdf;
+use crate::sculpt::SculptSdf;
 
 /// How two surfaces meet where an operation joins them.
 ///
@@ -90,6 +91,10 @@ enum Node {
     /// A triangle mesh's distance: what a B-rep body with no recipe becomes.
     /// The mesh is within `off` of the surface it stands for.
     Sampled { mesh: Arc<MeshSdf>, off: f64 },
+    /// A mesh from a file, measured by winding number.
+    Sculpt(Arc<SculptSdf>),
+    /// See [`Field::added`] (`sign` 1) and [`Field::taken`] (-1).
+    Change { whole: Field, base: Field, near: Option<(Field, f64)>, sign: f64 },
     /// `a` grown by `by` (shrunk, when negative).
     Grow { a: Field, by: f64 },
     /// `a` grown by `by` where it touches `near`, less further off, and by
@@ -328,7 +333,14 @@ fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
 
 /// How many radii off a second surface can matter to a rounded edge: two for
 /// the ball against the first, and a bit for fading in what it then does.
-const ROUND_REACH: f64 = 2.25;
+pub(crate) const ROUND_REACH: f64 = 2.25;
+
+/// For [`Field::added`] and [`Field::taken`]: how thick a change has to be to
+/// count, in mm (about a tenth of a printed layer); how far outside the base
+/// what lies under its surface is judged; and how far under that it reaches.
+const STEP: f64 = 0.02;
+const OUT: f64 = 0.01;
+const INTO: f64 = 1.0;
 
 /// Where the ball that rounds an edge at `p` sits, see [`touching_all`]. Where
 /// it rests on more than two places there can be several that hold it, and
@@ -606,6 +618,11 @@ fn bounds_of(node: &Node) -> Box3 {
         Node::Shell { a, .. } => a.bounds(),
         Node::Moved { a, there, .. } => box_of(corners(a.bounds()?).map(|c| there.apply(c))),
         Node::Sampled { mesh, .. } => Some(mesh.bounds()),
+        Node::Sculpt(mesh) => Some(mesh.bounds()),
+        Node::Change { whole, base, near, .. } => match near {
+            Some((near, reach)) => Some(widened(near.bounds()?, *reach)),
+            None => box_of([whole, base].iter().filter_map(|f| f.bounds()).flat_map(|(lo, hi)| [lo, hi])).map(|b| widened(b, INTO)),
+        },
         Node::Grow { a, by } => a.bounds().map(|b| widened(b, *by)),
         Node::Swell { a, by, .. } => a.bounds().map(|b| widened(b, by.max(0.0))),
         Node::Ellipsoid { center, radii } => box_of([std::array::from_fn(|k| center[k] - radii[k]), std::array::from_fn(|k| center[k] + radii[k])]),
@@ -679,10 +696,11 @@ impl Field {
             Node::Blend { parts, .. } => parts.iter().map(|f| f.0.steepness).fold(3.0, f64::max),
             Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } | Node::Section { a, .. } => a.0.steepness,
             Node::Swell { a, near, by, reach } => 2.0 * swell_slope(a, near, *by, *reach),
+            Node::Change { whole, base, .. } => whole.0.steepness + base.0.steepness,
             _ => 1.0,
         };
         let joined = match &node {
-            Node::Bool { .. } | Node::Blend { .. } | Node::Measured { .. } => true,
+            Node::Bool { .. } | Node::Blend { .. } | Node::Measured { .. } | Node::Change { .. } => true,
             Node::Section { a, .. } => a.0.joined,
             Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Swell { a, .. } | Node::Shared { a, .. } => a.0.joined,
             _ => false,
@@ -873,6 +891,27 @@ impl Field {
         Ok(Field::new(Node::Sampled { mesh: Arc::new(MeshSdf::new(mesh)?), off }))
     }
 
+    /// A mesh from a file, looked over and mended.
+    pub fn sculpt(mesh: Arc<SculptSdf>) -> Field {
+        Field::new(Node::Sculpt(mesh))
+    }
+
+    /// What this, made from `base` by joining things to it with eased seams,
+    /// has more than `base`: the things and the seams' filling, a little of
+    /// it sunk into `base`. It leaves out where that is less than
+    /// [`STEP`] thick, so joined to `base`'s own mesh it gives the eased
+    /// solid and leaves all the rest of that mesh as it is. What was joined
+    /// is `near.0`, and no seam reaches further from it than `near.1`.
+    pub(crate) fn added(&self, base: &Field, near: Option<(Field, f64)>) -> Field {
+        Field::new(Node::Change { whole: self.clone(), base: base.clone(), near: near.map(|(f, r)| (f, r + INTO)), sign: 1.0 })
+    }
+
+    /// The same for this made from `base` by cutting: what is gone, and a
+    /// little of the air round it.
+    pub(crate) fn taken(&self, base: &Field, near: Option<(Field, f64)>) -> Field {
+        Field::new(Node::Change { whole: self.clone(), base: base.clone(), near: near.map(|(f, r)| (f, r + INTO)), sign: -1.0 })
+    }
+
     /// What of it lies on the plane through `at` square to `normal`, carried
     /// along `along` both ways without end.
     pub fn section(&self, at: Vec3, normal: Vec3, along: Vec3) -> Result<Field, String> {
@@ -919,7 +958,7 @@ impl Field {
     fn off(&self) -> f64 {
         match &self.0.node {
             Node::Sampled { off, .. } => *off,
-            Node::Bool { a, b, .. } | Node::Swell { a, near: b, .. } => a.off().max(b.off()),
+            Node::Bool { a, b, .. } | Node::Swell { a, near: b, .. } | Node::Change { whole: a, base: b, .. } => a.off().max(b.off()),
             Node::Blend { parts, .. } => parts.iter().map(Field::off).fold(0.0, f64::max),
             Node::Shell { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } | Node::Section { a, .. } => a.off(),
             Node::Moved { a, scale, .. } => scale * a.off(),
@@ -970,7 +1009,7 @@ impl Field {
         let pick = |own: Edge| if own == Edge::Sharp { edge } else { own };
         match &self.0.node {
             // Smooth all over already.
-            Node::Empty | Node::Sampled { .. } | Node::Sphere { .. } | Node::RoundCone { .. } | Node::Ellipsoid { .. } | Node::Tube(_) => self.clone(),
+            Node::Empty | Node::Sampled { .. } | Node::Sculpt(_) | Node::Sphere { .. } | Node::RoundCone { .. } | Node::Ellipsoid { .. } | Node::Tube(_) => self.clone(),
             Node::Cuboid { center, half, round } => match edge {
                 Edge::Round(r) => Field::new(Node::Cuboid { center: *center, half: *half, round: round.max(r.min(half.iter().copied().fold(f64::INFINITY, f64::min))) }),
                 _ => self.clone(),
@@ -988,7 +1027,7 @@ impl Field {
             Node::Shared { a, .. } => a.eased(edge).shared(),
             Node::Section { a, flat, level, along } => Field::new(Node::Section { a: a.eased(edge), flat: *flat, level: *level, along: *along }),
             // Its edges are its surface's, which is made already.
-            Node::Measured { .. } => self.clone(),
+            Node::Measured { .. } | Node::Change { .. } => self.clone(),
         }
     }
 
@@ -1066,6 +1105,19 @@ impl Field {
             }
             Node::Moved { a, back, scale, .. } => scale * a.eval(back.apply(p)),
             Node::Sampled { mesh, .. } => mesh.distance(p).0,
+            Node::Sculpt(mesh) => mesh.distance(p).0,
+            Node::Change { whole, base, sign, .. } => {
+                let own = sign * base.eval(p);
+                if own >= OUT {
+                    let x = sign * whole.eval(p);
+                    return x.max(x - own + STEP);
+                }
+                // Under the base's surface it is as it is just outside.
+                let Some(up) = unit(base.look(p).1.map(|g| sign * g)) else { return -own };
+                let q = add_scaled(p, up, OUT - own);
+                // Along the surface it changes as fast as both do together.
+                ((sign * (whole.eval(q) - base.eval(q)) + STEP) / 3.0).max(-own - INTO)
+            }
             Node::Grow { a, by } => a.eval(p) - by,
             Node::Swell { a, near, by, reach } => {
                 let (value, steeper) = swell(a.eval(p), near.eval(p), *by, *reach);
@@ -1137,6 +1189,7 @@ impl Field {
                 (value / steeper, add_scaled(g.map(|x| x / steeper), toward, along))
             }
             Node::Sampled { mesh, .. } => mesh.distance(p),
+            Node::Sculpt(mesh) => mesh.distance(p),
             Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii),
             Node::Tube(tube) => tube.distance(p),
             Node::Shared { a, id } => once(*id, p, |s| &mut s.look, || a.look(p)),
@@ -1219,6 +1272,11 @@ impl Field {
             // it is zero, so how fast it changes counts, eased or not.
             Node::Shell { a, .. } | Node::Grow { a, .. } => self.eval(p) / a.steepness(),
             Node::Swell { a, near, by, reach } => swell(a.eval(p), near.eval(p), *by, *reach).0 / swell_slope(a, near, *by, *reach),
+            // It is inside the whole, and by what made it.
+            Node::Change { whole, near, sign, .. } => {
+                let off = near.as_ref().map_or(0.0, |(near, reach)| near.guard(p) - reach);
+                if off > 0.0 { off } else { (sign * whole.guard(p)).max(0.0) }
+            }
             _ => self.eval(p),
         }
     }
