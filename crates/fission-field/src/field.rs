@@ -329,6 +329,16 @@ fn touching_all(p: Vec3, from: Vec3, sides: &[Side], near: (usize, Vec3), second
     contacts.push(near);
     contacts.push((second, unit(look(second, c).1)?));
     for round in 0..20 {
+        // Contacts with one solid can run together: once is enough.
+        let mut i = 1;
+        while i < contacts.len() {
+            let (side, way) = contacts[i];
+            if contacts[..i].iter().any(|(j, w)| *j == side && dot(*w, way) > 0.999) {
+                contacts.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         // Each contact as a flat: how far from `p` the center
         // may go. Measured half way to it, where it is surely the nearest,
         // unless that is inside already: past the middle of a thin rib the
