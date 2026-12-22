@@ -1,0 +1,74 @@
+(
+    name: "XIAO tray",
+    features: [
+        (
+            name: "Block",
+            kind: Extrude(
+                sketch: Rect(
+                    plane: XY,
+                    offset: 0.0,
+                    center: (0.0, 0.0),
+                    size: (28.0, 23.0),
+                ),
+                distance: 7.0,
+                symmetric: false,
+                operation: NewBody,
+            ),
+            suppressed: false,
+            target: None,
+            color: Some((0.93, 0.55, 0.2)),
+            body_name: Some("Tray"),
+        ),
+        (
+            name: "Soften",
+            kind: Fillet(
+                radius: 1.2,
+                edges: [],
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Board",
+            kind: Part(
+                id: "xiao-esp32s3",
+                sha256: "870ad45c7af5d92324cec4c6ae65fbf86e3b049d5a97ab9ffd9039ebd73455dd",
+                source: "maker:xiao-esp32s3",
+                at: (-2.567649, -6.1114, 2.25),
+                turn: (90.0, 0.0, 0.0),
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "Room for the board",
+            kind: Pocket(
+                part: 2,
+                clearance: 0.3,
+                shape: Outline,
+                up: (0.0, 0.0, 1.0),
+                open: true,
+                operation: Cut,
+            ),
+            suppressed: false,
+            target: None,
+        ),
+        (
+            name: "USB opening",
+            kind: Extrude(
+                sketch: Rect(
+                    plane: XY,
+                    offset: 2.0,
+                    center: (13.0, 0.0),
+                    size: (5.0, 12.5),
+                ),
+                distance: 10.0,
+                symmetric: false,
+                operation: Cut,
+            ),
+            suppressed: false,
+            target: None,
+        ),
+    ],
+    marker: 5,
+)

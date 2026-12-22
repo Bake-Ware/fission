@@ -4,8 +4,11 @@ mod export;
 mod gizmo;
 mod knobs;
 mod motion;
+mod parts;
 mod png;
 mod render;
+#[cfg(test)]
+mod parts_tests;
 #[cfg(test)]
 mod scene_tests;
 mod ui;
@@ -21,13 +24,21 @@ const USAGE: &str = "\
 usage:
   fission-app [design.fission]          open the editor
   fission-app export <design|design.f3d|--sample> <out.stl|out.3mf|out.obj|out.step> [--bodies]
+                     [--include-parts]
                                         regenerate a design and export it headless: its
                                         scene as one watertight mesh if it has one, else
-                                        its bodies (--bodies: the bodies even so)
+                                        its bodies (--bodies: the bodies even so).
+                                        Library parts stay out unless --include-parts
   fission-app interfere <design> [--joint NAME] [--from A] [--to B] [--steps N]
-                        [--tolerance MM3] [--json]
+                        [--tolerance MM3] [--still] [--json]
                                         sweep a joint (default: its limits) and report
-                                        where its bodies hit the rest; exit 3 if they do
+                                        where its bodies hit the rest; without a joint,
+                                        or with --still, check every body against the
+                                        others as built; exit 3 if any collide
+  fission-app parts search|list|show|get|add|remove|check|trust|points|place ...
+                                        the library of real parts (boards, screens,
+                                        switches) to design around: see
+                                        fission-app parts --help
   fission-app animate <design> --out <dir|out.gif|out.mp4> [--joint NAME] [--from A]
                       [--to B] [--frames N] [--pingpong] [--view home|front|top|right|...]
                       [--size WxH] [--fps N] [--dark]
@@ -55,10 +66,10 @@ fn main() -> ExitCode {
                 Ok(taken) => taken,
                 Err(e) => return fail(e),
             };
-            let bodies = args.iter().any(|a| a == "--bodies");
-            let rest: Vec<&String> = args.iter().filter(|a| *a != "--bodies").collect();
+            let (bodies, parts) = (args.iter().any(|a| a == "--bodies"), args.iter().any(|a| a == "--include-parts"));
+            let rest: Vec<&String> = args.iter().filter(|a| *a != "--bodies" && *a != "--include-parts").collect();
             match rest.as_slice() {
-                [input, output] => export_cli(input, Path::new(output), bodies, &sets),
+                [input, output] => export_cli(input, Path::new(output), bodies, parts, &sets),
                 _ => usage_error(),
             }
         }
@@ -66,6 +77,7 @@ fn main() -> ExitCode {
         Some("animate") => animate_cli(&args[1..]),
         Some("render") => render_cli(&args[1..]),
         Some("knobs") => knobs::cli(&args[1..]),
+        Some("parts") => parts::run(&args[1..]),
         Some("install-desktop") => install_desktop(),
         Some("kernel-worker") => worker::run_worker(args.get(1).map_or("", String::as_str)),
         Some("-h" | "--help") => {
@@ -305,11 +317,14 @@ fn fail(message: impl std::fmt::Display) -> ExitCode {
 fn interfere_cli(args: &[String]) -> ExitCode {
     let run = || -> Result<ExitCode, String> {
         let (args, sets) = knobs::take_sets(args)?;
-        let f = flags(&args, &["json"])?;
+        let f = flags(&args, &["json", "still"])?;
         let design = f.design.clone().ok_or("interfere needs a design")?;
         let mut kernel = worker::Kernel::new();
         let mut doc = load_design(&design, &mut kernel)?;
         knobs::apply(&mut doc, &sets)?;
+        if f.on("still") || (doc.joints().is_empty() && f.str("joint").is_empty()) {
+            return parts::interfere_still(&doc, &mut kernel, f.num("tolerance")?.unwrap_or(motion::INTERFERENCE_TOLERANCE), f.on("json"));
+        }
         let joint = doc.joint(f.str("joint"))?;
         let from = f.num("from")?.unwrap_or(joint.min);
         let to = f.num("to")?.unwrap_or(joint.max);
@@ -344,7 +359,7 @@ fn interfere_cli(args: &[String]) -> ExitCode {
     run().unwrap_or_else(fail)
 }
 
-/// The sweep as JSON (hand-written: the app has no JSON dependency).
+/// The sweep as JSON.
 fn serde_json_like(sweep: &fission_model::motion::Sweep, collides: bool) -> String {
     let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let samples: Vec<String> = sweep
@@ -403,7 +418,7 @@ pub(crate) fn report_problems(doc: &fission_model::Document, status: &[fission_m
     failed
 }
 
-fn export_cli(input: &str, output: &Path, bodies_only: bool, sets: &knobs::Sets) -> ExitCode {
+fn export_cli(input: &str, output: &Path, bodies_only: bool, include_parts: bool, sets: &knobs::Sets) -> ExitCode {
     // All kernel work goes through the worker process, so a design that
     // crashes OpenCascade loses only the crashing feature, as in the editor.
     let mut kernel = worker::Kernel::new();
@@ -430,7 +445,7 @@ fn export_cli(input: &str, output: &Path, bodies_only: bool, sets: &knobs::Sets)
     if failed && !sets.is_empty() {
         return fail(format!("the design doesn't build with {}, so nothing was exported", knobs::describe(sets)));
     }
-    match kernel.export(&doc, &[], output) {
+    match kernel.export(&doc, &[], output, include_parts) {
         Ok(summary) => {
             println!("{summary}");
             if failed { ExitCode::from(3) } else { ExitCode::SUCCESS }

@@ -12,7 +12,7 @@ use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
-use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Meshing, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
+use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Meshing, Plane, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
 
 use crate::fields::{Fields, FieldSolid};
 use crate::meshbool::MeshSolid;
@@ -279,6 +279,49 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         Ok(brep(self.0.import_step(path)?, None))
     }
 
+    fn import_colored(&self, path: &Path) -> Result<(Self::Solid, Vec<Option<[f32; 3]>>)> {
+        let (solid, colors) = self.0.import_colored(path)?;
+        Ok((brep(solid, None), colors))
+    }
+
+    fn save_solid(&self, solid: &Self::Solid, path: &Path) -> Result<()> {
+        match &solid.brep {
+            Some(b) => self.0.save_solid(b, path),
+            None => Err(KernelError::Operation { op: "save", reason: "a field body isn't kept as a B-rep".into() }),
+        }
+    }
+
+    fn load_solid(&self, path: &Path) -> Result<Self::Solid> {
+        Ok(brep(self.0.load_solid(path)?, None))
+    }
+
+    fn place(&self, solid: &Self::Solid, turn: [[f64; 3]; 3], by: Vec3) -> Self::Solid {
+        self.moved(solid, |b| self.0.place(b, turn, by), |f| Fields.place(f, turn, by))
+    }
+
+    fn face_solids(&self, solid: &Self::Solid) -> Vec<Option<u32>> {
+        match &solid.brep {
+            Some(b) => self.0.face_solids(b),
+            None => vec![Some(0); self.face_count(solid)],
+        }
+    }
+
+    fn mesh_overlap(&self, a: &Mesh, b: &Mesh) -> Result<f64> {
+        let shared = || Ok(MeshSolid::new(a)?.boolean(&MeshSolid::new(b)?, BooleanOp::Intersect, true)?.volume().abs());
+        shared().map_err(|reason: String| KernelError::Operation { op: "overlap", reason })
+    }
+
+    fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
+        match &solid.brep {
+            Some(b) => self.0.bounds(b),
+            None => Ok(fission_kernel::mesh_bounds(&self.tessellate(solid, SAMPLED_TOLERANCE)?.positions)),
+        }
+    }
+
+    fn outline(&self, mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]>>> {
+        crate::outline::outline(mesh, plane, grow).map_err(|reason| KernelError::Operation { op: "outline", reason })
+    }
+
     fn import_parts(&self, path: &Path) -> Result<Vec<Self::Solid>> {
         Ok(self.0.import_parts(path)?.into_iter().map(|part| brep(part, None)).collect())
     }
@@ -287,7 +330,6 @@ impl<K: Kernel> Kernel for Hybrid<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fission_kernel::Plane;
 
     /// A stand-in B-rep kernel: it only names what was done, and "meshes" a
     /// solid as a 10 mm cube, so a body with no recipe can still be measured.

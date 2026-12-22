@@ -8,7 +8,9 @@
 //! blend and each node's. Any node can be moved, patterned, shelled, or
 //! grown by a clearance. Sharp seams with a B-rep body on either side are
 //! cut on meshes after the field is meshed, so B-rep holes stay exact
-//! (see [`fission_kernel::Kernel::mesh_scene`]).
+//! (see [`fission_kernel::Kernel::mesh_scene`]). A library part it names is
+//! left out unless it is a cut's tool or only measured: parts are for
+//! reference, not printed.
 //!
 //! Every number can be an expression over the user parameters, in quotes.
 //!
@@ -266,9 +268,14 @@ impl Document {
     /// [`fission_kernel::Kernel::mesh_scene`], with every expression
     /// worked out. None without a scene. An error says where in the tree
     /// it is: `scene: Cut > from: Union > node 2: Field Sphere: radius ...`.
+    ///
+    /// Library parts are never printed: wherever one would add to the
+    /// result it is left out. It counts where it cuts, and where it is only
+    /// measured (grown by a clearance, or swollen near).
     pub fn scene_tree<S: Clone>(&self, bodies: &[Body<S>]) -> Option<Result<Tree<S>, String>> {
         let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new() };
-        Some(build.tree(&self.scene.as_ref()?.root).map_err(|e| format!("scene: {e}")))
+        let tree = build.tree(&self.scene.as_ref()?.root, Role::Printed);
+        Some(tree.and_then(|t| t.ok_or_else(|| "the scene holds only library parts, which aren't printed".into())).map_err(|e| format!("scene: {e}")))
     }
 }
 
@@ -286,22 +293,48 @@ struct Build<'a, S> {
     sketches: OnceCell<Vec<Option<SketchOutput>>>,
 }
 
+/// What the space a node covers is for, which decides whether a library part
+/// may be there.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// It ends up in the print.
+    Printed,
+    /// It is taken away.
+    Cut,
+    /// It is only measured: the print keeps its distance from it.
+    Measured,
+}
+
+impl Role {
+    /// The role of what is taken away from this.
+    fn taken_away(self) -> Role {
+        match self {
+            Role::Printed => Role::Cut,
+            Role::Cut => Role::Printed,
+            Role::Measured => Role::Measured,
+        }
+    }
+}
+
 /// The most copies a pattern makes: past this, a mistyped count.
 const MOST_COPIES: f64 = 1000.0;
 
 impl<S: Clone> Build<'_, S> {
     /// `node`'s tree. An error starts with the node's name, or the way down
-    /// to the node at fault.
-    fn tree(&self, node: &Node) -> Result<Tree<S>, String> {
+    /// to the node at fault. None for a library part that would be printed.
+    fn tree(&self, node: &Node, role: Role) -> Result<Option<Tree<S>>, String> {
         let v = &self.values;
         let here = |e: String| format!("{}: {e}", node.label());
         match node {
-            Node::Body(name) => self.body(name).map(Tree::Solid),
-            Node::Field { shape, .. } => shape.resolve(v, &|name| self.sketch(name)).map(Tree::Shape).map_err(here),
-            Node::Union { nodes, blend } => self.group(node, BooleanOp::Union, numbered("node", nodes), blend),
-            Node::Intersect { nodes, blend } => self.group(node, BooleanOp::Intersect, numbered("node", nodes), blend),
+            Node::Body(name) => {
+                let body = self.body(name)?;
+                Ok((role != Role::Printed || body.part.is_none()).then(|| Tree::Solid(body.solid.clone())))
+            }
+            Node::Field { shape, .. } => shape.resolve(v, &|name| self.sketch(name)).map(|s| Some(Tree::Shape(s))).map_err(here),
+            Node::Union { nodes, blend } => self.group(node, BooleanOp::Union, numbered("node", nodes, role), blend),
+            Node::Intersect { nodes, blend } => self.group(node, BooleanOp::Intersect, numbered("node", nodes, role), blend),
             Node::Cut { from, tools, blend } => {
-                let nodes = std::iter::once(("from".to_string(), &**from)).chain(numbered("tool", tools)).collect();
+                let nodes = std::iter::once(("from".to_string(), &**from, role)).chain(numbered("tool", tools, role.taken_away())).collect();
                 self.group(node, BooleanOp::Subtract, nodes, blend)
             }
             Node::Shell { node: inner, thickness } => {
@@ -309,22 +342,24 @@ impl<S: Clone> Build<'_, S> {
                 if !(thickness > 0.0) {
                     return Err(here(format!("thickness must be more than zero, not {thickness}")));
                 }
-                Ok(Tree::Shell { node: Box::new(self.within(node, "node", inner)?), thickness })
+                Ok(self.within(node, "node", inner, role)?.map(|t| Tree::Shell { node: Box::new(t), thickness }))
             }
             Node::Move { node: inner, by, axis, degrees, about } => {
                 let by = self.placement(by, axis, degrees, about).map_err(here)?;
-                Ok(Tree::Moved { node: Box::new(self.within(node, "node", inner)?), by })
+                Ok(self.within(node, "node", inner, role)?.map(|t| Tree::Moved { node: Box::new(t), by }))
             }
             Node::Pattern { node: inner, copies, blend } => {
                 let blend = blend_radius(blend, v).map_err(here)?;
                 let places = self.places(copies).map_err(here)?;
-                let one = self.within(node, "node", inner)?;
+                let Some(one) = self.within(node, "node", inner, role)? else { return Ok(None) };
                 let copy = |by: &Isometry| (if *by == Isometry::NONE { one.clone() } else { Tree::Moved { node: Box::new(one.clone()), by: *by } }, blend);
-                Ok(Tree::Combine { op: BooleanOp::Union, nodes: places.iter().map(copy).collect() })
+                Ok(Some(Tree::Combine { op: BooleanOp::Union, nodes: places.iter().map(copy).collect() }))
             }
             Node::Grow { node: inner, by, .. } => {
                 let by = by.length(v, "by").map_err(here)?;
-                Ok(Tree::Grow { node: Box::new(self.within(node, "node", inner)?), by })
+                // Not grown, a part would be printed after all.
+                let role = if by > 0.0 { Role::Measured } else { role };
+                Ok(self.within(node, "node", inner, role)?.map(|t| Tree::Grow { node: Box::new(t), by }))
             }
             Node::Swell { node: inner, near, by, reach, .. } => {
                 let (by, reach) = (by.length(v, "by").map_err(here)?, reach.length(v, "reach").map_err(here)?);
@@ -332,17 +367,20 @@ impl<S: Clone> Build<'_, S> {
                     return Err(here(format!("reach must be more than zero, not {reach}")));
                 }
                 let near = match near {
-                    Near::Body(name) => fission_kernel::Near::Node(Tree::Solid(self.body(name).map_err(|e| here(format!("near: {e}")))?)),
-                    Near::Node(near) => fission_kernel::Near::Node(self.within(node, "near", near)?),
+                    Near::Body(name) => fission_kernel::Near::Node(Tree::Solid(self.body(name).map_err(|e| here(format!("near: {e}")))?.solid.clone())),
+                    Near::Node(near) => match self.within(node, "near", near, Role::Measured)? {
+                        Some(near) => fission_kernel::Near::Node(near),
+                        None => return Err(here("near: there is nothing in it".into())),
+                    },
                     Near::Face { body, normal, at } => {
                         let face = || -> Result<_, String> {
                             let at = at.as_ref().map(|at| point(at, v, "at")).transpose()?;
-                            Ok(fission_kernel::Near::Face { solid: self.body(body)?, normal: point(normal, v, "normal")?, at })
+                            Ok(fission_kernel::Near::Face { solid: self.body(body)?.solid.clone(), normal: point(normal, v, "normal")?, at })
                         };
                         face().map_err(|e| here(format!("near: {e}")))?
                     }
                 };
-                Ok(Tree::Swell { node: Box::new(self.within(node, "node", inner)?), near: Box::new(near), by, reach })
+                Ok(self.within(node, "node", inner, role)?.map(|t| Tree::Swell { node: Box::new(t), near: Box::new(near), by, reach }))
             }
         }
     }
@@ -391,9 +429,9 @@ impl<S: Clone> Build<'_, S> {
         })
     }
 
-    fn body(&self, name: &str) -> Result<S, String> {
+    fn body(&self, name: &str) -> Result<&Body<S>, String> {
         match self.doc.find_body(self.bodies, name) {
-            Some(i) => Ok(self.bodies[i].solid.clone()),
+            Some(i) => Ok(&self.bodies[i]),
             None => {
                 let names: Vec<&str> = self.bodies.iter().map(|b| b.name.as_str()).collect();
                 Err(format!("it names a body \"{name}\" the timeline doesn't make (bodies: {})", names.join(", ")))
@@ -402,25 +440,34 @@ impl<S: Clone> Build<'_, S> {
     }
 
     /// The tree of `inner`, which `outer` holds as `place`.
-    fn within(&self, outer: &Node, place: &str, inner: &Node) -> Result<Tree<S>, String> {
-        self.tree(inner).map_err(|e| format!("{} > {place}: {e}", outer.label()))
+    fn within(&self, outer: &Node, place: &str, inner: &Node, role: Role) -> Result<Option<Tree<S>>, String> {
+        self.tree(inner, role).map_err(|e| format!("{} > {place}: {e}", outer.label()))
     }
 
-    fn group(&self, outer: &Node, op: BooleanOp, nodes: Vec<(String, &Node)>, blend: &Num) -> Result<Tree<S>, String> {
+    fn group(&self, outer: &Node, op: BooleanOp, nodes: Vec<(String, &Node, Role)>, blend: &Num) -> Result<Option<Tree<S>>, String> {
         let here = |e: String| format!("{}: {e}", outer.label());
         if nodes.is_empty() {
             return Err(here("there is nothing in it".into()));
         }
         let blend = blend_radius(blend, &self.values).map_err(here)?;
-        let build = |(place, n): (String, &Node)| {
+        let mut kept = Vec::new();
+        for (i, (place, n, role)) in nodes.into_iter().enumerate() {
             let own = n.own_blend(&self.values).map_err(|e| format!("{} > {place}: {}: {e}", outer.label(), n.label()))?;
-            Ok((self.within(outer, &place, n)?, blend.max(own)))
-        };
-        Ok(Tree::Combine { op, nodes: nodes.into_iter().map(build).collect::<Result<_, String>>()? })
+            match self.within(outer, &place, n, role)? {
+                Some(tree) => kept.push((tree, blend.max(own))),
+                // What it is cut from, or shared with, can't be left out.
+                None if op == BooleanOp::Intersect || (op == BooleanOp::Subtract && i == 0) => {
+                    return Err(here(format!("{place} would print the shape of a library part ({}); parts are only for cutting with, growing by a clearance, or a Union", n.bodies().join(", "))));
+                }
+                None => {}
+            }
+        }
+        Ok((!kept.is_empty()).then_some(Tree::Combine { op, nodes: kept }))
     }
 }
 
-/// Nodes with what to call each in a message: `node 1`, `node 2`...
-fn numbered<'a>(what: &str, nodes: &'a [Node]) -> Vec<(String, &'a Node)> {
-    nodes.iter().enumerate().map(|(i, n)| (format!("{what} {}", i + 1), n)).collect()
+/// Nodes with what to call each in a message (`node 1`, `node 2`...) and
+/// their role.
+fn numbered<'a>(what: &str, nodes: &'a [Node], role: Role) -> Vec<(String, &'a Node, Role)> {
+    nodes.iter().enumerate().map(|(i, n)| (format!("{what} {}", i + 1), n, role)).collect()
 }

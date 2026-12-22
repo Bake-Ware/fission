@@ -15,7 +15,10 @@ mod history;
 pub mod thread;
 pub mod f3d;
 pub mod motion;
+pub mod overlap;
+pub mod parts;
 pub mod scene;
+pub use parts::{PlacedPart, PocketShape};
 pub use scene::{Node, Scene};
 pub use curve::{Curve3, Path3d};
 pub use expr::{evaluate, evaluate_with, names_in, Quantity};
@@ -522,6 +525,41 @@ pub enum FeatureKind {
         #[serde(default)]
         hidden_parts: Vec<usize>,
     },
+    /// A real module from the parts library (a board, a screen, a switch),
+    /// for reference: it shows, can be measured and checked for
+    /// interference, but keeps its maker's shape and is left out of
+    /// exports. Turned about X, then Y, then Z by `turn` degrees about its
+    /// file's origin, then moved by `at`.
+    Part {
+        /// Its id in the library.
+        id: String,
+        /// The file's SHA-256 when it was placed, so a changed file is noticed.
+        #[serde(default)]
+        sha256: String,
+        /// Where it can be fetched again, for a machine that doesn't have it.
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        at: [f64; 3],
+        #[serde(default)]
+        turn: [f64; 3],
+    },
+    /// Room for a library part, `clearance` mm bigger all round: cut from
+    /// the target body, or as a body of its own (to cut from a scene). It
+    /// is as deep as the part and, unless `open` is false, runs out past
+    /// everything along `up`, so the part can be put in that way.
+    Pocket {
+        /// The Part feature it is for.
+        part: usize,
+        clearance: f64,
+        #[serde(default)]
+        shape: PocketShape,
+        #[serde(default = "up_z")]
+        up: [f64; 3],
+        #[serde(default = "yes")]
+        open: bool,
+        operation: Operation,
+    },
     /// Hollow a body inward; `faces` are left open (empty: a closed void).
     Shell {
         thickness: f64,
@@ -655,6 +693,11 @@ impl Rigid {
         std::array::from_fn(|i| v[i] * c + kxv[i] * s + k[i] * kv * (1.0 - c))
     }
 
+    /// The same motion as a matrix.
+    pub fn placement(&self) -> fission_parts::Placement {
+        fission_parts::Placement::rotation(self.origin, self.dir, self.degrees).then(&fission_parts::Placement::shift(self.by))
+    }
+
     pub fn point(&self, p: [f64; 3]) -> [f64; 3] {
         let local = std::array::from_fn(|i| p[i] - self.origin[i]);
         let r = self.turn(local);
@@ -685,6 +728,14 @@ impl JointInfo {
 
 fn full_crop() -> [f64; 4] {
     [0.0, 0.0, 1.0, 1.0]
+}
+
+fn up_z() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn half() -> f64 {
@@ -913,6 +964,8 @@ impl FeatureKind {
             FeatureKind::Fillet { .. } => "Fillet",
             FeatureKind::Chamfer { .. } => "Chamfer",
             FeatureKind::ImportStep { .. } => "Import",
+            FeatureKind::Part { .. } => "Part",
+            FeatureKind::Pocket { .. } => "Pocket",
             FeatureKind::Shell { .. } => "Shell",
             FeatureKind::Draft { .. } => "Draft",
             FeatureKind::OffsetFace { .. } => "Offset Face",
@@ -1115,6 +1168,7 @@ impl Document {
                     bodies.iter_mut().for_each(map)
                 }
                 FeatureKind::Split { body: Some(b), .. } => map(b),
+                FeatureKind::Pocket { part, .. } => map(part),
                 FeatureKind::Thread { face, .. } => map(&mut face.body),
                 FeatureKind::Loft { sections, .. } => sections.iter_mut().for_each(|s| map(&mut s.sketch)),
                 FeatureKind::Sweep { profile, path, path3d, .. } => {
@@ -1334,7 +1388,9 @@ impl Document {
                 | FeatureKind::Loft { operation, .. }
                 | FeatureKind::Sweep { operation, .. }
                 | FeatureKind::Coil { operation, .. }
+                | FeatureKind::Pocket { operation, .. }
                 | FeatureKind::ImportStep { operation, .. } => *operation == Operation::NewBody,
+                FeatureKind::Part { .. } => true,
                 FeatureKind::Split { .. } | FeatureKind::Mirror { join: false, .. } | FeatureKind::Pattern { join: false, .. } => true,
                 FeatureKind::Move { copy, .. } => *copy,
                 _ => false,
@@ -1565,6 +1621,10 @@ fn step_key(previous: u64, feature: &Feature) -> u64 {
             (meta.len(), meta.modified().ok()).hash(&mut h);
         }
     }
+    // So can a library part's, or it can arrive.
+    if let FeatureKind::Part { id, sha256, .. } = &feature.kind {
+        parts::library_state(id, sha256).hash(&mut h);
+    }
     h.finish()
 }
 
@@ -1583,7 +1643,21 @@ fn apply<K: Kernel>(
     let feature = &doc.features[index];
     let err = |e: fission_kernel::KernelError| e.to_string();
     let target = feature.target;
+    parts::keep_whole(feature, bodies)?;
     match &feature.kind {
+        FeatureKind::Part { id, sha256, source, at, turn } => {
+            let (solid, part) = parts::load(kernel, id, sha256, source, warning)?;
+            let way = fission_parts::Placement::new(*at, *turn);
+            let (solid, part) = (kernel.place(&solid, way.turn, way.by), part.moved(&way));
+            bodies.push(Body { name: part.name.clone(), solid, created_by: index, part: Some(part.into()) });
+            Ok(())
+        }
+        FeatureKind::Pocket { part, clearance, shape, up, open, operation } => {
+            let part = bodies.iter().find(|b| b.created_by == *part).ok_or("the part this pocket is for isn't there")?;
+            let part = part.part.clone().ok_or("a pocket is made for a library part (a Part feature)")?;
+            let tool = parts::pocket(kernel, &part, *clearance, *shape, *up, *open, warning)?;
+            combine(kernel, bodies, tool, *operation, target, index, warning)
+        }
         FeatureKind::Extrude { sketch, distance, symmetric, operation } => {
             if *distance == 0.0 {
                 return Err("distance must be non-zero".into());
@@ -1746,7 +1820,7 @@ fn apply<K: Kernel>(
         FeatureKind::Shell { thickness, faces } => {
             let owner = match faces.first() {
                 Some(f) => f.body,
-                None => bodies.last().ok_or("no body to shell")?.created_by,
+                None => last_made(bodies).ok_or("no body to shell")?.created_by,
             };
             let body = find_body(bodies, owner)?;
             let hints: Vec<FaceHint> = faces.iter().filter(|f| f.body == owner).map(FaceRef::hint).collect();
@@ -1763,12 +1837,17 @@ fn apply<K: Kernel>(
             }
             let tool_solids: Vec<K::Solid> =
                 tools.iter().map(|t| find_body(bodies, *t).map(|b| b.solid.clone())).collect::<Result<_, _>>()?;
+            let part_tools: Vec<Body<K::Solid>> = bodies.iter().filter(|b| b.part.is_some() && tools.contains(&b.created_by)).cloned().collect();
             let body = find_body(bodies, *target)?;
+            let whole = (!part_tools.is_empty()).then(|| body.clone());
             for tool in &tool_solids {
                 body.solid = kernel.boolean(&body.solid, tool, op).map_err(err)?;
             }
+            if let Some(whole) = whole {
+                overlap::really_cut(kernel, &whole, body, &part_tools)?;
+            }
             if !keep_tools {
-                bodies.retain(|b| !tools.contains(&b.created_by));
+                bodies.retain(|b| !tools.contains(&b.created_by) || b.part.is_some());
             }
             Ok(())
         }
@@ -1790,7 +1869,7 @@ fn apply<K: Kernel>(
                 body.solid = kernel.blend(&body.solid, tool, op, *radius).map_err(err)?;
             }
             if !keep_tools {
-                bodies.retain(|b| !tools.contains(&b.created_by));
+                bodies.retain(|b| !tools.contains(&b.created_by) || b.part.is_some());
             }
             Ok(())
         }
@@ -1798,7 +1877,7 @@ fn apply<K: Kernel>(
             if !(*cell >= 0.0) {
                 return Err("the cell size can't be negative".into());
             }
-            for owner in body_list(bodies, which)? {
+            for owner in made_list(bodies, which)? {
                 let body = find_body(bodies, owner)?;
                 body.solid = kernel.to_field(&body.solid, *cell).map_err(err)?;
             }
@@ -1809,18 +1888,29 @@ fn apply<K: Kernel>(
             for owner in owners {
                 let body = find_body(bodies, owner)?;
                 let mut moved = body.solid.clone();
+                let mut way = Rigid { by: *translate, ..Rigid::IDENTITY };
                 if *degrees != 0.0 {
                     let (origin, dir) = axis.resolve(sketches)?;
-                    moved = kernel.rotate(&moved, origin, dir, *degrees);
+                    way = Rigid { origin, dir, degrees: *degrees, by: *translate };
                 }
-                if *translate != [0.0; 3] {
-                    moved = kernel.translate(&moved, *translate);
+                let mut part = None;
+                if let Some(p) = &body.part {
+                    let way = way.placement();
+                    (moved, part) = (kernel.place(&moved, way.turn, way.by), Some(p.moved(&way).into()));
+                } else {
+                    if *degrees != 0.0 {
+                        moved = kernel.rotate(&moved, way.origin, way.dir, *degrees);
+                    }
+                    if *translate != [0.0; 3] {
+                        moved = kernel.translate(&moved, *translate);
+                    }
                 }
                 if *copy {
                     let name = format!("{} (copy)", body.name);
-                    bodies.push(Body { name, solid: moved, created_by: index });
+                    bodies.push(Body { name, solid: moved, created_by: index, part });
                 } else {
                     body.solid = moved;
+                    body.part = part;
                 }
             }
             Ok(())
@@ -1835,6 +1925,11 @@ fn apply<K: Kernel>(
             let (origin, dir) = axis.resolve(sketches)?;
             for owner in body_list(bodies, which)? {
                 let body = find_body(bodies, owner)?;
+                if let Some(part) = &body.part {
+                    let way = Rigid::joint(*motion, origin, dir, *value).placement();
+                    (body.solid, body.part) = (kernel.place(&body.solid, way.turn, way.by), Some(part.moved(&way).into()));
+                    continue;
+                }
                 body.solid = match motion {
                     _ if *value == 0.0 => continue,
                     JointMotion::Revolute => kernel.rotate(&body.solid, origin, dir, *value),
@@ -1847,7 +1942,7 @@ fn apply<K: Kernel>(
             if !(*factor > 0.0 && factor.is_finite()) {
                 return Err("the scale factor must be positive".into());
             }
-            for owner in body_list(bodies, which)? {
+            for owner in made_list(bodies, which)? {
                 let body = find_body(bodies, owner)?;
                 body.solid = kernel.scale(&body.solid, *center, *factor);
             }
@@ -1856,7 +1951,7 @@ fn apply<K: Kernel>(
         FeatureKind::Split { body, plane, offset } => {
             let owner = match body {
                 Some(b) => *b,
-                None => bodies.last().ok_or("no body to split")?.created_by,
+                None => last_made(bodies).ok_or("no body to split")?.created_by,
             };
             // Everything in front of the plane, as a slab far bigger than any part.
             let p = plane.plane(*offset);
@@ -1871,12 +1966,12 @@ fn apply<K: Kernel>(
                 return Err("the splitting plane doesn't cut through the body".into());
             }
             target.solid = behind;
-            bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: ahead, created_by: index });
+            bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: ahead, created_by: index, part: None });
             Ok(())
         }
         FeatureKind::Mirror { bodies: which, plane, offset, join } => {
             let p = plane.plane(*offset);
-            let owners = body_list(bodies, which)?;
+            let owners = made_list(bodies, which)?;
             let mut copies = Vec::new();
             for owner in &owners {
                 let body = find_body(bodies, *owner)?;
@@ -1889,7 +1984,7 @@ fn apply<K: Kernel>(
             }
             if !copies.is_empty() {
                 let solid = if copies.len() == 1 { copies.remove(0) } else { kernel.compound(&copies) };
-                bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid, created_by: index });
+                bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid, created_by: index, part: None });
             }
             Ok(())
         }
@@ -1901,13 +1996,20 @@ fn apply<K: Kernel>(
                 }
                 _ => pattern_transforms(pattern, sketches)?,
             };
-            let owners = body_list(bodies, which)?;
+            let owners = if *join { made_list(bodies, which)? } else { body_list(bodies, which)? };
+            let part = parts::pattern(bodies, &owners, &offsets.iter().map(Placement::rigid).collect::<Vec<_>>())?;
             let mut copies = Vec::new();
             for owner in &owners {
                 let body = find_body(bodies, *owner)?;
                 let mut instances = Vec::new();
                 for t in &offsets {
-                    instances.push(apply_transform(kernel, &body.solid, t));
+                    instances.push(match &body.part {
+                        Some(_) => {
+                            let way = t.rigid().placement();
+                            kernel.place(&body.solid, way.turn, way.by)
+                        }
+                        None => apply_transform(kernel, &body.solid, t),
+                    });
                 }
                 if *join {
                     let mut solid = body.solid.clone();
@@ -1922,7 +2024,8 @@ fn apply<K: Kernel>(
             if !copies.is_empty() {
                 // Copies stay separate solids in one body: no boolean needed.
                 let solid = if copies.len() == 1 { copies.remove(0) } else { kernel.compound(&copies) };
-                bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid, created_by: index });
+                let name = part.as_ref().map_or_else(|| format!("Body{}", bodies.len() + 1), |p| format!("{} (copies)", p.name));
+                bodies.push(Body { name, solid, created_by: index, part: part.map(Into::into) });
             }
             Ok(())
         }
@@ -1972,6 +2075,22 @@ fn resolve_path<K: Kernel>(
     }
 }
 
+/// The last body that isn't a library part: what a feature applies to when
+/// it doesn't say.
+fn last_made<S>(bodies: &[Body<S>]) -> Option<&Body<S>> {
+    bodies.iter().rev().find(|b| b.part.is_none())
+}
+
+/// The bodies a feature that reshapes them applies to: the listed ones, or
+/// the last that isn't a library part.
+fn made_list<S>(bodies: &[Body<S>], which: &[usize]) -> Result<Vec<usize>, String> {
+    if which.is_empty() {
+        Ok(vec![last_made(bodies).ok_or("no body to apply this to")?.created_by])
+    } else {
+        Ok(which.to_vec())
+    }
+}
+
 fn find_body<S>(bodies: &mut [Body<S>], owner: usize) -> Result<&mut Body<S>, String> {
     bodies.iter_mut().find(|b| b.created_by == owner).ok_or_else(|| "a referenced body no longer exists".to_string())
 }
@@ -1992,6 +2111,16 @@ enum Placement {
     Rotate([f64; 3], [f64; 3], f64),
     /// Turn, then shift: a place along a path.
     Rigid(Rigid),
+}
+
+impl Placement {
+    fn rigid(&self) -> Rigid {
+        match *self {
+            Placement::Translate(by) => Rigid { by, ..Rigid::IDENTITY },
+            Placement::Rotate(origin, dir, degrees) => Rigid { origin, dir, degrees, by: [0.0; 3] },
+            Placement::Rigid(r) => r,
+        }
+    }
 }
 
 /// Placements for every instance except the original (a path pattern's
@@ -2055,7 +2184,7 @@ fn for_edges<S>(
     mut op: impl FnMut(&S, EdgeSelection) -> Result<S, String>,
 ) -> Result<(), String> {
     if edges.is_empty() {
-        let body = bodies.last_mut().ok_or(format!("no body to {what}"))?;
+        let body = bodies.iter_mut().rev().find(|b| b.part.is_none()).ok_or(format!("no body to {what}"))?;
         body.solid = op(&body.solid, EdgeSelection::All)?;
         return Ok(());
     }
@@ -2094,11 +2223,11 @@ fn combine<K: Kernel>(
 ) -> Result<(), String> {
     let body = match target {
         Some(t) => Some(bodies.iter_mut().find(|b| b.created_by == t).ok_or("the target body no longer exists")?),
-        None => bodies.last_mut(),
+        None => bodies.iter_mut().rev().find(|b| b.part.is_none()),
     };
     match (operation.boolean(), body) {
         (None, _) => {
-            bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: tool, created_by: index });
+            bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: tool, created_by: index, part: None });
             Ok(())
         }
         (Some(op), Some(target)) => {
@@ -2110,7 +2239,7 @@ fn combine<K: Kernel>(
                     "Join touched nothing, so this made a new body. Move it to meet {}, or set the operation to New Body",
                     target.name
                 ));
-                bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: tool, created_by: index });
+                bodies.push(Body { name: format!("Body{}", bodies.len() + 1), solid: tool, created_by: index, part: None });
                 return Ok(());
             }
             target.solid = result;
@@ -2126,6 +2255,9 @@ pub struct Body<S> {
     pub solid: S,
     /// Index of the feature that created this body.
     pub created_by: usize,
+    /// Set when the body is a library part: there for reference, and left
+    /// out of what is printed.
+    pub part: Option<std::rc::Rc<PlacedPart>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -301,6 +301,10 @@ pub struct Mesh {
     /// The body's exact volume in mm³ (0 for sheets or if unknown).
     #[serde(default)]
     pub volume: f64,
+    /// Per face id: the colour (sRGB) its file gave it; empty when the body
+    /// has none of its own.
+    #[serde(default)]
+    pub face_colors: Vec<Option<[f32; 3]>>,
 }
 
 impl Mesh {
@@ -442,12 +446,94 @@ pub trait Kernel {
     fn export_step(&self, solids: &[Self::Solid], path: &Path) -> Result<()>;
     fn import_step(&self, path: &Path) -> Result<Self::Solid>;
 
+    /// The file's body and the colour (sRGB) it gives each face, in the
+    /// order faces are numbered in meshes; no colours if it has none.
+    fn import_colored(&self, path: &Path) -> Result<(Self::Solid, Vec<Option<[f32; 3]>>)> {
+        Ok((self.import_step(path)?, Vec::new()))
+    }
+
+    /// Write a solid so that [`Kernel::load_solid`] reads it back fast (a
+    /// cache, not an exchange format).
+    fn save_solid(&self, solid: &Self::Solid, path: &Path) -> Result<()> {
+        let _ = (solid, path);
+        Err(KernelError::Operation { op: "save", reason: "not supported by this kernel".into() })
+    }
+    fn load_solid(&self, path: &Path) -> Result<Self::Solid> {
+        let _ = path;
+        Err(KernelError::Operation { op: "load", reason: "not supported by this kernel".into() })
+    }
+
+    /// The solid put somewhere else, its shape untouched: turned by the
+    /// rotation matrix `turn` (rows) about the origin, then moved by `by`.
+    fn place(&self, solid: &Self::Solid, turn: [[f64; 3]; 3], by: Vec3) -> Self::Solid {
+        let (axis, degrees) = axis_angle(turn);
+        let turned = if degrees == 0.0 { solid.clone() } else { self.rotate(solid, [0.0; 3], axis, degrees) };
+        if by == [0.0; 3] { turned } else { self.translate(&turned, by) }
+    }
+
+    /// For each face, in mesh face order, which of the body's solids it
+    /// belongs to; None for a loose face. By default it is all one solid.
+    fn face_solids(&self, solid: &Self::Solid) -> Vec<Option<u32>> {
+        vec![Some(0); self.face_count(solid)]
+    }
+
+    /// The volume two closed meshes share, decided on the meshes alone.
+    fn mesh_overlap(&self, a: &Mesh, b: &Mesh) -> Result<f64> {
+        let _ = (a, b);
+        Err(KernelError::Operation { op: "overlap", reason: "not supported by this kernel".into() })
+    }
+
+    /// The outline of a mesh seen along `plane`'s normal, grown outward by
+    /// `grow`: closed loops in plane coordinates, counter-clockwise, its
+    /// holes filled in.
+    fn outline(&self, mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]>>> {
+        let _ = (mesh, plane, grow);
+        Err(KernelError::Operation { op: "outline", reason: "not supported by this kernel".into() })
+    }
+
+    /// The solid's axis-aligned box (min, max), None if it's empty. By
+    /// default from a mesh, which can fall short on curved faces.
+    fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
+        let mesh = self.tessellate(solid, 0.01)?;
+        Ok(mesh_bounds(&mesh.positions))
+    }
+
     /// The separate bodies in a file (an assembly's parts, a Fusion
     /// design's bodies), to show or hide one by one. Defaults to the
     /// whole file as one part.
     fn import_parts(&self, path: &Path) -> Result<Vec<Self::Solid>> {
         Ok(vec![self.import_step(path)?])
     }
+}
+
+/// The box around `points` (min, max), None without any.
+pub fn mesh_bounds(points: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in points {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k] as f64);
+            hi[k] = hi[k].max(p[k] as f64);
+        }
+    }
+    (!points.is_empty()).then_some((lo, hi))
+}
+
+/// A rotation matrix (rows) as a unit axis and degrees about it.
+fn axis_angle(m: [[f64; 3]; 3]) -> (Vec3, f64) {
+    let twist = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]];
+    let len = |v: Vec3| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let (sin, cos) = (len(twist) / 2.0, (m[0][0] + m[1][1] + m[2][2] - 1.0) / 2.0);
+    let degrees = sin.atan2(cos).to_degrees();
+    if degrees < 1e-9 {
+        return ([0.0, 0.0, 1.0], 0.0);
+    }
+    if sin > 1e-6 {
+        return (twist.map(|c| c / (2.0 * sin)), degrees);
+    }
+    // Half a turn: m + 1 is twice the axis times itself; take its longest row.
+    let rows: [Vec3; 3] = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] + f64::from(u8::from(r == c))));
+    let row = rows.into_iter().max_by(|a, b| len(*a).total_cmp(&len(*b))).unwrap();
+    (row.map(|c| c / len(row)), degrees)
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -466,6 +552,16 @@ fn cross<T: Copy + std::ops::Mul<Output = T> + std::ops::Sub<Output = T>>(a: [T;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotation_matrix_reads_back_as_axis_and_angle() {
+        let near = |a: (Vec3, f64), axis: Vec3, degrees: f64| {
+            assert!((a.1 - degrees).abs() < 1e-6 && dist(a.0, axis) < 1e-6, "{a:?}");
+        };
+        near(axis_angle([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), [0.0, 0.0, 1.0], 0.0);
+        near(axis_angle([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]), [1.0, 0.0, 0.0], 90.0);
+        near(axis_angle([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]), [0.0, 1.0, 0.0], 180.0);
+    }
 
     #[test]
     fn midpoint_is_by_arc_length() {

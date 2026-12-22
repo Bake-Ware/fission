@@ -1,5 +1,6 @@
 #pragma once
 #include "rust/cxx.h"
+#include <array>
 #include <memory>
 #include <TopoDS_Shape.hxx>
 
@@ -22,6 +23,12 @@ std::unique_ptr<TopoDS_Shape> wire_from_edges(const TopoDS_Shape &edges);
 rust::Vec<double> edge_points(const TopoDS_Shape &edge);
 size_t solid_count(const TopoDS_Shape &shape);
 std::unique_ptr<TopoDS_Shape> solid_at(const TopoDS_Shape &shape, size_t index);
+std::unique_ptr<TopoDS_Shape> read_step(rust::Str path, rust::Vec<float> &colors);
+void save_shape(const TopoDS_Shape &shape, rust::Str path);
+std::unique_ptr<TopoDS_Shape> load_shape(rust::Str path);
+std::unique_ptr<TopoDS_Shape> place_shape(const TopoDS_Shape &shape, const std::array<double, 12> &rows);
+rust::Vec<int32_t> face_solids(const TopoDS_Shape &shape);
+rust::Vec<double> bounds(const TopoDS_Shape &shape);
 std::unique_ptr<TopoDS_Shape> build_asm_body(const AsmBody &body, BuildStats &stats);
 bool shape_is_valid(const TopoDS_Shape &shape);
 std::unique_ptr<TopoDS_Shape> shape_fix(const TopoDS_Shape &shape);

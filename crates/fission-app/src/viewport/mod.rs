@@ -34,6 +34,8 @@ pub struct DisplayBody {
     pub visible: bool,
     /// Index of the feature that created the body (its stable identity).
     pub created_by: usize,
+    /// Set for a library part: how far its geometry can be trusted.
+    pub part: Option<fission_parts::Trust>,
 }
 
 /// A reference image to draw, with its corners already placed.

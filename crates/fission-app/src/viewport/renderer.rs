@@ -31,6 +31,8 @@ struct FaceVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     id: u32,
+    /// The face's own colour (alpha 0: none), under its body's appearance.
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -269,7 +271,7 @@ impl ViewportRenderer {
             None,
         );
 
-        let face_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Uint32];
+        let face_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Uint32, 3 => Float32x4];
         let faces_pipeline = pipeline(
             "faces",
             "face_vs",
@@ -415,11 +417,13 @@ impl ViewportRenderer {
             // Unshare vertices per triangle so each one carries its face id.
             for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
                 let id = pack_id(body, mesh.face_ids[t]);
+                let color = super::appearance(mesh.face_colors.get(mesh.face_ids[t] as usize).copied().flatten());
                 for &i in tri {
                     vertices.push(FaceVertex {
                         pos: mesh.positions[i as usize],
                         normal: mesh.normals.get(i as usize).copied().unwrap_or([0.0, 0.0, 1.0]),
                         id,
+                        color,
                     });
                 }
             }

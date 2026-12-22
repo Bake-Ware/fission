@@ -255,6 +255,18 @@ and in one piece at both ends of every knob, which a test checks.
 fission-app export docs/examples/claybox-deck.fission deck.3mf --set wrist=70 --set deck=12
 ```
 
+## Library parts
+
+[Library parts](parts.md) never become print. Named in a `Union`, a part is
+left out; as a tool of a `Cut` it cuts, but with no clearance. Two ways to give
+it room: `Grow(node: Body("Board"), by: "clearance")`, which follows its shape
+all round, or a `Pocket` body, whose straight sides let it be lifted out. A
+`Grow` or a `Swell` only measures a part, so it may be used there anywhere, in
+the print too: that is a skin round the part, not the part.
+
+Where nothing but a part would be left, as in `Cut(from: Body("Board"), ...)`,
+in an `Intersect`, or grown by nothing, export says so and stops.
+
 ## Not yet
 
 - Handles in the viewport for knobs (they are sliders in a panel).

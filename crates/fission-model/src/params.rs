@@ -234,6 +234,18 @@ impl FeatureKind {
                 v.push(("count", "Quantity", Count, Field::Count(count)));
                 v.push(number("distance", "Distance along path", Length, distance));
             }
+            FeatureKind::Part { at, turn, .. } => {
+                let ([x, y, z], [rx, ry, rz]) = (at, turn);
+                v.extend([
+                    number("x", "X", Length, x),
+                    number("y", "Y", Length, y),
+                    number("z", "Z", Length, z),
+                    number("turn_x", "Turn about X", Angle, rx),
+                    number("turn_y", "Turn about Y", Angle, ry),
+                    number("turn_z", "Turn about Z", Angle, rz),
+                ]);
+            }
+            FeatureKind::Pocket { clearance, .. } => v.push(number("clearance", "Clearance", Length, clearance)),
             FeatureKind::ImportStep { .. }
             | FeatureKind::Axis { .. }
             | FeatureKind::Unsupported { .. }
