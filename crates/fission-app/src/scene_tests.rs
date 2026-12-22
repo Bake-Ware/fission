@@ -453,3 +453,28 @@ fn a_skin_swells_near_a_body_and_near_a_face() {
     assert!(drop(&mesh, [8.0, 4.0]).abs() < 1e-3);
     assert!(built(&board(5.0), &format!("Swell(node: {plate}, near: Face(body: \"Board\", normal: (1, 1, 1)), by: 2, reach: 9)"), 1.0).unwrap_err().contains("no face of the body points along"));
 }
+
+#[test]
+fn a_measured_join_hollows_as_the_one_solid_it_looks_like() {
+    // Two boxes, one running 2 mm into the other: 38 x 20 x 20.
+    let half = |x: i32| format!("Field(shape: Box(center: ({x}, 0, 0), size: (20, 20, 20)))");
+    let both = format!("Union(nodes: [{}, {}])", half(0), half(18));
+    // As a join, neither is deeper than itself, so a wall stands between.
+    let inside = |node: &str| format!("Grow(node: {node}, by: -2)");
+    check("", &inside(&both), 0.5, (2, -1), 2.0 * 16f64.powi(3), 0.01);
+    check("", &inside(&format!("Measured(cell: 0.5, node: {both})")), 0.5, (1, 0), 34.0 * 16.0 * 16.0, 0.01);
+}
+
+#[test]
+fn a_section_goes_straight_on_from_its_plane() {
+    // A ball is 16 wide at 6 over its middle.
+    let slab = "Field(shape: Box(center: (0, 0, 0), size: (80, 80, 10)))";
+    for along in ["(0, 0, 1)", "(1, 0, 2)"] {
+        let section = format!("Section(node: Field(shape: Sphere(center: (0, 0, 0), radius: 10)), at: (0, 0, 6), z: (0, 0, 1), along: {along})");
+        let mesh = check("", &format!("Intersect(nodes: [{slab}, {section}])"), 0.5, (1, 0), 640.0 * std::f64::consts::PI, 0.01);
+        // From the plane, 6 mm up, down to the slab's underside at -5.
+        let left = mesh.positions.iter().filter(|p| p[2] < -4.9).map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let lean = if along == "(1, 0, 2)" { 5.5 } else { 0.0 };
+        assert!((left + 8.0 + lean).abs() < 0.05, "{along}: {left}");
+    }
+}

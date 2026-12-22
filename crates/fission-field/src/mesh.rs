@@ -205,7 +205,10 @@ pub fn surface(field: &Field, cell: f64, stop: Stop) -> Result<Surface, Stopped>
             // the same, so it may sit up to a cell outside its own.
             let lo = grid.point(at).map(|x| x - cell);
             let hi = lo.map(|x| x + 3.0 * cell);
-            let (p, rank) = solve_vertex(&hits, lo, hi);
+            let (mut p, rank) = solve_vertex(&hits, lo, hi);
+            if rank >= 2 {
+                p = settle(field, p, cell);
+            }
             out.push((index, p, rank >= 2));
         }
         out
@@ -484,6 +487,30 @@ fn root(look: impl Fn(f64) -> (f64, Vec3), (axis, cell): (usize, f64), f0: f64, 
         t = if halve { (a + b) / 2.0 } else { on };
     }
     (t, look(t).1)
+}
+
+/// A corner's or an edge's vertex, brought nearer to the surface if the
+/// planes that put it there missed badly: where an edge curves within its
+/// cell they can. A little off is as it should be: round a small radius the
+/// triangles then run half outside the surface and half inside it, not all
+/// inside.
+fn settle(field: &Field, p: Vec3, cell: f64) -> Vec3 {
+    let most = 0.1 * cell;
+    let (mut best, mut value) = (p, field.eval(p));
+    for _ in 0..4 {
+        if value.abs() < 1.05 * most {
+            break;
+        }
+        let (_, way) = field.look(best);
+        let by = value - most.copysign(value);
+        let next: Vec3 = std::array::from_fn(|k| best[k] - by * way[k]);
+        let then = field.eval(next);
+        if then.abs() >= value.abs() {
+            break;
+        }
+        (best, value) = (next, then);
+    }
+    best
 }
 
 fn dist2(a: Vec3, b: Vec3) -> f64 {

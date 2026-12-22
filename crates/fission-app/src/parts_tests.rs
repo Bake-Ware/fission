@@ -724,6 +724,26 @@ fn a_search_puts_the_library_first_and_survives_being_offline() {
 }
 
 #[test]
+fn a_part_starts_a_design_that_is_not_there_yet() {
+    let shelf = Shelf::new("start");
+    shelf.board("bd", Trust::Maker);
+    let design = shelf.dir.join("Desk clock.fission");
+    shelf.run(|_| {
+        let mut b = Bench { kernel: kernel(), file: None };
+        for at in ["0,0,2", "30,0,0"] {
+            parts(&mut b, &["place", design.to_str().unwrap(), "bd", "--at", at]).unwrap();
+        }
+        let doc = Document::from_ron(&std::fs::read_to_string(&design).unwrap()).unwrap();
+        assert_eq!((doc.name.as_str(), doc.features.len()), ("Desk clock", 2));
+        // Only as a design of its own kind, and never over what is there.
+        assert!(parts(&mut b, &["place", shelf.dir.join("clock.txt").to_str().unwrap(), "bd"]).is_err());
+        std::fs::write(&design, "not a design").unwrap();
+        assert!(parts(&mut b, &["place", design.to_str().unwrap(), "bd"]).is_err());
+        assert_eq!(std::fs::read_to_string(&design).unwrap(), "not a design");
+    });
+}
+
+#[test]
 fn a_fetched_part_goes_into_a_design_and_comes_back_by_its_command() {
     let shelf = Shelf::new("design");
     let step = shelf.dir.join("board.step");

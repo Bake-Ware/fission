@@ -87,7 +87,7 @@ fn printed(k: &Geometry, doc: &Document, bodies: &[Body<Solid>]) -> Vec<Printed>
 
 fn build(k: &Geometry, doc: &Document, options: Options) -> Made {
     // Coarser than it would be printed, to be quick.
-    let options = Options { cell: if options.style == Style::Hug { 0.4 } else { 0.6 }, ..options };
+    let options = Options { cell: 0.6, ..options };
     let bodies = bodies(k, doc);
     let (doc, report) = make(k, doc, &bodies, &options).unwrap();
     // It is all in the file: what is read back is what is meshed.

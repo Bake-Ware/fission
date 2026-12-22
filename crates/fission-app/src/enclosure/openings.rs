@@ -27,6 +27,8 @@ const POKE: f64 = 3.0;
 const PAST_WALL: f64 = 8.0;
 /// Further from the wall than this, a plug would hardly reach.
 const DEEP: f64 = 12.0;
+/// Further back than this, nothing thin enough for the hole presses a button.
+const TOO_DEEP: f64 = 30.0;
 
 /// What is cut for an opening, and why it is that size.
 struct Cutter {
@@ -240,6 +242,10 @@ pub fn make(m: &mut Maker) -> Result<(), String> {
             warnings.push(format!("the opening for {} comes out of the wall aslant, which leaves thin edges: turn the part so that it faces the wall", p.name));
         }
         let deep = exit - m.value(super::WALL);
+        if deep > TOO_DEEP && matches!(p.opening.kind.as_str(), "button" | "switch") {
+            skipped.push((p.name.clone(), format!("it is {} mm behind the wall, too far to press it through a hole: turn the part so it is nearer", say(deep))));
+            continue;
+        }
         if deep > DEEP && !matches!(p.opening.kind.as_str(), "screen" | "display" | "led" | "light") {
             warnings.push(format!("{} is {} mm behind the wall: check that what goes in reaches it, or turn the part so it is nearer", p.name, say(deep)));
         }
