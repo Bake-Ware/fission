@@ -45,6 +45,12 @@ scene: Some((
 | `Pattern(node: ..., copies: ..., blend: r)` | Copies of the node, joined with their seams rounded by `blend`. |
 | `Grow(node: ..., by: c, blend: r)` | Everything within `c` of the node: a body, a Union of bodies, or anything else. See [Following bodies](#following-bodies). |
 | `Swell(node: ..., near: ..., by: h, reach: d, blend: r)` | The node grown by `h` where it touches `near`, easing off to nothing `d` away. |
+| `Use("name")` | A node the scene `define`s, by its name. See [Names and pieces](#names-and-pieces). |
+| `Exact(shape)` | A `Box`, `Extrude` or `Revolve` without a `round` of its own, cut or joined exactly, as a B-rep body is. |
+| `Place(node: ..., on: ..., at: (x, y, z), z: (0, 0, 1), x: ...)` | A node drawn at the origin, put somewhere: on a library part, or on the box round other nodes. See [Lining up with parts](#lining-up-with-parts). |
+| `Column(node: ..., along: (0, 0, 1), from: ..., to: ..., grow: c, outline: ..., round: r)` | The outline a node has seen along `along`, with straight sides: room for something that goes in from there. |
+| `Section(node: ..., on: ..., at: ..., z: ..., along: ...)` | What of the node lies on one plane, going straight on both ways. To cut or intersect with. |
+| `Measured(node: ..., cell: c)` | The node as the one solid it looks like from outside. For hollowing or shrinking joined pieces: on its own a join is only as deep as the deepest piece, which leaves walls standing where pieces meet. |
 
 `copies` is one of
 
@@ -91,6 +97,47 @@ scene: Cut > from: Union > node 1: Field Sphere: radius "wrst / 2": no parameter
 A group's seams are rounded by the larger of its own `blend` and each
 node's. `cell` is the mesh cell size for field parts in mm; 0 picks their
 longest side over 256.
+
+## Names and pieces
+
+A node used in several places gets a name, and a scene that prints as several
+things says which:
+
+```ron
+scene: Some((
+    define: [
+        (name: "Skin", node: Field(shape: Box(center: (0, 0, 10), size: (60, 40, 20), round: 5))),
+        (name: "Over", node: Exact(Box(center: (0, 0, 62), size: (200, 200, 100)))),
+    ],
+    pieces: [
+        (name: "Base", node: Cut(from: Shell(node: Use("Skin"), thickness: 2), tools: [Use("Over")])),
+        (name: "Lid", node: Intersect(nodes: [Shell(node: Use("Skin"), thickness: 2), Use("Over")]), up: Some((0, 0, -1))),
+    ],
+))
+```
+
+`pieces` takes the place of `root`. Each is shown, checked and exported by
+itself (3MF, OBJ: an object each; STL: a file each), turned so its `up` is up.
+A named node is only worked out once, however often it is used.
+
+## Lining up with parts
+
+`Place` counts from what it is `on`:
+
+- `World`, if nothing is given
+- `Part("Board")`: a [library part's](parts.md) own coordinates, in which its
+  manifest gives its holes and ports. The node goes wherever the part goes,
+  onto every copy of it
+- `Box(of: node, side: (x, y, z))`: a point of the box round a node. `side`
+  goes from -1 to 1 along each axis; `(0, 0, 1)` is the middle of its top
+
+A `Column` runs from one end to another: `Bottom(d)` and `Top(d)` are `d` past
+the node's own lowest and highest points, `BottomOf(node, d)` and `TopOf(node,
+d)` past another's, `At(d)` that far from the origin, and `Past` has no end.
+Its `outline` is `Close(w)`, the node's own with notches narrower than `2 w`
+filled in, or `Box`. Like `Grow`, both only measure the nodes they look at.
+
+`fission-app enclosure` makes [whole cases](enclosures.md) out of these.
 
 ## What happens to each seam
 
@@ -161,9 +208,9 @@ three touching solids, one with rounded edges, with 0.5 mm cells:
 | Clearance asked | Least | Most |
 |---|---|---|
 | 3 mm | 2.990 | 3.051 |
-| 1.5 mm | 1.503 | 1.573 |
-| 0.8 mm | 0.770 | 0.926 |
-| 0.4 mm | 0.387 | 0.502 |
+| 1.5 mm | 1.503 | 1.572 |
+| 0.8 mm | 0.769 | 0.871 |
+| 0.4 mm | 0.388 | 0.474 |
 
 Keep `cell` no larger than the clearance, and smaller if hundredths matter.
 

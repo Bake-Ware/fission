@@ -123,7 +123,9 @@ reads it runs in its own process.
 
 `parts place` writes these for you. `--at` is where the middle of the
 part's underside goes, with the part standing the way it is normally
-mounted, if its manifest says which way is up.
+mounted, if its manifest says which way is up. A design that isn't there yet
+starts with the part. With the parts in place, `fission-app enclosure` makes
+[a case round them](enclosures.md).
 
 - **Moving it.** Move, joints and patterns carry a part along, and joint
   sweeps check it for collisions. Nothing may reshape it: fillets, joins,

@@ -186,10 +186,13 @@ fn cradle(m: &mut Maker, i: usize, no_holes: bool) -> Result<(), String> {
     let less = |more: f64| Num::from(format!("-{CLEARANCE} - {}", say(more)).as_str());
     let mut base = Vec::new();
     if lo[2] - m.ends.0 > LEAST || !grown {
-        base.push(intersect(vec![column(body(), up, across, End::Past, End::Bottom(less(0.0)), Num::ZERO), crate_()]));
+        // Out to the rim, and a little into it.
+        base.push(intersect(vec![column(body(), up, across, End::Past, End::Bottom(less(0.0)), format!("{CLEARANCE} + 0.3").as_str()), crate_()]));
     }
     let high = ((hi[2] - lo[2]) / 2.0).min(RIM_HIGH);
-    base.push(super::fasten::by_the_wall(m, |by| column(body(), up, across, End::Past, End::Bottom(mm(high)), format!("{CLEARANCE} + {}", say(THICK + by)).as_str())));
+    let rim = super::fasten::by_the_wall(m, |by| column(body(), up, across, End::Past, End::Bottom(mm(high)), format!("{CLEARANCE} + {}", say(THICK + by)).as_str()));
+    // Hollow down to the floor, where only the ribs are.
+    base.push(cut(rim, vec![column(body(), up, across, End::Past, End::Past, CLEARANCE)]));
     let base = cut(union(base), vec![uses(WAY_IN)]);
     m.base.push(base);
 

@@ -10,7 +10,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/100%25-Rust-f74c00?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-OpenCascade%207.8-1d6cff?style=for-the-badge">
   <img alt="GPU" src="https://img.shields.io/badge/render-wgpu-7c8cff?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-329%20passing-2ea043?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-354%20passing-2ea043?style=for-the-badge">
   <img alt="f3d" src="https://img.shields.io/badge/opens-.f3d%20timelines-ff5ecd?style=for-the-badge">
 </p>
 
@@ -297,6 +297,27 @@ Sources, trust, pockets and the manifest: [docs/parts.md](docs/parts.md).
 
 ---
 
+## 📦 A case in one call
+
+With the parts placed, one call makes the case: a base and a lid with room for each part, standoffs under the boards' own mounting holes, openings for the ports the library names, a locating lip, and screws into captive nuts (or snap hooks).
+
+```sh
+fission-app parts place clock.fission my-board --at 0,0,6       # starts the design
+fission-app parts place clock.fission my-battery --at 38,-10,0
+fission-app enclosure clock.fission --style hug --export clock.3mf
+```
+
+<p align="center"><img src="docs/img/enclosure.png" alt="A hugging case round three things that don't line up, and a section through it" width="92%"></p>
+
+- **Checked before it is printed.** Every piece closed, walls and clearances measured on the meshes themselves, and every part able to go straight in. If something doesn't fit, it says what, where and by how much, and exits with 3.
+- **Never guesses.** Where the library doesn't name a part's ports or holes, the wall stays closed and the report says what is missing.
+- **Still a design.** The case is ordinary scene nodes with knobs for the wall, the clearance, the split and the corners. Move a part and it follows.
+- **Any outside.** `--skin` takes a shape of your own in place of the box, and the split can lean.
+
+How it works, the options, and the steps on their own: [docs/enclosures.md](docs/enclosures.md).
+
+---
+
 ## 🔬 Opening Fusion `.f3d` files
 
 Fission reads `.f3d` archives on two levels:
@@ -365,7 +386,7 @@ Fission contains **no Autodesk code, icons, assets or text**. The UI was rebuilt
 cargo test --release --workspace --exclude opencascade
 ```
 
-There are 329 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, sections (closed cut faces in the right place, sweep ranges), materials, command-line options, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, a board carrier built at both ends of its knobs, measured clearances round an imported STEP file, watertight STL and 3MF), the parts library (search, trust, offline and rate-limited sources on a fake network, prints that never contain a part), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
+There are 354 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, sections (closed cut faces in the right place, sweep ranges), materials, command-line options, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, a board carrier built at both ends of its knobs, measured clearances round an imported STEP file, watertight STL and 3MF), the parts library (search, trust, offline and rate-limited sources on a fake network, prints that never contain a part), enclosures round made-up parts (wall, clearance, holes and plug openings measured on the printed meshes, skins of any shape, parts that don't fit), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
 
 `tools/stl/check_stl.py` checks that an exported mesh is printable: closed, consistently oriented, with its volume and bounding box. `tools/stl/flatten_orca.py` resolves OrcaSlicer preset inheritance so the slicer CLI can run in CI.
 
