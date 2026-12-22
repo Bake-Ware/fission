@@ -137,6 +137,20 @@ In the app, a design with knobs shows them as a panel of sliders. A turn the
 model can't follow says why there, and the knob goes back to the last value
 that built. One turn is one undo step.
 
+### While you drag
+
+A change to a design with a scene is shown twice: at once as a quick look with
+larger field cells, then with the design's own cells when nothing has changed
+for 0.2 s. The quick look's cells adapt
+to the machine and the scene, aiming at about 70 ms a picture. If they tear a
+thin wall open (the picture has holes or loose pieces the finished scene
+didn't), smaller ones are used instead. Work on a value you have already moved past is stopped, and the
+window never waits for any of it.
+
+The quick look is only ever for the window. Exports and command-line renders
+always use the design's cells, and an export also checks its meshes for places
+they pass through themselves.
+
 ## Not yet
 
 - Fields that read B-rep geometry live: distance from a body's face, keep-out

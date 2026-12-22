@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub mod scene;
-pub use scene::{SceneReport, Shape, Tree};
+pub use scene::{Meshing, SceneReport, Shape, Tree};
 
 pub type Vec3 = [f64; 3];
 
@@ -332,6 +332,9 @@ pub enum KernelError {
     Operation { op: &'static str, reason: String },
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The caller didn't want the result any more.
+    #[error("stopped")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;
@@ -382,7 +385,11 @@ pub trait Kernel {
     /// B-rep part on either side done exactly on the meshes, so a B-rep cut
     /// stays as true as its tessellation.
     fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
-        let _ = (tree, tolerance, cell);
+        self.mesh_scene_with(tree, Meshing { tolerance, cell, coarser: 1.0, careful: true, stop: &|| false })
+    }
+    /// [`Kernel::mesh_scene`], coarser if asked and given up on when asked.
+    fn mesh_scene_with(&self, tree: &Tree<Self::Solid>, how: Meshing) -> Result<(Mesh, SceneReport)> {
+        let _ = (tree, how);
         Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
     }
 

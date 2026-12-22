@@ -122,3 +122,28 @@ fn step_is_refused_for_a_scene() {
     let e = crate::app::write_meshes(&[("x".into(), Mesh::default())], std::path::Path::new("x.step")).unwrap_err();
     assert!(e.contains(".stl"), "{e}");
 }
+
+/// How long the example's scene takes to mesh, at its own cells and coarser:
+/// `cargo test --release -p fission-app scene_timing -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn scene_timing() {
+    let name = std::env::var("SCENE").unwrap_or("claybox-gauntlet".into());
+    let doc = example(&name);
+    let kernel: Geometry = fission_field::Hybrid(fission_occt::Occt);
+    let regen = doc.regenerate(&kernel);
+    let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
+    for (tolerance, cell) in [(crate::worker::DISPLAY_TOLERANCE, 0.5), (crate::worker::DISPLAY_TOLERANCE, 1.0), (0.1, 1.5), (0.1, 2.0)] {
+        let mut times: Vec<f64> = Vec::new();
+        let mut triangles = 0;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let how = fission_kernel::Meshing { tolerance, cell, coarser: 1.0, careful: false, stop: &|| false };
+            let (mesh, _) = kernel.mesh_scene_with(&tree, how).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            triangles = mesh.triangle_count();
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{name}: {cell} mm cells, {triangles} triangles: median {:.0} ms (best {:.0})", times[1], times[0]);
+    }
+}

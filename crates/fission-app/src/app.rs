@@ -42,16 +42,29 @@ pub struct Toast {
 pub(crate) struct RegenJob {
     /// The document it's building (expressions applied).
     doc: Document,
-    base_marker: Option<usize>,
+    want: worker::Want,
+    /// Told to stop: the document has moved on.
+    stopped: bool,
     started: Instant,
     result: mpsc::Receiver<Result<worker::RegenResult, String>>,
 }
+
+/// How long the document must hold still before its scene is meshed finely.
+const REFINE_AFTER: Duration = Duration::from_millis(200);
 
 pub struct FissionApp {
     /// The geometry kernel, in a crash-isolated worker process. Shared with
     /// the regeneration thread.
     kernel: Arc<Mutex<worker::Kernel>>,
     pub(crate) regen_job: Option<RegenJob>,
+    /// Stops a rebuild the document has moved on from.
+    stopper: worker::Stopper,
+    /// Rebuilds started, to number them by.
+    regen_count: u64,
+    /// The scene on screen is a quick look: a fine one follows once nothing
+    /// has changed for [`REFINE_AFTER`].
+    coarse: bool,
+    last_change: Instant,
     pub doc: Document,
     pub history: History,
     pub path: Option<PathBuf>,
@@ -119,9 +132,14 @@ impl FissionApp {
         ui::theme::init(&cc.egui_ctx);
         let render_state = cc.wgpu_render_state.clone().expect("fission needs the wgpu renderer");
 
+        let kernel = worker::Kernel::new();
         let mut app = FissionApp {
-            kernel: Arc::new(Mutex::new(worker::Kernel::new())),
+            stopper: kernel.stopper(),
+            kernel: Arc::new(Mutex::new(kernel)),
             regen_job: None,
+            regen_count: 0,
+            coarse: false,
+            last_change: Instant::now(),
             doc: Document::sample(),
             history: History::default(),
             path: None,
@@ -383,6 +401,7 @@ impl FissionApp {
     /// Call after any change to `doc`; regeneration happens before the next draw.
     pub fn changed(&mut self) {
         self.needs_regen = true;
+        self.last_change = Instant::now();
     }
 
     /// Apply a change as one undoable step.
@@ -413,7 +432,7 @@ impl FissionApp {
     /// Changes are waiting to be rebuilt, or being rebuilt: what's on screen
     /// may not be the document yet.
     pub fn regen_busy(&self) -> bool {
-        self.needs_regen || self.regen_job.is_some()
+        self.needs_regen || self.regen_job.is_some() || self.coarse
     }
 
     /// How long the background rebuild has been running, if one is.
@@ -426,7 +445,7 @@ impl FissionApp {
         if let Some(job) = self.regen_job.take() {
             let _ = job.result.recv();
         }
-        self.start_regen(None);
+        self.start_regen(None, false);
         if let Some(job) = self.regen_job.take() {
             let result = job.result.recv().unwrap_or_else(|_| Err("the rebuild thread stopped".into()));
             self.finish_regen(job, result);
@@ -436,7 +455,13 @@ impl FissionApp {
     /// Once a frame: take a finished rebuild, and start one if the document
     /// changed. Nothing rebuilds while a sketch is open: only finishing it does.
     fn poll_regen(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &self.regen_job {
+        if let Some(job) = &mut self.regen_job {
+            // A fine scene of what the document no longer says isn't worth
+            // waiting for; a quick one is, or a long drag would show nothing.
+            if self.needs_regen && !job.want.quick && !job.stopped {
+                job.stopped = true;
+                self.stopper.stop(job.want.id);
+            }
             match job.result.try_recv() {
                 Ok(result) => {
                     let job = self.regen_job.take().unwrap();
@@ -449,12 +474,22 @@ impl FissionApp {
                 }
             }
         }
-        if self.needs_regen && self.sketch.is_none() {
-            self.start_regen(Some(ctx.clone()));
+        if self.sketch.is_some() {
+            return;
+        }
+        if self.needs_regen {
+            // The first look at a design may as well be the fine one.
+            let quick = self.doc.scene.is_some() && !self.first_regen;
+            self.start_regen(Some(ctx.clone()), quick);
+        } else if self.coarse {
+            match REFINE_AFTER.checked_sub(self.last_change.elapsed()) {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => self.start_regen(Some(ctx.clone()), false),
+            }
         }
     }
 
-    fn start_regen(&mut self, ctx: Option<egui::Context>) {
+    fn start_regen(&mut self, ctx: Option<egui::Context>, quick: bool) {
         // While editing, also build the model as it was just before the
         // feature: its bodies are the dialog's targets, and pick features
         // pick on it.
@@ -474,16 +509,18 @@ impl FissionApp {
             let shown = if self.editing_pick_feature() && !self.edit_preview { i } else { i + 1 };
             job_doc.marker = job_doc.marker.min(shown);
         }
+        self.regen_count += 1;
+        let want = worker::Want { base_marker, quick, id: self.regen_count };
         let (send, result) = mpsc::channel();
         let kernel = self.kernel.clone();
         std::thread::spawn(move || {
-            let result = kernel.lock().unwrap_or_else(|e| e.into_inner()).regenerate(&job_doc, base_marker);
+            let result = kernel.lock().unwrap_or_else(|e| e.into_inner()).regenerate_for(&job_doc, want);
             let _ = send.send(result);
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
         });
-        self.regen_job = Some(RegenJob { doc, base_marker, started: Instant::now(), result });
+        self.regen_job = Some(RegenJob { doc, want, stopped: false, started: Instant::now(), result });
         self.needs_regen = false;
     }
 
@@ -491,10 +528,11 @@ impl FissionApp {
         // Changed again meanwhile: build again. A result for the same
         // features still shows, so a long drag shows progress; one for a
         // different timeline (or a newly opened design) is dropped.
-        let current = self.doc == job.doc && job.base_marker == self.editing.as_ref().map(|e| e.index);
+        let base_marker = job.want.base_marker;
+        let current = self.doc == job.doc && base_marker == self.editing.as_ref().map(|e| e.index);
         if !current {
             self.needs_regen = true;
-            if job.doc.features.len() != self.doc.features.len() || job.base_marker != self.editing.as_ref().map(|e| e.index) || self.first_regen {
+            if job.doc.features.len() != self.doc.features.len() || base_marker != self.editing.as_ref().map(|e| e.index) || self.first_regen {
                 return;
             }
         }
@@ -505,6 +543,12 @@ impl FissionApp {
                 return;
             }
         };
+        if result.stopped {
+            // There's something newer to build, or there was: look again.
+            self.coarse |= !self.needs_regen;
+            return;
+        }
+        self.coarse = result.coarse && current;
         if !self.knobs_built(&job.doc, &result) {
             return;
         }

@@ -83,6 +83,22 @@ pub enum Tree<S> {
     Shell { node: Box<Tree<S>>, thickness: f64 },
 }
 
+/// How finely to mesh a scene, and whether to go on with it.
+#[derive(Clone, Copy)]
+pub struct Meshing<'a> {
+    /// Chord error of B-rep parts, in mm.
+    pub tolerance: f64,
+    /// Cell size of field parts, in mm (0: chosen from their size).
+    pub cell: f64,
+    /// Cells this many times larger than that: more than 1 for a quick look.
+    pub coarser: f64,
+    /// Check field meshes for places they pass through themselves before
+    /// cutting them, as a file for printing deserves; a display needn't.
+    pub careful: bool,
+    /// Asked now and then: true to give up, with [`crate::KernelError::Stopped`].
+    pub stop: &'a (dyn Fn() -> bool + Sync),
+}
+
 /// What a scene came out as, besides its mesh.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneReport {

@@ -8,12 +8,14 @@
 //! operations are the field's, and B-rep bodies that meet it are converted
 //! the same way.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
+use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Meshing, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
 
 use crate::fields::{Fields, FieldSolid};
+use crate::meshbool::MeshSolid;
 use crate::Field;
 
 /// A wrapped kernel `K` with field bodies added.
@@ -25,12 +27,18 @@ pub struct Body<S> {
     /// The body as a field: all a field body is, and a B-rep body's recipe
     /// while it has one.
     field: Option<FieldSolid>,
+    /// The B-rep solid's own mesh for scenes, by tolerance, made once.
+    exact: RefCell<Vec<(f64, MeshSolid)>>,
 }
 
 /// A B-rep solid of the wrapped kernel, or a field body.
 pub type Solid<S> = Rc<Body<S>>;
 
 impl<S> Body<S> {
+    fn new(brep: Option<S>, field: Option<FieldSolid>) -> Rc<Body<S>> {
+        Rc::new(Body { brep, field, exact: Default::default() })
+    }
+
     /// Whether this is a field body (no B-rep faces or edges).
     pub fn is_field(&self) -> bool {
         self.brep.is_none()
@@ -44,11 +52,11 @@ impl<S> Body<S> {
 }
 
 fn brep<S>(solid: S, recipe: Option<Field>) -> Solid<S> {
-    Rc::new(Body { brep: Some(solid), field: recipe.map(|f| FieldSolid::new(f, 0.0)) })
+    Body::new(Some(solid), recipe.map(|f| FieldSolid::new(f, 0.0)))
 }
 
 fn field<S>(solid: FieldSolid) -> Solid<S> {
-    Rc::new(Body { brep: None, field: Some(solid) })
+    Body::new(None, Some(solid))
 }
 
 /// Chord error of the mesh a B-rep body with no recipe is measured from.
@@ -65,6 +73,18 @@ impl<K: Kernel> Hybrid<K> {
         Ok(FieldSolid::new(Field::sampled(&mesh).map_err(|reason| KernelError::Operation { op, reason })?, 0.0))
     }
 
+    /// A body's B-rep solid as a closed mesh to `tolerance`, for scenes.
+    /// None for a field body.
+    pub(crate) fn exact_mesh(&self, solid: &Solid<K::Solid>, tolerance: f64) -> Result<Option<MeshSolid>> {
+        let Some(brep) = &solid.brep else { return Ok(None) };
+        if let Some((_, mesh)) = solid.exact.borrow().iter().find(|(t, _)| *t == tolerance) {
+            return Ok(Some(mesh.clone()));
+        }
+        let mesh = MeshSolid::new(&self.0.tessellate(brep, tolerance)?).map_err(|reason| KernelError::Operation { op: "scene", reason })?;
+        solid.exact.borrow_mut().push((tolerance, mesh.clone()));
+        Ok(Some(mesh))
+    }
+
     /// A B-rep-only operation: refused on a field body, and the result has no recipe.
     fn brep_only(&self, solid: &Solid<K::Solid>, op: &'static str, why: &str, run: impl FnOnce(&K::Solid) -> Result<K::Solid>) -> Result<Solid<K::Solid>> {
         match &solid.brep {
@@ -75,7 +95,7 @@ impl<K: Kernel> Hybrid<K> {
 
     /// A move: applied to the solid and to its recipe alike.
     fn moved(&self, solid: &Solid<K::Solid>, brep_move: impl FnOnce(&K::Solid) -> K::Solid, field_move: impl FnOnce(&FieldSolid) -> FieldSolid) -> Solid<K::Solid> {
-        Rc::new(Body { brep: solid.brep.as_ref().map(brep_move), field: solid.field.as_ref().map(field_move) })
+        Body::new(solid.brep.as_ref().map(brep_move), solid.field.as_ref().map(field_move))
     }
 }
 
@@ -119,8 +139,8 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         Ok(field(Fields.to_field(&self.as_field(solid, "field")?, cell)?))
     }
 
-    fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
-        crate::scene::mesh_scene(self, tree, tolerance, cell)
+    fn mesh_scene_with(&self, tree: &Tree<Self::Solid>, how: Meshing) -> Result<(Mesh, SceneReport)> {
+        crate::scene::mesh_scene(self, tree, how)
     }
 
     fn fillet(&self, solid: &Self::Solid, edges: EdgeSelection, radius: f64) -> Result<Self::Solid> {
@@ -196,7 +216,7 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         match breps {
             Some(breps) => {
                 let recipes: Option<Vec<FieldSolid>> = solids.iter().map(|s| s.field.clone()).collect();
-                Rc::new(Body { brep: Some(self.0.compound(&breps)), field: recipes.map(|r| Fields.compound(&r)) })
+                Body::new(Some(self.0.compound(&breps)), recipes.map(|r| Fields.compound(&r)))
             }
             // With a field body among them, they group as fields. One that
             // can't be measured is left out; grouping can't report it.

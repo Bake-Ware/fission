@@ -13,9 +13,11 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fission_kernel::{Kernel as _, Mesh};
+use fission_kernel::{Kernel as _, KernelError, Mesh, Meshing};
 use fission_model::{Document, FeatureStatus, RegenCache};
 use fission_occt::Occt;
 
@@ -25,13 +27,24 @@ use serde::{Deserialize, Serialize};
 /// Linear deflection for display meshes, in mm.
 pub const DISPLAY_TOLERANCE: f64 = 0.05;
 
+/// The same for a quick look at a scene while a value is being dragged.
+const QUICK_TOLERANCE: f64 = 0.1;
+
+/// How long a quick look may take before its cells are made larger, in ms:
+/// with the drawing on top, about ten a second.
+const QUICK_MS: f64 = 70.0;
+
 /// `created_by` of the scene's display body: no feature makes it.
 pub const SCENE_BODY: usize = usize::MAX;
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    /// Regenerate `doc`; with `base_marker`, also the model up to that feature.
-    Regen { doc: String, base_marker: Option<usize> },
+    /// Regenerate `doc`; with `base_marker`, also the model up to that
+    /// feature. `quick`: its scene in coarse cells. `id` is for [`Request::Stop`].
+    Regen { doc: String, base_marker: Option<usize>, quick: bool, id: u64 },
+    /// Nobody wants regenerations numbered up to this any more. Read while
+    /// one is running; it has no reply.
+    Stop(u64),
     /// Regenerate and export bodies whose creating feature isn't in `hidden`.
     Export { doc: String, hidden: Vec<usize>, path: String },
     /// Sweep a joint (by name; empty: the only one) through `values`.
@@ -54,6 +67,8 @@ enum Reply {
         bodies: Vec<MeshBody>,
         base: Option<Vec<MeshBody>>,
         scene: Option<MeshBody>,
+        coarse: bool,
+        stopped: bool,
         errors: Vec<String>,
     },
     /// What was written, in a line.
@@ -70,7 +85,22 @@ pub struct RegenResult {
     pub base: Option<Vec<MeshBody>>,
     /// The design's scene as one mesh (`created_by` is [`SCENE_BODY`]).
     pub scene: Option<MeshBody>,
+    /// The scene is a quick look: its cells are larger than asked for.
+    pub coarse: bool,
+    /// Given up on the way, by [`Stopper::stop`]: nothing here is worth showing.
+    pub stopped: bool,
     pub errors: Vec<String>,
+}
+
+/// What to regenerate for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Want {
+    /// Also the model up to this feature.
+    pub base_marker: Option<usize>,
+    /// The scene fast rather than fine.
+    pub quick: bool,
+    /// The number to stop it by (0: it can't be).
+    pub id: u64,
 }
 
 fn write_frame(w: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
@@ -98,10 +128,25 @@ pub fn run_worker(port: &str) -> ExitCode {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone().expect("clone socket"));
     let mut writer = BufWriter::new(stream);
-    let mut state = Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None };
-    while let Ok(request) = read_frame::<Request>(&mut reader) {
+    // Requests are read on a thread of their own, so a Stop is heard while
+    // the regeneration it's about is running.
+    let stopped = Arc::new(AtomicU64::new(0));
+    let (send, requests) = mpsc::channel();
+    let heard = stopped.clone();
+    std::thread::spawn(move || {
+        while let Ok(request) = read_frame::<Request>(&mut reader) {
+            if let Request::Stop(id) = request {
+                heard.fetch_max(id, Ordering::Relaxed);
+            } else if send.send(request).is_err() {
+                break;
+            }
+        }
+    });
+    let mut state = Worker::new(stopped);
+    for request in requests {
         let reply = match request {
-            Request::Regen { doc, base_marker } => state.regen(&doc, base_marker),
+            Request::Regen { doc, base_marker, quick, id } => state.regen(&doc, Want { base_marker, quick, id }),
+            Request::Stop(_) => continue,
             Request::Export { doc, hidden, path } => Reply::Export(state.export(&doc, &hidden, Path::new(&path))),
             Request::Sweep { doc, joint, values, tolerance } => Reply::Sweep(parse(&doc).and_then(|doc| {
                 let joint = doc.joint(&joint)?;
@@ -131,7 +176,19 @@ struct Worker {
     /// The last scene display mesh, by its key (see [`scene_key`]), with the
     /// solids it was made from (holding them keeps their addresses).
     scene: Option<(u64, Vec<Solid>, Mesh)>,
+    /// The highest regeneration number nobody wants any more.
+    stopped: Arc<AtomicU64>,
+    /// How many times larger a quick look's cells are; follows how long
+    /// the last one took.
+    coarser: f64,
+    /// The most they can be without the picture tearing: see [`Self::quick_scene`].
+    roomiest: f64,
+    /// Pieces and holes of the last scene meshed with its own cells.
+    topology: Option<(usize, i32)>,
 }
+
+/// A scene to show, and whether it's only a quick look.
+type SceneMesh = Result<(MeshBody, bool), KernelError>;
 
 /// A scene's display mesh is the same while the scene and the solids of the
 /// bodies it names are.
@@ -176,6 +233,10 @@ pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> Strin
 type MeshCache = HashMap<usize, (Solid, Mesh)>;
 
 impl Worker {
+    fn new(stopped: Arc<AtomicU64>) -> Worker {
+        Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None, stopped, coarser: 3.0, roomiest: COARSEST, topology: None }
+    }
+
     fn mesh_bodies(&self, bodies: Vec<fission_model::Body<Solid>>, fresh: &mut MeshCache, errors: &mut Vec<String>) -> Vec<MeshBody> {
         bodies
             .into_iter()
@@ -202,47 +263,90 @@ impl Worker {
     }
 
     /// The scene's display mesh, made again only when it changed.
-    fn scene_mesh(&mut self, doc: &Document, bodies: &[fission_model::Body<Solid>]) -> Option<Result<MeshBody, String>> {
+    fn scene_mesh(&mut self, doc: &Document, bodies: &[fission_model::Body<Solid>], want: Want) -> Option<SceneMesh> {
+        let failed = |reason: String| Some(Err(KernelError::Io(io::Error::other(reason))));
         let scene = doc.scene.as_ref()?;
         let names = scene.root.bodies();
         let solids: Vec<Solid> = names.iter().filter_map(|n| doc.find_body(bodies, n)).map(|i| bodies[i].solid.clone()).collect();
         let key = scene_key(doc, &solids);
-        let mesh = match &self.scene {
-            Some((k, _, mesh)) if *k == key => mesh.clone(),
+        let body = |mesh| MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh };
+        match &self.scene {
+            Some((k, _, mesh)) if *k == key => Some(Ok((body(mesh.clone()), false))),
             _ => {
                 let (tree, cell) = match (doc.scene_tree(bodies)?, doc.scene_cell()?) {
                     (Ok(tree), Ok(cell)) => (tree, cell),
-                    (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+                    (Err(e), _) | (_, Err(e)) => return failed(e),
                 };
-                match self.kernel.mesh_scene(&tree, DISPLAY_TOLERANCE, cell) {
-                    Ok((mesh, _)) => {
+                let stopped = self.stopped.clone();
+                let stop = move || want.id != 0 && stopped.load(Ordering::Relaxed) >= want.id;
+                let mesh = if want.quick {
+                    self.quick_scene(&tree, cell, &stop)
+                } else {
+                    let how = Meshing { tolerance: DISPLAY_TOLERANCE, cell, coarser: 1.0, careful: false, stop: &stop };
+                    self.kernel.mesh_scene_with(&tree, how).map(|(mesh, report)| {
+                        let topology = Some((report.pieces, report.genus));
+                        if self.topology != topology {
+                            (self.topology, self.roomiest) = (topology, COARSEST);
+                        }
                         self.scene = Some((key, solids, mesh.clone()));
                         mesh
-                    }
-                    Err(e) => return Some(Err(format!("scene: {e}"))),
+                    })
+                };
+                match mesh {
+                    Ok(mesh) => Some(Ok((body(mesh), want.quick))),
+                    Err(KernelError::Stopped) => Some(Err(KernelError::Stopped)),
+                    Err(e) => failed(format!("scene: {e}")),
                 }
             }
-        };
-        Some(Ok(MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh }))
+        }
     }
 
-    fn regen(&mut self, doc: &str, base_marker: Option<usize>) -> Reply {
+    /// The scene with larger cells. Cells too large for a thin wall tear it
+    /// open, which shows as pieces or holes the scene didn't have with its
+    /// own cells: then it's made again with smaller ones, and later looks
+    /// stay below what tore. If even the smallest come out different, the
+    /// change is taken to be the design's own.
+    fn quick_scene(&mut self, tree: &fission_kernel::Tree<Solid>, cell: f64, stop: &(dyn Fn() -> bool + Sync)) -> Result<Mesh, KernelError> {
+        let before = self.roomiest;
+        loop {
+            let started = Instant::now();
+            let coarser = self.coarser.min(self.roomiest);
+            let how = Meshing { tolerance: QUICK_TOLERANCE, cell, coarser, careful: false, stop };
+            let (mesh, report) = self.kernel.mesh_scene_with(tree, how)?;
+            let topology = Some((report.pieces, report.genus));
+            if self.topology.is_some() && self.topology != topology {
+                if coarser > FINEST_QUICK {
+                    self.roomiest = (0.7 * coarser).max(FINEST_QUICK);
+                    continue;
+                }
+                (self.topology, self.roomiest) = (topology, before);
+            }
+            self.coarser = next_coarser(coarser, started.elapsed().as_secs_f64() * 1e3);
+            return Ok(mesh);
+        }
+    }
+
+    fn regen(&mut self, doc: &str, want: Want) -> Reply {
         let doc = match parse(doc) {
             Ok(doc) => doc,
-            Err(e) => return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: None, errors: vec![e] },
+            Err(e) => return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: None, coarse: false, stopped: false, errors: vec![e] },
         };
         let mut errors = Vec::new();
         let full = doc.regenerate_cached(&self.kernel, &mut self.cache);
-        let scene = match self.scene_mesh(&doc, &full.bodies) {
-            Some(Ok(scene)) => Some(scene),
-            Some(Err(e)) => {
-                errors.push(e);
-                None
+        let (scene, coarse) = match self.scene_mesh(&doc, &full.bodies, want) {
+            Some(Ok((scene, coarse))) => (Some(scene), coarse),
+            Some(Err(KernelError::Stopped)) => {
+                // What the timeline built stays cached for the next one.
+                return Reply::Regen { status: vec![], parts: vec![], part_faces: vec![], bodies: vec![], base: None, scene: None, coarse: false, stopped: true, errors };
             }
-            None => None,
+            Some(Err(e)) => {
+                errors.push(e.to_string());
+                (None, false)
+            }
+            None => (None, false),
         };
         // The model just before a feature being edited comes from the cache.
-        let base = base_marker.map(|m| {
+        let base = want.base_marker.map(|m| {
             let mut d = doc.clone();
             d.marker = m.min(d.features.len());
             d.regenerate_cached(&self.kernel, &mut self.cache).bodies
@@ -258,7 +362,7 @@ impl Worker {
             }
         }
         self.meshes = fresh;
-        Reply::Regen { status: full.status, parts: full.parts, part_faces: full.part_faces, bodies, base, scene, errors }
+        Reply::Regen { status: full.status, parts: full.parts, part_faces: full.part_faces, bodies, base, scene, coarse, stopped: false, errors }
     }
 
     /// Export the scene if the design has one, else its bodies (those whose
@@ -280,7 +384,41 @@ impl Worker {
     }
 }
 
+/// The most and the least a quick look's cells are larger by.
+const COARSEST: f64 = 8.0;
+const FINEST_QUICK: f64 = 1.5;
+
+/// How much larger to make the next quick look's cells, after one that took
+/// `ms`: its triangles, and about its time, go by the square of them. Whole
+/// halves, and with some give, so the picture doesn't shimmer from one to the
+/// next.
+fn next_coarser(coarser: f64, ms: f64) -> f64 {
+    let want = coarser * (ms / QUICK_MS).sqrt();
+    if ms < 1.3 * QUICK_MS && want > 0.6 * coarser {
+        return coarser;
+    }
+    ((want * 2.0).ceil() / 2.0).clamp(2.0, COARSEST)
+}
+
 // ---- app side ----
+
+/// Tells the worker, from any thread, to give up on regenerations nobody
+/// wants any more. Outlives the worker it talks to.
+#[derive(Clone, Default)]
+pub struct Stopper(Arc<Mutex<Option<BufWriter<TcpStream>>>>);
+
+impl Stopper {
+    /// Give up on the regeneration numbered `id` and any before it.
+    pub fn stop(&self, id: u64) {
+        // A worker that's gone has nothing to stop.
+        let _ = self.send(&Request::Stop(id));
+    }
+
+    fn send(&self, request: &Request) -> io::Result<()> {
+        let mut writer = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        write_frame(writer.as_mut().ok_or(io::ErrorKind::NotConnected)?, request)
+    }
+}
 
 /// The worker died mid-request (most likely an OCCT crash).
 #[derive(Debug)]
@@ -289,11 +427,12 @@ pub struct Crashed;
 pub struct KernelClient {
     child: Child,
     reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
+    /// Requests go out through this, between any stops.
+    writer: Stopper,
 }
 
 impl KernelClient {
-    pub fn spawn() -> io::Result<KernelClient> {
+    fn spawn(writer: &Stopper) -> io::Result<KernelClient> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let mut child = Command::new(std::env::current_exe()?)
@@ -321,21 +460,23 @@ impl KernelClient {
         };
         stream.set_nonblocking(false)?;
         let _ = stream.set_nodelay(true);
-        Ok(KernelClient { child, reader: BufReader::new(stream.try_clone()?), writer: BufWriter::new(stream) })
+        *writer.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(BufWriter::new(stream.try_clone()?));
+        Ok(KernelClient { child, reader: BufReader::new(stream), writer: writer.clone() })
     }
 
     fn call(&mut self, request: &Request) -> Result<Reply, Crashed> {
-        if write_frame(&mut self.writer, request).is_err() {
+        if self.writer.send(request).is_err() {
             return Err(Crashed);
         }
         read_frame(&mut self.reader).map_err(|_| Crashed)
     }
 
-    fn regen_once(&mut self, doc: &Document, base_marker: Option<usize>) -> Result<RegenResult, Crashed> {
+    fn regen_once(&mut self, doc: &Document, want: Want) -> Result<RegenResult, Crashed> {
         let text = doc.to_ron().map_err(|_| Crashed)?;
-        match self.call(&Request::Regen { doc: text, base_marker })? {
-            Reply::Regen { status, parts, part_faces, bodies, base, scene, errors } => {
-                Ok(RegenResult { status, parts, part_faces, bodies, base, scene, errors })
+        let Want { base_marker, quick, id } = want;
+        match self.call(&Request::Regen { doc: text, base_marker, quick, id })? {
+            Reply::Regen { status, parts, part_faces, bodies, base, scene, coarse, stopped, errors } => {
+                Ok(RegenResult { status, parts, part_faces, bodies, base, scene, coarse, stopped, errors })
             }
             _ => Err(Crashed),
         }
@@ -370,6 +511,7 @@ impl Drop for KernelClient {
 /// Owns the worker and survives its crashes.
 pub struct Kernel {
     client: Option<KernelClient>,
+    stopper: Stopper,
     /// Features found to crash the kernel: index plus a hash of the timeline
     /// up to and including it. Kernel results are deterministic, so a crasher
     /// stays skipped until something at or before it changes.
@@ -388,12 +530,17 @@ const CRASH_MESSAGE: &str = "the geometry kernel crashed on this feature (an Ope
 
 impl Kernel {
     pub fn new() -> Kernel {
-        Kernel { client: None, crashers: Vec::new() }
+        Kernel { client: None, stopper: Stopper::default(), crashers: Vec::new() }
+    }
+
+    /// A handle to stop regenerations by, usable while one is running.
+    pub fn stopper(&self) -> Stopper {
+        self.stopper.clone()
     }
 
     fn client(&mut self) -> Result<&mut KernelClient, String> {
         if self.client.is_none() {
-            self.client = Some(KernelClient::spawn().map_err(|e| format!("can't start the kernel worker: {e}"))?);
+            self.client = Some(KernelClient::spawn(&self.stopper).map_err(|e| format!("can't start the kernel worker: {e}"))?);
         }
         Ok(self.client.as_mut().unwrap())
     }
@@ -412,8 +559,8 @@ impl Kernel {
         d
     }
 
-    fn try_regen(&mut self, doc: &Document, base_marker: Option<usize>) -> Result<RegenResult, Crashed> {
-        let result = self.client().map_err(|_| Crashed)?.regen_once(doc, base_marker);
+    fn try_regen(&mut self, doc: &Document, want: Want) -> Result<RegenResult, Crashed> {
+        let result = self.client().map_err(|_| Crashed)?.regen_once(doc, want);
         if result.is_err() {
             self.client = None; // dead; respawn next time
         }
@@ -423,9 +570,14 @@ impl Kernel {
     /// Regenerate in the worker. If it crashes, find the feature responsible
     /// (the shortest crashing timeline prefix), skip it, and try again.
     pub fn regenerate(&mut self, doc: &Document, base_marker: Option<usize>) -> Result<RegenResult, String> {
+        self.regenerate_for(doc, Want { base_marker, ..Default::default() })
+    }
+
+    /// [`Kernel::regenerate`], perhaps quick, and by a number to stop it by.
+    pub fn regenerate_for(&mut self, doc: &Document, want: Want) -> Result<RegenResult, String> {
         for _ in 0..8 {
             let safe = self.safe_doc(doc);
-            match self.try_regen(&safe, base_marker) {
+            match self.try_regen(&safe, want) {
                 Ok(mut result) => {
                     for i in self.active_crashers(doc) {
                         if let Some(s) = result.status.get_mut(i) {
@@ -435,7 +587,7 @@ impl Kernel {
                     return Ok(result);
                 }
                 Err(Crashed) => {
-                    let culprit = self.find_crasher(&safe, base_marker)?;
+                    let culprit = self.find_crasher(&safe, want.base_marker)?;
                     log::warn!("kernel crashed on feature {culprit}; skipping it");
                     self.crashers.push((culprit, prefix_hash(doc, culprit)));
                 }
@@ -450,7 +602,7 @@ impl Kernel {
         let crashes = |k: &mut Kernel, m: usize| {
             let mut d = doc.clone();
             d.marker = m;
-            k.try_regen(&d, base_marker.map(|b| b.min(m))).is_err()
+            k.try_regen(&d, Want { base_marker: base_marker.map(|b| b.min(m)), ..Default::default() }).is_err()
         };
         if !crashes(self, end) {
             // Only the base model crashed; search over it instead.
@@ -494,5 +646,128 @@ impl Kernel {
                 Err("the geometry kernel crashed while exporting".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ball with a bore, its field cells `cell` mm.
+    fn scene(radius: f64, cell: f64) -> String {
+        format!(
+            r#"(name: "B", marker: 1, features: [(name: "Bore", kind: Extrude(
+                sketch: Circle(plane: XY, offset: -50, center: (0, 0), radius: 3), distance: 100, symmetric: false, operation: NewBody))],
+            scene: Some((cell: {cell}, root: Cut(from: Field(shape: Sphere(center: (0, 0, 0), radius: {radius})), tools: [Body("Bore")]))))"#
+        )
+    }
+
+    fn regen(worker: &mut Worker, doc: &str, quick: bool, id: u64) -> (Option<MeshBody>, bool, bool) {
+        match worker.regen(doc, Want { base_marker: None, quick, id }) {
+            Reply::Regen { scene, coarse, stopped, errors, .. } => {
+                assert!(errors.is_empty(), "{errors:?}");
+                (scene, coarse, stopped)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_quick_look_is_coarse_and_a_fine_scene_is_kept() {
+        let mut worker = Worker::new(Default::default());
+        let triangles = |s: &Option<MeshBody>| s.as_ref().unwrap().mesh.triangle_count();
+        let (quick, coarse, _) = regen(&mut worker, &scene(20.0, 0.5), true, 1);
+        assert!(coarse);
+        let (fine, coarse, _) = regen(&mut worker, &scene(20.0, 0.5), false, 2);
+        assert!(!coarse && triangles(&fine) > 4 * triangles(&quick), "{} vs {}", triangles(&fine), triangles(&quick));
+        // Back at a design whose fine scene is still there, that's shown at once.
+        let (again, coarse, _) = regen(&mut worker, &scene(20.0, 0.5), true, 3);
+        assert!(!coarse && triangles(&again) == triangles(&fine));
+        // The quick one is the same shape to within its cells.
+        let volume = |s: &Option<MeshBody>| s.as_ref().unwrap().mesh.volume;
+        assert!((volume(&quick) / volume(&fine) - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn a_quick_look_does_not_tear_a_thin_wall() {
+        // A 1.6 mm wall no shell says is one: a ball less a smaller ball.
+        let doc = |r: f64| {
+            let hollow = format!("Cut(from: Field(shape: Sphere(center: (0, 0, 0), radius: {r})), tools: [Field(shape: Sphere(center: (0, 0, 0), radius: {}))])", r - 1.6);
+            scene(r, 0.4).replace(&format!("Field(shape: Sphere(center: (0, 0, 0), radius: {r}))"), &hollow)
+        };
+        let mut worker = Worker::new(Default::default());
+        regen(&mut worker, &doc(20.0), false, 1);
+        let whole = worker.topology;
+        worker.coarser = 8.0;
+        let (quick, coarse, _) = regen(&mut worker, &doc(21.0), true, 2);
+        assert!(coarse && worker.topology == whole && worker.roomiest < 8.0);
+        let wall = 4.0 / 3.0 * std::f64::consts::PI * (21f64.powi(3) - 19.4f64.powi(3));
+        let volume = quick.unwrap().mesh.volume;
+        assert!((volume / wall - 1.0).abs() < 0.06, "{volume} vs {wall}");
+    }
+
+    #[test]
+    fn a_stale_regeneration_is_dropped_while_it_runs() {
+        let stopped = Arc::new(AtomicU64::new(0));
+        let theirs = stopped.clone();
+        // Cells fine enough that it would run for many seconds.
+        let (send, started) = mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let mut worker = Worker::new(theirs);
+            regen(&mut worker, &scene(20.0, 2.0), false, 6);
+            send.send(()).unwrap();
+            let t = Instant::now();
+            let (shown, _, stopped) = regen(&mut worker, &scene(60.0, 0.05), false, 7);
+            assert!(stopped && shown.is_none());
+            let took = t.elapsed();
+            // The next one isn't affected.
+            let (next, _, stopped) = regen(&mut worker, &scene(20.0, 1.0), true, 8);
+            assert!(next.is_some() && !stopped);
+            took
+        });
+        started.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        stopped.fetch_max(7, Ordering::Relaxed);
+        let took = job.join().unwrap();
+        assert!(took < Duration::from_secs(3), "took {took:?} to stop");
+    }
+
+    #[test]
+    fn quick_cells_follow_the_time_they_take() {
+        assert_eq!(next_coarser(3.0, 60.0), 3.0, "near enough is left alone");
+        assert_eq!(next_coarser(3.0, 280.0), 6.0);
+        assert_eq!(next_coarser(3.0, 5000.0), 8.0);
+        assert_eq!(next_coarser(6.0, 7.0), 2.0);
+    }
+
+    /// What dragging a knob feels like: `KNOB=wrist SCENE=... cargo test
+    /// --release -p fission-app drag_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn drag_timing() {
+        let file = std::env::var("SCENE").unwrap_or(format!("{}/../../docs/examples/claybox-gauntlet.fission", env!("CARGO_MANIFEST_DIR")));
+        let name = std::env::var("KNOB").unwrap_or("wrist".into());
+        let mut doc = Document::from_ron(&std::fs::read_to_string(file).unwrap()).unwrap();
+        doc.apply_expressions();
+        let knob = doc.knob(&name).unwrap();
+        let mut worker = Worker::new(Default::default());
+        let mut run = |quick: bool| {
+            let mut times = Vec::new();
+            for i in 0..=8 {
+                doc.set_knob(&name, &format!("{}", knob.min + (knob.max - knob.min) * (i as f64 + quick as u8 as f64 / 2.0) / 9.0)).unwrap();
+                let text = doc.to_ron().unwrap();
+                let t = Instant::now();
+                let reply = worker.regen(&text, Want { quick, ..Default::default() });
+                let mut wire = Vec::new();
+                write_frame(&mut wire, &reply).unwrap();
+                let _: Reply = read_frame(&mut wire.as_slice()).unwrap();
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            times.remove(0);
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2], times[times.len() - 1])
+        };
+        let ((fine, fine_worst), (quick, worst)) = (run(false), run(true));
+        println!("{name}: quick look {quick:.0} ms (worst {worst:.0}), fine {fine:.0} ms (worst {fine_worst:.0}), cells x{}", worker.coarser);
     }
 }

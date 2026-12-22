@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use fission_kernel::{BooleanOp, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Profile, Result, Vec3};
 
+use crate::mesh::{Stop, Stopped, Surface};
 use crate::{Edge, Field};
 
 /// A field with how finely to mesh it, and the meshes made of it so far.
@@ -56,18 +57,21 @@ impl FieldSolid {
 
     /// The body's mesh at `tolerance`, made once.
     pub fn mesh(&self, tolerance: f64) -> Rc<Mesh> {
-        self.mesh_with_cell(tolerance).0
-    }
-
-    /// The body's mesh at `tolerance`, and the cell size it was made with.
-    pub fn mesh_with_cell(&self, tolerance: f64) -> (Rc<Mesh>, f64) {
-        let Some(cell) = self.cell_for(tolerance) else { return (Rc::new(Mesh::default()), 0.0) };
+        let Some(cell) = self.cell_for(tolerance) else { return Rc::new(Mesh::default()) };
         if let Some((_, mesh)) = self.0.meshes.borrow().iter().find(|(c, _)| *c == cell) {
-            return (mesh.clone(), cell);
+            return mesh.clone();
         }
         let mesh = Rc::new(crate::mesh::build(&self.0.field, cell));
         self.0.meshes.borrow_mut().push((cell, mesh.clone()));
-        (mesh, cell)
+        mesh
+    }
+
+    /// The body's bare surface, with cells `coarser` times the size (up to `widest`)
+    /// `tolerance` asks for, and the cell size used.
+    pub(crate) fn surface(&self, tolerance: f64, (coarser, widest): (f64, f64), stop: Stop) -> std::result::Result<(Surface, f64), Stopped> {
+        let Some(cell) = self.cell_for(tolerance) else { return Ok((Surface::default(), 0.0)) };
+        let cell = (cell * coarser).min(widest).max(cell);
+        Ok((crate::mesh::surface(&self.0.field, cell, stop)?, cell))
     }
 }
 

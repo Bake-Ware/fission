@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use fission_kernel::{FaceHint, Mesh, Vec3};
 
+use crate::hash::IntMap;
 use crate::Field;
 
 /// Cells along the side of a block that is sampled whole.
@@ -33,10 +34,6 @@ struct Grid {
 impl Grid {
     fn point(&self, at: [usize; 3]) -> Vec3 {
         std::array::from_fn(|k| self.origin[k] + at[k] as f64 * self.cell)
-    }
-
-    fn corner_key(&self, at: [usize; 3]) -> u64 {
-        at[0] as u64 + (self.n[0] as u64 + 1) * (at[1] as u64 + (self.n[1] as u64 + 1) * at[2] as u64)
     }
 }
 
@@ -64,25 +61,84 @@ struct Crossing {
     leaving: bool,
 }
 
-/// Run `f` over `items` on every core, keeping their order.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32);
-    if threads < 2 || items.len() < 64 {
-        return items.iter().map(f).collect();
-    }
-    let chunk = items.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let f = &f;
-        let workers: Vec<_> = items.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(f).collect::<Vec<R>>())).collect();
-        workers.into_iter().flat_map(|w| w.join().expect("mesher thread panicked")).collect()
-    })
+/// Run `f` over `items` on every core, keeping their order, until `stop`.
+fn par_map<T: Sync, R: Send>(items: &[T], stop: Stop, f: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, Stopped> {
+    /// Items a core takes at a time: few enough to share uneven work out.
+    const CHUNK: usize = 32;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32).min(items.len().div_ceil(CHUNK));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done: Vec<(usize, Vec<R>)> = Vec::new();
+        while !stop() {
+            let from = next.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+            if from >= items.len() {
+                break;
+            }
+            done.push((from, items[from..items.len().min(from + CHUNK)].iter().map(&f).collect()));
+        }
+        done
+    };
+    let mut parts = if threads < 2 {
+        work()
+    } else {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().flat_map(|w| w.join().expect("mesher thread panicked")).collect()
+        })
+    };
+    parts.sort_unstable_by_key(|(from, _)| *from);
+    let out: Vec<R> = parts.into_iter().flat_map(|(_, r)| r).collect();
+    // Stopping leaves gaps.
+    if out.len() == items.len() { Ok(out) } else { Err(Stopped) }
 }
+
+/// A surface as shared vertices and triangles, counter-clockwise from outside.
+pub type Surface = (Vec<Vec3>, Vec<[u32; 3]>);
+
+/// Asked now and then while meshing: true to give up (nobody wants the
+/// result any more).
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// Given up, because the caller's [`Stop`] said so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
 
 /// Mesh `field` with cells `cell` mm across.
 pub fn build(field: &Field, cell: f64) -> Mesh {
-    let Some((lo, hi)) = field.bounds() else { return Mesh::default() };
+    let (positions, triangles) = surface(field, cell, &|| false).unwrap_or_default();
+    finish(&positions, &triangles, cell)
+}
+
+/// No vertex or crossing.
+const NONE: u32 = u32::MAX;
+
+/// Per leaf cell or edge, an index; found by the leaf's place in the grid.
+struct Lookup<'a> {
+    leaf_at: &'a IntMap<u64, u32>,
+    leaves_along: [usize; 3],
+}
+
+impl Lookup<'_> {
+    /// The leaf that cell `at` is in, and which of its cells it is.
+    fn find(&self, at: [usize; 3]) -> Option<(usize, usize)> {
+        let leaf = at.map(|a| a / LEAF);
+        let i = *self.leaf_at.get(&leaf_key(leaf, self.leaves_along))?;
+        Some((i as usize, at[0] % LEAF + LEAF * (at[1] % LEAF + LEAF * (at[2] % LEAF))))
+    }
+}
+
+fn leaf_key(leaf: [usize; 3], along: [usize; 3]) -> u64 {
+    // One more than there are, for look-ups just past the grid.
+    leaf[0] as u64 + (along[0] as u64 + 1) * (leaf[1] as u64 + (along[1] as u64 + 1) * leaf[2] as u64)
+}
+
+const CELLS: usize = LEAF * LEAF * LEAF;
+
+/// `field`'s surface, with cells `cell` mm across.
+pub fn surface(field: &Field, cell: f64, stop: Stop) -> Result<Surface, Stopped> {
+    let Some((lo, hi)) = field.bounds() else { return Ok(Surface::default()) };
     if !(cell > 0.0) || (0..3).any(|k| !(hi[k] - lo[k]).is_finite()) {
-        return Mesh::default();
+        return Ok(Surface::default());
     }
     // Two cells of margin, on a grid that doesn't move when the box does, set
     // off from round numbers so faces at round dimensions fall between corners.
@@ -97,18 +153,27 @@ pub fn build(field: &Field, cell: f64) -> Mesh {
     let root = leaves_along.iter().max().unwrap().next_power_of_two();
     descend(field, &grid, [0; 3], root, &mut blocks);
 
-    let leaves: Vec<Leaf> = par_map(&blocks, |&at| sample(field, &grid, at)).into_iter().flatten().collect();
-    let crossings: Vec<Crossing> = par_map(&leaves, |leaf| leaf_crossings(field, &grid, leaf)).into_iter().flatten().collect();
-    let crossing_at: HashMap<u64, u32> =
-        crossings.iter().enumerate().map(|(i, c)| (grid.corner_key(c.at) * 3 + c.axis as u64, i as u32)).collect();
+    let leaves: Vec<Leaf> = par_map(&blocks, stop, |&at| sample(field, &grid, at))?.into_iter().flatten().collect();
+    let found: Vec<Vec<Crossing>> = par_map(&leaves, stop, |leaf| leaf_crossings(field, &grid, leaf))?;
+
+    let leaf_at: IntMap<u64, u32> = leaves.iter().enumerate().map(|(i, leaf)| (leaf_key(leaf.at.map(|a| a / LEAF), leaves_along), i as u32)).collect();
+    let lookup = Lookup { leaf_at: &leaf_at, leaves_along };
+    // Each leaf's crossings, by the cell and axis they start at.
+    let mut crossing_at = vec![[NONE; CELLS * 3]; leaves.len()];
+    let mut crossings: Vec<Crossing> = Vec::with_capacity(found.iter().map(Vec::len).sum());
+    for (slots, found) in crossing_at.iter_mut().zip(found) {
+        for c in found {
+            let [x, y, z] = c.at.map(|a| a % LEAF);
+            slots[(x + LEAF * (y + LEAF * z)) * 3 + c.axis] = crossings.len() as u32;
+            crossings.push(c);
+        }
+    }
 
     // One vertex per cell the surface passes through.
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut sharp: Vec<bool> = Vec::new();
-    let mut vertex_at: HashMap<u64, u32> = HashMap::new();
-    let mut hits = Vec::with_capacity(12);
-    for leaf in &leaves {
-        for local in cells() {
+    let found: Vec<Vec<(usize, Vec3, bool)>> = par_map(&leaves, stop, |leaf| {
+        let mut out = Vec::new();
+        let mut hits = Vec::with_capacity(12);
+        for (index, local) in cells().enumerate() {
             let at: [usize; 3] = std::array::from_fn(|k| leaf.at[k] + local[k]);
             if (0..3).any(|k| at[k] >= n[k]) {
                 continue;
@@ -124,9 +189,10 @@ pub fn build(field: &Field, cell: f64) -> Mesh {
                     far[axis] += 1;
                     if (leaf.value(corner) < 0.0) != (leaf.value(far) < 0.0) {
                         let global: [usize; 3] = std::array::from_fn(|k| leaf.at[k] + corner[k]);
-                        if let Some(&i) = crossing_at.get(&(grid.corner_key(global) * 3 + axis as u64)) {
-                            let c = &crossings[i as usize];
-                            hits.push((c.point, c.normal));
+                        if let Some((l, c)) = lookup.find(global) {
+                            if let Some(c) = crossings.get(crossing_at[l][c * 3 + axis] as usize) {
+                                hits.push((c.point, c.normal));
+                            }
                         }
                     }
                 }
@@ -140,9 +206,18 @@ pub fn build(field: &Field, cell: f64) -> Mesh {
             let lo = grid.point(at).map(|x| x - cell);
             let hi = lo.map(|x| x + 3.0 * cell);
             let (p, rank) = solve_vertex(&hits, lo, hi);
-            vertex_at.insert(grid.corner_key(at), positions.len() as u32);
+            out.push((index, p, rank >= 2));
+        }
+        out
+    })?;
+    let mut positions: Vec<Vec3> = Vec::with_capacity(found.iter().map(Vec::len).sum());
+    let mut sharp: Vec<bool> = Vec::with_capacity(positions.capacity());
+    let mut vertex_at = vec![[NONE; CELLS]; leaves.len()];
+    for (slots, found) in vertex_at.iter_mut().zip(found) {
+        for (index, p, s) in found {
+            slots[index] = positions.len() as u32;
             positions.push(p);
-            sharp.push(rank >= 2);
+            sharp.push(s);
         }
     }
 
@@ -160,10 +235,8 @@ pub fn build(field: &Field, cell: f64) -> Mesh {
             let mut cell_at = c.at;
             cell_at[u] -= du;
             cell_at[v] -= dv;
-            match vertex_at.get(&grid.corner_key(cell_at)) {
-                Some(&i) => quad[slot] = i,
-                None => whole = false,
-            }
+            quad[slot] = lookup.find(cell_at).map_or(NONE, |(l, i)| vertex_at[l][i]);
+            whole &= quad[slot] != NONE;
         }
         if !whole {
             continue;
@@ -186,34 +259,47 @@ pub fn build(field: &Field, cell: f64) -> Mesh {
             }
         }
     }
-    let (positions, triangles) = weld(positions, triangles, 0.02 * cell);
-    finish(&positions, &triangles, cell)
+    if stop() {
+        return Err(Stopped);
+    }
+    Ok(weld(positions, triangles, 0.02 * cell, cell))
 }
 
 /// Merge vertices within `reach` of each other (several cells' vertices can
 /// meet at a corner or along a sharp edge), and drop what that flattens:
 /// triangles with two corners now the same, and pairs of triangles left back
-/// to back on the same three corners.
-fn weld(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, reach: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
-    // Earlier vertices by the reach-sized box they are in; a near one can be
-    // in any box next door.
-    let mut boxes: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(positions.len());
+/// to back on the same three corners. Vertices lie about `apart` apart.
+fn weld(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, reach: f64, apart: f64) -> Surface {
+    // Earlier vertices by the box they are in, chained; a near one is next
+    // door only for a vertex within reach of its box's side.
+    let mut boxes: IntMap<[i64; 3], u32> = IntMap::with_capacity_and_hasher(positions.len(), Default::default());
+    let mut next = vec![NONE; positions.len()];
     let merged: Vec<u32> = (0..positions.len() as u32)
         .map(|i| {
             let p = positions[i as usize];
-            let home = p.map(|x| (x / reach).floor() as i64);
-            for near in 0..27 {
-                let spot = [home[0] + near % 3 - 1, home[1] + near / 3 % 3 - 1, home[2] + near / 9 - 1];
-                let twin = boxes.get(&spot).and_then(|there| there.iter().copied().find(|&j| dist2(positions[j as usize], p) < reach * reach));
-                if let Some(j) = twin {
-                    return j;
+            let low = p.map(|x| ((x - reach) / apart).floor() as i64);
+            let high = p.map(|x| ((x + reach) / apart).floor() as i64);
+            for x in low[0]..=high[0] {
+                for y in low[1]..=high[1] {
+                    for z in low[2]..=high[2] {
+                        let mut j = boxes.get(&[x, y, z]).copied().unwrap_or(NONE);
+                        while j != NONE {
+                            if dist2(positions[j as usize], p) < reach * reach {
+                                return j;
+                            }
+                            j = next[j as usize];
+                        }
+                    }
                 }
             }
-            boxes.entry(home).or_default().push(i);
+            let first = boxes.entry(p.map(|x| (x / apart).floor() as i64)).or_insert(NONE);
+            next[i as usize] = *first;
+            *first = i;
             i
         })
         .collect();
-    let mut seen: HashMap<[u32; 3], Vec<(usize, bool)>> = HashMap::with_capacity(triangles.len());
+    // The triangle last kept on three corners, and which way it faces.
+    let mut seen: IntMap<[u32; 3], (u32, bool)> = IntMap::with_capacity_and_hasher(triangles.len(), Default::default());
     let mut kept: Vec<Option<[u32; 3]>> = Vec::with_capacity(triangles.len());
     for t in triangles {
         let t = t.map(|v| merged[v as usize]);
@@ -225,19 +311,18 @@ fn weld(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, reach: f64) -> (Vec<Vec3
         let turned = [t[low], t[(low + 1) % 3], t[(low + 2) % 3]];
         let forward = turned[1] < turned[2];
         let key = if forward { turned } else { [turned[0], turned[2], turned[1]] };
-        let twins = seen.entry(key).or_default();
-        match twins.iter().position(|&(_, way)| way != forward) {
+        match seen.get(&key) {
             // Back to back with an earlier one: both go.
-            Some(at) => {
-                let (other, _) = twins.swap_remove(at);
-                kept[other] = None;
-            }
-            None if twins.is_empty() => {
-                twins.push((kept.len(), forward));
-                kept.push(Some(t));
+            Some(&(other, way)) if way != forward => {
+                seen.remove(&key);
+                kept[other as usize] = None;
             }
             // A second copy facing the same way.
-            None => {}
+            Some(_) => {}
+            None => {
+                seen.insert(key, (kept.len() as u32, forward));
+                kept.push(Some(t));
+            }
         }
     }
     (positions, kept.into_iter().flatten().collect())
@@ -408,6 +493,10 @@ fn eigen_sym3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 struct Groups(Vec<u32>);
 
 impl Groups {
+    fn of(n: usize) -> Groups {
+        Groups((0..n as u32).collect())
+    }
+
     fn find(&mut self, mut i: u32) -> u32 {
         while self.0[i as usize] != i {
             self.0[i as usize] = self.0[self.0[i as usize] as usize];
@@ -424,8 +513,61 @@ impl Groups {
     }
 }
 
+/// An edge of a triangle mesh, from the lower vertex `a` to `b`.
+struct MeshEdge {
+    a: u32,
+    b: u32,
+    /// The first two triangles on it, each with which of its sides this is.
+    sides: [(u32, u8); 2],
+    /// How many triangles are on it: two, unless the mesh is open or pinched.
+    count: u32,
+}
+
+/// Every edge once, in order of its vertices, and each triangle's three.
+fn mesh_edges(vertices: usize, triangles: &[[u32; 3]]) -> (Vec<MeshEdge>, Vec<[u32; 3]>) {
+    // Triangle sides sorted by lower vertex, by counting.
+    let low = |t: &[u32; 3], i: usize| t[i].min(t[(i + 1) % 3]) as usize;
+    let mut start = vec![0u32; vertices + 1];
+    for t in triangles {
+        for i in 0..3 {
+            start[low(t, i) + 1] += 1;
+        }
+    }
+    for v in 0..vertices {
+        start[v + 1] += start[v];
+    }
+    let mut fill = start.clone();
+    let mut sides = vec![(0u32, 0u32, 0u8); triangles.len() * 3];
+    for (ti, t) in triangles.iter().enumerate() {
+        for i in 0..3 {
+            let at = &mut fill[low(t, i)];
+            sides[*at as usize] = (t[i].max(t[(i + 1) % 3]), ti as u32, i as u8);
+            *at += 1;
+        }
+    }
+    let mut edges: Vec<MeshEdge> = Vec::with_capacity(triangles.len() * 3 / 2 + 1);
+    let mut of = vec![[0u32; 3]; triangles.len()];
+    for a in 0..vertices {
+        let here = &mut sides[start[a] as usize..start[a + 1] as usize];
+        here.sort_unstable();
+        for &(b, t, i) in here.iter() {
+            match edges.last_mut() {
+                Some(e) if e.a == a as u32 && e.b == b => {
+                    if e.count == 1 {
+                        e.sides[1] = (t, i);
+                    }
+                    e.count += 1;
+                }
+                _ => edges.push(MeshEdge { a: a as u32, b, sides: [(t, i); 2], count: 1 }),
+            }
+            of[t as usize][i as usize] = edges.len() as u32 - 1;
+        }
+    }
+    (edges, of)
+}
+
 /// Turn shared-vertex triangles into a display mesh: split into faces where
-/// the surface creases, with smooth normals inside each face, the creases as
+/// the surface creases, with smooth normals between creases, the creases as
 /// edges, and each face's area, middle and the body's volume.
 pub(crate) fn finish(positions: &[Vec3], triangles: &[[u32; 3]], cell: f64) -> Mesh {
     let corner = |t: &[u32; 3], i: usize| positions[t[i] as usize];
@@ -440,101 +582,91 @@ pub(crate) fn finish(positions: &[Vec3], triangles: &[[u32; 3]], cell: f64) -> M
         .collect();
     let length = |v: Vec3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     let cos_crease = CREASE_DEGREES.to_radians().cos();
+    let (edges, edges_of) = mesh_edges(positions.len(), triangles);
 
-    // Triangles sharing an edge without a crease are one face.
-    let mut by_edge: HashMap<(u32, u32), Vec<u32>> = HashMap::with_capacity(triangles.len() * 3 / 2);
-    for (ti, t) in triangles.iter().enumerate() {
-        for i in 0..3 {
-            let (a, b) = (t[i], t[(i + 1) % 3]);
-            by_edge.entry((a.min(b), a.max(b))).or_default().push(ti as u32);
-        }
-    }
-    // Vertices from several cells can land along one sharp edge, leaving
-    // triangles squashed flat on it. A sliver's own normal means nothing, so
-    // it neither joins nor splits faces: it goes with whichever face is
-    // across its longest side.
+    // Vertices from several cells can land along one sharp edge, and a mesh
+    // boolean cuts flat faces into long thin triangles: slivers, whose own
+    // normals mean nothing. Each is judged as if it were part of whichever
+    // face is across its longest side.
     let sides = |t: &[u32; 3]| -> [f64; 3] { std::array::from_fn(|i| dist2(corner(t, i), corner(t, (i + 1) % 3)).sqrt()) };
-    let sliver: Vec<bool> = triangles
-        .iter()
-        .zip(&weights)
-        .map(|(t, w)| {
-            let longest = sides(t).into_iter().fold(0.0, f64::max);
-            longest == 0.0 || length(*w) / longest < 0.05 * cell
-        })
-        .collect();
-    let mut groups = Groups((0..triangles.len() as u32).collect());
-    let smooth = |a: u32, b: u32| {
-        let (wa, wb) = (weights[a as usize], weights[b as usize]);
-        (wa[0] * wb[0] + wa[1] * wb[1] + wa[2] * wb[2]) / (length(wa) * length(wb)) >= cos_crease
-    };
-    for sharing in by_edge.values() {
-        if let [a, b] = sharing[..] {
-            if !sliver[a as usize] && !sliver[b as usize] && smooth(a, b) {
-                groups.join(a, b);
-            }
+    let mut like: Vec<u32> = (0..triangles.len() as u32).collect();
+    let mut waiting: Vec<u32> = Vec::new();
+    for (ti, (t, w)) in triangles.iter().zip(&weights).enumerate() {
+        let longest = sides(t).into_iter().fold(0.0, f64::max);
+        if longest == 0.0 || length(*w) / longest < 0.05 * cell {
+            like[ti] = NONE;
+            waiting.push(ti as u32);
         }
     }
     // Slivers can sit in a row; keep handing them over until all have a face.
-    let mut waiting: Vec<u32> = (0..triangles.len() as u32).filter(|&t| sliver[t as usize]).collect();
-    let mut placed = vec![false; triangles.len()];
     loop {
         let mut still = Vec::new();
         let mut moved = Vec::new();
         for &ti in &waiting {
-            let t = &triangles[ti as usize];
-            let lengths = sides(t);
+            let lengths = sides(&triangles[ti as usize]);
             let mut order = [0, 1, 2];
             order.sort_by(|&a, &b| lengths[b].total_cmp(&lengths[a]));
             let across = order.iter().find_map(|&i| {
-                let (a, b) = (t[i], t[(i + 1) % 3]);
-                by_edge[&(a.min(b), a.max(b))].iter().copied().find(|&other| other != ti && (!sliver[other as usize] || placed[other as usize]))
+                let e = &edges[edges_of[ti as usize][i] as usize];
+                e.sides.iter().map(|s| like[s.0 as usize]).find(|&l| l != NONE)
             });
             match across {
-                Some(other) => moved.push((ti, other)),
+                Some(face) => moved.push((ti, face)),
                 None => still.push(ti),
             }
         }
         if moved.is_empty() {
+            still.iter().for_each(|&ti| like[ti as usize] = ti);
             break;
         }
-        for (ti, other) in moved {
-            groups.join(ti, other);
-            placed[ti as usize] = true;
+        for (ti, face) in moved {
+            like[ti as usize] = face;
         }
         waiting = still;
+    }
+
+    // Triangles sharing an edge without a crease are one face.
+    let smooth = |a: u32, b: u32| {
+        let (a, b) = (like[a as usize], like[b as usize]);
+        let (wa, wb) = (weights[a as usize], weights[b as usize]);
+        a == b || wa[0] * wb[0] + wa[1] * wb[1] + wa[2] * wb[2] >= cos_crease * (length(wa) * length(wb))
+    };
+    let mut hard: Vec<bool> = edges.iter().map(|e| e.count != 2 || !smooth(e.sides[0].0, e.sides[1].0)).collect();
+    let mut groups = Groups::of(triangles.len());
+    for (e, _) in edges.iter().zip(&hard).filter(|(_, &hard)| !hard) {
+        groups.join(e.sides[0].0, e.sides[1].0);
     }
     // A few triangles at a corner or along a rim can still stand alone
     // between faces. A patch smaller than a couple of cells isn't a face:
     // it joins the neighbour it shares the most boundary with.
     for _ in 0..2 {
-        let mut area: HashMap<u32, f64> = HashMap::new();
+        let mut area: IntMap<u32, f64> = IntMap::default();
         for ti in 0..triangles.len() as u32 {
             *area.entry(groups.find(ti)).or_default() += length(weights[ti as usize]) / 2.0;
         }
-        let specks: Vec<u32> = area.iter().filter(|(_, &a)| a < 2.0 * cell * cell).map(|(&g, _)| g).collect();
-        if specks.is_empty() {
+        if area.values().all(|&a| a >= 2.0 * cell * cell) {
             break;
         }
-        let mut shared: HashMap<(u32, u32), f64> = HashMap::new();
-        for (&(a, b), sharing) in &by_edge {
-            if let [s, t] = sharing[..] {
-                let (gs, gt) = (groups.find(s), groups.find(t));
-                if gs != gt {
-                    let len = dist2(positions[a as usize], positions[b as usize]).sqrt();
-                    *shared.entry((gs, gt)).or_default() += len;
-                    *shared.entry((gt, gs)).or_default() += len;
+        let speck = |g: u32| area[&g] < 2.0 * cell * cell;
+        let mut shared: IntMap<(u32, u32), f64> = IntMap::default();
+        for e in edges.iter().zip(&hard).filter(|(e, &hard)| hard && e.count == 2).map(|(e, _)| e) {
+            let (gs, gt) = (groups.find(e.sides[0].0), groups.find(e.sides[1].0));
+            if gs != gt {
+                let len = dist2(positions[e.a as usize], positions[e.b as usize]).sqrt();
+                for (from, to) in [(gs, gt), (gt, gs)] {
+                    if speck(from) {
+                        *shared.entry((from, to)).or_default() += len;
+                    }
                 }
             }
         }
-        let mut merges: Vec<(u32, u32)> = specks
-            .iter()
-            .filter_map(|&g| {
-                // The most boundary; ties go to the bigger face, then the lower number.
-                let key = |other: u32, len: f64| (len, area[&other], std::cmp::Reverse(other));
-                let best = shared.iter().filter(|((from, _), _)| *from == g).map(|((_, to), &len)| key(*to, len)).max_by(|a, b| a.partial_cmp(b).unwrap())?;
-                Some((g, best.2 .0))
-            })
-            .collect();
+        // The most boundary; ties go to the bigger face, then the lower number.
+        let mut best: IntMap<u32, (f64, f64, std::cmp::Reverse<u32>)> = IntMap::default();
+        for (&(from, to), &len) in &shared {
+            let key = (len, area[&to], std::cmp::Reverse(to));
+            best.entry(from).and_modify(|b| if key > *b { *b = key }).or_insert(key);
+        }
+        let mut merges: Vec<(u32, u32)> = best.into_iter().map(|(g, b)| (g, b.2 .0)).collect();
         merges.sort_unstable();
         for (g, into) in merges {
             groups.join(g, into);
@@ -542,32 +674,60 @@ pub(crate) fn finish(positions: &[Vec3], triangles: &[[u32; 3]], cell: f64) -> M
     }
 
     // Number the faces in triangle order.
-    let mut face_of_root: HashMap<u32, u32> = HashMap::new();
+    let mut face_of_root: IntMap<u32, u32> = IntMap::default();
     let face_ids: Vec<u32> = (0..triangles.len() as u32)
         .map(|t| {
-            let root = groups.find(t);
             let next = face_of_root.len() as u32;
-            *face_of_root.entry(root).or_insert(next)
+            *face_of_root.entry(groups.find(t)).or_insert(next)
         })
         .collect();
     let faces = face_of_root.len();
 
-    // A vertex is repeated per face it's on, so shading breaks at creases.
+    // An edge that fades out leaves the same face on both sides of it. It
+    // counts as far as it goes, if that's further than a few cells: shorter
+    // ones are where the cells are too coarse for a curve.
+    let mut fading = Groups::of(positions.len());
+    let inside = |e: &MeshEdge| e.count == 2 && face_ids[e.sides[0].0 as usize] == face_ids[e.sides[1].0 as usize];
+    for (e, _) in edges.iter().zip(&hard).filter(|(e, &hard)| hard && inside(e)) {
+        fading.join(e.a, e.b);
+    }
+    let mut run: IntMap<u32, f64> = IntMap::default();
+    for (e, _) in edges.iter().zip(&hard).filter(|(e, &hard)| hard && inside(e)) {
+        *run.entry(fading.find(e.a)).or_default() += dist2(positions[e.a as usize], positions[e.b as usize]).sqrt();
+    }
+    for (e, hard) in edges.iter().zip(&mut hard) {
+        if *hard && inside(e) && run[&fading.find(e.a)] < 8.0 * cell {
+            *hard = false;
+        }
+    }
+
+    // A vertex is repeated for each side of a crease through it, so shading
+    // breaks there.
+    let mut corners = Groups::of(triangles.len() * 3);
+    for (e, _) in edges.iter().zip(&hard).filter(|(_, &hard)| !hard) {
+        let [(s, i), (t, j)] = e.sides.map(|(t, i)| (t * 3, i as u32));
+        // The two run the edge opposite ways.
+        let turn = (triangles[(s / 3) as usize][i as usize] == triangles[(t / 3) as usize][j as usize]) as u32;
+        corners.join(s + i, t + (j + 1 - turn) % 3);
+        corners.join(s + (i + 1) % 3, t + (j + turn) % 3);
+    }
     let mut mesh = Mesh::default();
-    let mut slot: HashMap<(u32, u32), u32> = HashMap::with_capacity(positions.len());
+    let mut slot = vec![NONE; triangles.len() * 3];
     let mut normal_sums: Vec<Vec3> = Vec::with_capacity(positions.len());
+    mesh.positions.reserve(positions.len());
+    mesh.indices.reserve(triangles.len() * 3);
     for (ti, t) in triangles.iter().enumerate() {
-        for &v in t {
-            let next = mesh.positions.len() as u32;
-            let index = *slot.entry((v, face_ids[ti])).or_insert_with(|| {
+        for (i, &v) in t.iter().enumerate() {
+            let slot = &mut slot[corners.find((ti * 3 + i) as u32) as usize];
+            if *slot == NONE {
+                *slot = mesh.positions.len() as u32;
                 mesh.positions.push(positions[v as usize].map(|x| x as f32));
                 normal_sums.push([0.0; 3]);
-                next
-            });
-            for k in 0..3 {
-                normal_sums[index as usize][k] += weights[ti][k];
             }
-            mesh.indices.push(index);
+            for k in 0..3 {
+                normal_sums[*slot as usize][k] += weights[ti][k];
+            }
+            mesh.indices.push(*slot);
         }
     }
     mesh.normals = normal_sums
@@ -608,15 +768,12 @@ pub(crate) fn finish(positions: &[Vec3], triangles: &[[u32; 3]], cell: f64) -> M
     mesh.volume = volume;
     mesh.face_ids = face_ids;
 
-    // Creases, chained into polylines between each pair of faces.
+    // Creases, chained into polylines between each pair of faces (or within
+    // one, where they fade out).
     let mut between: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
-    let mut edge_keys: Vec<(&(u32, u32), &Vec<u32>)> = by_edge.iter().filter(|(_, sharing)| sharing.len() == 2).collect();
-    edge_keys.sort_unstable_by_key(|(key, _)| **key);
-    for (&(a, b), sharing) in edge_keys {
-        let (fa, fb) = (mesh.face_ids[sharing[0] as usize], mesh.face_ids[sharing[1] as usize]);
-        if fa != fb {
-            between.entry((fa.min(fb), fa.max(fb))).or_default().push((a, b));
-        }
+    for (e, _) in edges.iter().zip(&hard).filter(|(e, &hard)| hard && e.count == 2) {
+        let (fa, fb) = (mesh.face_ids[e.sides[0].0 as usize], mesh.face_ids[e.sides[1].0 as usize]);
+        between.entry((fa.min(fb), fa.max(fb))).or_default().push((e.a, e.b));
     }
     let mut pairs: Vec<_> = between.into_iter().collect();
     pairs.sort_unstable_by_key(|(key, _)| *key);
@@ -800,5 +957,57 @@ mod tests {
         // The top of the post and the plate's far corners didn't move.
         let (lo, hi) = extent(&blended);
         assert!((hi[2] - 25.0).abs() < 1e-4 && lo[0].abs() < 1e-4 && (hi[0] - 40.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_crease_that_fades_into_a_blend_stays_sharp_where_it_is_one() {
+        // A block half sunk in a rod, blended: the block's top edges run on
+        // until the blend rounds them off, so its top and sides are one face.
+        let rod = Field::capsule([-40.0, 0.0, 0.0], [40.0, 0.0, 0.0], 12.0, 12.0);
+        let block = Field::cuboid([0.0, 0.0, 8.0], [30.0, 19.0, 12.0], 0.0);
+        let mesh = build(&Field::boolean(&rod, &block, BooleanOp::Union, Edge::Round(4.0)), 0.7);
+        assert_closed(&mesh);
+        // Nowhere does a vertex average the top's normal with a side's.
+        for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
+            if (p[2] - 14.0).abs() < 1e-3 && p[0].abs() < 14.0 {
+                let best = n[2].max(n[1].abs());
+                assert!(best > 0.99, "a smeared normal {n:?} at {p:?}");
+            }
+        }
+        // And its long top edges are drawn.
+        let drawn = |y: f32| mesh.edges.iter().flatten().filter(|p| (p[1] - y).abs() < 1e-3 && (p[2] - 14.0).abs() < 1e-3).count();
+        assert!(drawn(9.5) > 10 && drawn(-9.5) > 10);
+    }
+
+    #[test]
+    fn a_flat_face_cut_into_slivers_is_one_face() {
+        // A box whose top was split by a sliver far thinner than the cells,
+        // as a mesh boolean leaves flat walls.
+        let (l, h, y) = (20.0, 5.0, 0.004);
+        let p = vec![
+            [0.0, 0.0, 0.0], [l, 0.0, 0.0], [l, 10.0, 0.0], [0.0, 10.0, 0.0],
+            [0.0, 0.0, h], [l, 0.0, h], [l, 10.0, h], [0.0, 10.0, h],
+            [0.0, 5.0, h], [l, 5.0 + y, h], [l, 5.0, h],
+        ];
+        let t = vec![
+            [0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+            // x = l and x = 0, with the top's extra corners on their rims.
+            [1, 2, 10], [1, 10, 5], [2, 9, 10], [2, 6, 9], [3, 0, 8], [0, 4, 8], [3, 8, 7],
+            // The top: two halves and the sliver between.
+            [4, 5, 10], [4, 10, 8], [8, 10, 9], [8, 9, 6], [8, 6, 7],
+        ];
+        let mesh = finish(&p, &t, 0.5);
+        assert_closed(&mesh);
+        assert_eq!((mesh.face_hints.len(), mesh.edges.len()), (6, 12));
+    }
+
+    #[test]
+    fn meshing_stops_when_told() {
+        let ball = Field::sphere([0.0; 3], 10.0);
+        assert_eq!(surface(&ball, 0.5, &|| true), Err(Stopped));
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let later = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 20;
+        assert_eq!(surface(&ball, 0.5, &later), Err(Stopped));
+        assert!(surface(&ball, 0.5, &|| false).is_ok());
     }
 }

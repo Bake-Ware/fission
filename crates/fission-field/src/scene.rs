@@ -9,10 +9,11 @@
 //! tessellation cuts, joins or trims it exactly, so holes keep the B-rep's
 //! precision whatever the field's cell size.
 
-use fission_kernel::{BooleanOp, Kernel, KernelError, Mesh, Result, SceneReport, Tree};
+use fission_kernel::{BooleanOp, Kernel, KernelError, Mesh, Meshing, Result, SceneReport, Tree};
 
 use crate::fields::{finer, FieldSolid, Fields};
 use crate::hybrid::{Hybrid, Solid};
+use crate::mesh::Stopped;
 use crate::meshbool::{edge_problems, welded, MeshSolid};
 use crate::{Edge, Field};
 
@@ -24,8 +25,9 @@ enum Part {
 
 struct Scene<'a, K: Kernel> {
     kernel: &'a Hybrid<K>,
-    tolerance: f64,
-    cell: f64,
+    how: Meshing<'a>,
+    /// A quick look's cells stay this small, so walls don't tear open.
+    widest: f64,
     report: SceneReport,
 }
 
@@ -33,17 +35,21 @@ fn failed(reason: String) -> KernelError {
     KernelError::Operation { op: "scene", reason }
 }
 
+impl From<Stopped> for KernelError {
+    fn from(_: Stopped) -> KernelError {
+        KernelError::Stopped
+    }
+}
+
 impl<K: Kernel> Scene<'_, K> {
     fn eval(&mut self, tree: &Tree<Solid<K::Solid>>) -> Result<Part> {
+        let cell = self.how.cell;
         Ok(match tree {
-            Tree::Solid(body) => match &body.brep {
-                Some(brep) => {
-                    let mesh = self.kernel.0.tessellate(brep, self.tolerance)?;
-                    Part::Exact { solid: MeshSolid::new(&mesh).map_err(failed)?, recipe: body.field().cloned() }
-                }
-                None => Part::Field(FieldSolid::new(body.field().expect("a body is B-rep or field").clone(), self.cell)),
+            Tree::Solid(body) => match self.kernel.exact_mesh(body, self.how.tolerance)? {
+                Some(solid) => Part::Exact { solid, recipe: body.field().cloned() },
+                None => Part::Field(FieldSolid::new(body.field().expect("a body is B-rep or field").clone(), cell)),
             },
-            Tree::Shape(shape) => Part::Field(FieldSolid::new(Field::shape(shape).map_err(failed)?, self.cell)),
+            Tree::Shape(shape) => Part::Field(FieldSolid::new(Field::shape(shape).map_err(failed)?, cell)),
             Tree::Shell { node, thickness } => {
                 if !(*thickness > 0.0 && thickness.is_finite()) {
                     return Err(failed("a shell needs a positive thickness".into()));
@@ -56,23 +62,50 @@ impl<K: Kernel> Scene<'_, K> {
                 let mut nodes = nodes.iter();
                 let Some((first, _)) = nodes.next() else { return Err(failed("a join, cut or intersect needs something in it".into())) };
                 let mut acc = self.eval(first)?;
+                // Neighbours with sharp seams can be taken in any order.
+                let mut sharp = Vec::new();
                 for (node, blend) in nodes {
                     if !(*blend >= 0.0 && blend.is_finite()) {
                         return Err(failed("a blend radius can't be negative".into()));
                     }
                     let next = self.eval(node)?;
-                    acc = self.combine(acc, next, *op, *blend)?;
+                    if *blend == 0.0 {
+                        sharp.push(next);
+                        continue;
+                    }
+                    acc = self.combine_sharp(acc, std::mem::take(&mut sharp), *op)?;
+                    let (a, b) = (self.as_field(acc)?, self.as_field(next)?);
+                    acc = Part::Field(Fields.join(&a, &b, *op, Edge::Round(*blend)));
                 }
-                acc
+                self.combine_sharp(acc, sharp, *op)?
             }
         })
     }
 
-    fn combine(&mut self, a: Part, b: Part, op: BooleanOp, blend: f64) -> Result<Part> {
-        if blend > 0.0 {
-            let (a, b) = (self.as_field(a)?, self.as_field(b)?);
-            return Ok(Part::Field(Fields.join(&a, &b, op, Edge::Round(blend))));
+    /// `first` joined to, less, or intersected with each of `parts`. Fields
+    /// go in first, while that needs no meshing. Then the B-rep parts, put
+    /// together before they meet the rest, so the big mesh is cut once.
+    fn combine_sharp(&mut self, first: Part, parts: Vec<Part>, op: BooleanOp) -> Result<Part> {
+        let among = if op == BooleanOp::Intersect { BooleanOp::Intersect } else { BooleanOp::Union };
+        let (fields, exact): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| matches!(p, Part::Field(_)));
+        let mut acc = first;
+        for (group, op) in [(fields, op), (exact, op)] {
+            let mut all: Option<Part> = None;
+            for part in group {
+                all = Some(match all {
+                    Some(sofar) => self.combine(sofar, part, among)?,
+                    None => part,
+                });
+            }
+            if let Some(all) = all {
+                acc = self.combine(acc, all, op)?;
+            }
         }
+        Ok(acc)
+    }
+
+    /// A sharp boolean: between fields if both are, else on meshes.
+    fn combine(&mut self, a: Part, b: Part, op: BooleanOp) -> Result<Part> {
         match (a, b) {
             (Part::Field(a), Part::Field(b)) => Ok(Part::Field(Fields.join(&a, &b, op, Edge::Sharp))),
             (a, b) => {
@@ -81,8 +114,11 @@ impl<K: Kernel> Scene<'_, K> {
                     _ => None,
                 };
                 let (a, b) = (self.as_exact(a)?, self.as_exact(b)?);
+                if (self.how.stop)() {
+                    return Err(KernelError::Stopped);
+                }
                 self.report.mesh_booleans += 1;
-                Ok(Part::Exact { solid: a.boolean(&b, op).map_err(failed)?, recipe })
+                Ok(Part::Exact { solid: a.boolean(&b, op, self.how.careful).map_err(failed)?, recipe })
             }
         }
     }
@@ -98,7 +134,7 @@ impl<K: Kernel> Scene<'_, K> {
     fn as_field(&self, part: Part) -> Result<FieldSolid> {
         Ok(match part {
             Part::Field(f) => f,
-            Part::Exact { recipe: Some(field), .. } => FieldSolid::new(field, self.cell),
+            Part::Exact { recipe: Some(field), .. } => FieldSolid::new(field, self.how.cell),
             Part::Exact { solid, recipe: None } => {
                 let (positions, triangles) = solid.triangles();
                 let mesh = Mesh {
@@ -106,7 +142,7 @@ impl<K: Kernel> Scene<'_, K> {
                     indices: triangles.into_iter().flatten().collect(),
                     ..Default::default()
                 };
-                FieldSolid::new(Field::sampled(&mesh).map_err(failed)?, self.cell)
+                FieldSolid::new(Field::sampled(&mesh).map_err(failed)?, self.how.cell)
             }
         })
     }
@@ -115,21 +151,35 @@ impl<K: Kernel> Scene<'_, K> {
         match part {
             Part::Exact { solid, .. } => Ok(solid),
             Part::Field(f) => {
-                let (mesh, cell) = f.mesh_with_cell(self.tolerance);
+                let ((positions, triangles), cell) = f.surface(self.how.tolerance, (self.how.coarser, self.widest), self.how.stop)?;
                 self.report.fields_meshed += 1;
                 self.report.cell = if self.report.cell > 0.0 { self.report.cell.min(cell) } else { cell };
-                MeshSolid::new(&mesh).map_err(|e| failed(format!("the field's mesh: {e}")))
+                MeshSolid::from_surface(&positions, &triangles).map_err(|e| failed(format!("the field's mesh: {e}")))
             }
         }
     }
 }
 
-/// See [`Kernel::mesh_scene`].
-pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Solid>>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
-    let cell = if cell > 0.0 && cell.is_finite() { cell } else { 0.0 };
-    let mut scene = Scene { kernel, tolerance, cell, report: SceneReport::default() };
+/// The thinnest wall any shell in the scene leaves. While a cell's diagonal
+/// is shorter than that, no cell reaches from one side of the wall to the
+/// other, so it can't come out with holes.
+fn thinnest<S>(tree: &Tree<S>) -> f64 {
+    match tree {
+        Tree::Solid(_) | Tree::Shape(_) => f64::INFINITY,
+        Tree::Combine { nodes, .. } => nodes.iter().map(|(n, _)| thinnest(n)).fold(f64::INFINITY, f64::min),
+        Tree::Shell { node, thickness } => thinnest(node).min(*thickness),
+    }
+}
+
+/// See [`Kernel::mesh_scene_with`].
+pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Solid>>, how: Meshing) -> Result<(Mesh, SceneReport)> {
+    let cell = if how.cell > 0.0 && how.cell.is_finite() { how.cell } else { 0.0 };
+    let mut scene = Scene { kernel, how: Meshing { cell, ..how }, widest: thinnest(tree) / 3f64.sqrt(), report: SceneReport::default() };
     let whole = scene.eval(tree)?;
     let solid = scene.as_exact(whole)?;
+    if (how.stop)() {
+        return Err(KernelError::Stopped);
+    }
     let (positions, triangles) = solid.triangles();
     if triangles.is_empty() {
         return Err(failed("the scene came out empty".into()));
@@ -139,7 +189,7 @@ pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Sol
     report.genus = solid.genus();
     // Creases split faces for display; the mesher's own cell size if one
     // was meshed, else something small next to the tessellation.
-    let crease_cell = if report.cell > 0.0 { report.cell } else { finer(cell, 20.0 * tolerance.max(1e-3)) };
+    let crease_cell = if report.cell > 0.0 { report.cell } else { finer(cell, 20.0 * how.tolerance.max(1e-3)) };
     let mut mesh = crate::mesh::finish(&positions, &triangles, crease_cell);
     mesh.volume = solid.volume();
     // Checked as a file stores it: corners at the same place are one.
@@ -182,6 +232,20 @@ mod tests {
         // A hemispherical cap 2 thick, less the bore through its top.
         let shell = 2.0 / 3.0 * std::f64::consts::PI * (20f64.powi(3) - 18f64.powi(3));
         assert!(mesh.volume < shell && mesh.volume > 0.97 * shell - std::f64::consts::PI * 9.0 * 2.2, "{} vs {shell}", mesh.volume);
+    }
+
+    #[test]
+    fn a_quick_look_at_a_thin_wall_has_no_holes() {
+        let k = Hybrid(Fields);
+        let shell = Tree::Shell { node: Box::new(ball(20.0)), thickness: 1.5 };
+        for coarser in [2.0, 4.0, 8.0] {
+            let how = Meshing { tolerance: 0.1, cell: 0.5, coarser, careful: false, stop: &|| false };
+            let (_, report) = k.mesh_scene_with(&shell, how).unwrap();
+            // Two spheres, one inside the other, and nothing joining them
+            // (Euler counts that as genus -1).
+            assert!(report.closed && report.pieces == 2 && report.genus == -1, "{coarser}: {report:?}");
+            assert!(report.cell > 0.8 && report.cell < 0.87);
+        }
     }
 
     #[test]

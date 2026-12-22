@@ -21,6 +21,7 @@
 
 mod field;
 mod fields;
+mod hash;
 mod hybrid;
 pub mod mesh;
 pub mod meshbool;
