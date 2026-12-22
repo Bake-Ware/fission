@@ -71,7 +71,7 @@ const FEW: usize = 6;
 
 /// The points of a mesh, and the middles of its larger triangles; at most
 /// about `most`.
-fn sample(mesh: &Mesh, most: usize) -> Vec<Vec3> {
+pub(crate) fn sample(mesh: &Mesh, most: usize) -> Vec<Vec3> {
     let corner = |i: u32| mesh.positions[i as usize].map(f64::from);
     let middles = mesh.indices.chunks_exact(3).map(|t| {
         let [a, b, c] = [corner(t[0]), corner(t[1]), corner(t[2])];
@@ -89,7 +89,7 @@ fn sample(mesh: &Mesh, most: usize) -> Vec<Vec3> {
 }
 
 /// `f` at every point, on all cores.
-fn everywhere<T: Send>(points: &[Vec3], f: impl Fn(Vec3) -> T + Sync) -> Vec<T> {
+pub(crate) fn everywhere<T: Send>(points: &[Vec3], f: impl Fn(Vec3) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     let share = points.len().div_ceil(threads).max(1);
     std::thread::scope(|s| {
@@ -100,7 +100,7 @@ fn everywhere<T: Send>(points: &[Vec3], f: impl Fn(Vec3) -> T + Sync) -> Vec<T> 
 
 /// How thick what is under `from` is, straight along `way`: to where that
 /// comes out of the solid again.
-fn thickness(solid: &Field, from: Vec3, way: Vec3, most: f64) -> f64 {
+pub(crate) fn thickness(solid: &Field, from: Vec3, way: Vec3, most: f64) -> f64 {
     const STEP: f64 = 0.02;
     let mut t = STEP;
     while t < most {
@@ -256,7 +256,7 @@ fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, s
 }
 
 /// A triangle's middle and its normal, unless it is a sliver.
-fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
+pub(crate) fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
     let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[t[i] as usize].map(f64::from));
     let (u, v): (Vec3, Vec3) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
     let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
@@ -264,9 +264,8 @@ fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
     (len > 1e-3).then(|| (std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0), n.map(|x| x / len)))
 }
 
-/// The pieces a mesh is in, the largest first: how big each is along the
-/// case's own axes, and where its middle is.
-fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
+/// Which of a mesh's surfaces each corner is on, by one of its corners.
+pub(crate) fn joined(mesh: &Mesh) -> Vec<u32> {
     fn root(of: &mut [u32], mut i: u32) -> u32 {
         while of[i as usize] != i {
             of[i as usize] = of[of[i as usize] as usize];
@@ -282,11 +281,18 @@ fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
             of[a as usize] = b;
         }
     }
+    (0..of.len() as u32).map(|i| root(&mut of, i)).collect()
+}
+
+/// The pieces a mesh is in, the largest first: how big each is along the
+/// case's own axes, and where its middle is.
+fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
+    let of = joined(mesh);
     let back = frame.inverse();
     let mut boxes: std::collections::HashMap<u32, (Vec3, Vec3)> = Default::default();
     for (i, p) in mesh.positions.iter().enumerate() {
         let p = back.apply(p.map(f64::from));
-        let (lo, hi) = boxes.entry(root(&mut of, i as u32)).or_insert((p, p));
+        let (lo, hi) = boxes.entry(of[i]).or_insert((p, p));
         for k in 0..3 {
             (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
         }

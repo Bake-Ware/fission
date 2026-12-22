@@ -232,7 +232,7 @@ fn menu_bar(app: &mut FissionApp, ui: &mut egui::Ui) {
                 app.save(true);
             }
             ui.separator();
-            if ui.button("Import STEP / F3D…").clicked() {
+            if ui.button("Import STEP / F3D / mesh…").clicked() {
                 app.import_step_dialog();
             }
             if ui.button("Export STL…").clicked() {

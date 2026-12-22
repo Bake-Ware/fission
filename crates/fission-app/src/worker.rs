@@ -63,6 +63,8 @@ enum Request {
     Measure { path: String },
     /// Make a case, or one step of one, and check it if asked to.
     Enclosure { doc: String, task: crate::enclosure::cli::Task, check: bool },
+    /// Hollow a mesh, or see whether parts fit in it.
+    Mesh { doc: String, task: crate::mesh::Task },
 }
 
 /// How a scene in several pieces is exported.
@@ -102,6 +104,7 @@ enum Reply {
     Overlaps(Result<fission_model::overlap::Overlaps, String>),
     Measure(Result<fission_parts::Measured, String>),
     Enclosure(Result<Box<crate::enclosure::cli::Answer>, String>),
+    Mesh(Result<Box<crate::mesh::Answer>, String>),
 }
 
 pub struct RegenResult {
@@ -180,6 +183,7 @@ pub fn run_worker(port: &str) -> ExitCode {
             Request::Overlaps { doc, tolerance } => Reply::Overlaps(parse(&doc).and_then(|doc| state.overlaps(&doc, tolerance))),
             Request::Measure { path } => Reply::Measure(measure(&state.kernel, Path::new(&path))),
             Request::Enclosure { doc, task, check } => Reply::Enclosure(parse(&doc).and_then(|doc| state.enclosure(&doc, &task, check)).map(Box::new)),
+            Request::Mesh { doc, task } => Reply::Mesh(parse(&doc).and_then(|doc| state.mesh(&doc, &task)).map(Box::new)),
             Request::Sweep { doc, joint, values, tolerance } => Reply::Sweep(parse(&doc).and_then(|doc| {
                 let joint = doc.joint(&joint)?;
                 let regen = doc.regenerate_cached(&state.kernel, &mut state.cache);
@@ -265,8 +269,9 @@ pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> Strin
     let pieces = if report.pieces == 1 { "1 piece".to_string() } else { format!("{} pieces", report.pieces) };
     let cells = if report.fields_meshed > 0 { format!(", field cells {:.3} mm", report.cell) } else { String::new() };
     let specks = if report.specks > 0 { format!("; {} speck(s) left out", report.specks) } else { String::new() };
+    let sculpt = report.sculpt.as_ref().map_or(String::new(), |s| format!("; {}", s.line()));
     format!(
-        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}{specks}",
+        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}{specks}{sculpt}",
         mesh.triangle_count(),
         report.genus,
         mesh.volume,
@@ -495,16 +500,13 @@ impl Worker {
     pub(crate) fn enclosure(&mut self, doc: &Document, task: &crate::enclosure::cli::Task, check: bool) -> Result<crate::enclosure::cli::Answer, String> {
         use crate::enclosure::{self, cli::Task};
         let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
-        for (feature, status) in doc.features.iter().zip(&regen.status) {
-            if let FeatureStatus::Error(e) = status {
-                return Err(format!("{}: {e}", feature.name));
-            }
-        }
-        let (made, report) = match task {
+        let notes = notes(doc, &regen.status)?;
+        let (made, mut report) = match task {
             Task::Case(options) => enclosure::make(&self.kernel, doc, &regen.bodies, options)?,
             Task::Alone(what) => enclosure::alone::make(doc, &regen.bodies, what)?,
             Task::Check => (doc.clone(), Default::default()),
         };
+        report.warnings.splice(0..0, notes);
         let printed = match self.printed(&made, &regen.bodies, crate::app::EXPORT_TOLERANCE) {
             Some(printed) if check => printed?,
             _ => vec![],
@@ -512,6 +514,26 @@ impl Worker {
         let check = if check && enclosure::is_case(&made) || *task == Task::Check { Some(enclosure::check::check(&self.kernel, &made, &regen.bodies, &printed)?) } else { None };
         let pieces = printed.iter().map(|p| format!("{}: {}", p.name, scene_summary(&p.mesh, &p.report))).collect();
         Ok(enclosure::cli::Answer { doc: made.to_ron().map_err(|e| e.to_string())?, report, check, pieces })
+    }
+
+    pub(crate) fn mesh(&mut self, doc: &Document, task: &crate::mesh::Task) -> Result<crate::mesh::Answer, String> {
+        use crate::mesh::{inside, Answer, Task};
+        let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
+        let notes = notes(doc, &regen.status)?;
+        Ok(match task {
+            Task::Hollow(what) => {
+                let made = inside::hollow(doc, &regen.bodies, what)?;
+                let printed = self.printed(&made, &regen.bodies, crate::app::EXPORT_TOLERANCE).ok_or("there is no scene")??;
+                let mut found = inside::hollowed(&self.kernel, &made, &regen.bodies, what, &printed)?;
+                found.notes = notes;
+                Answer::Hollow { doc: made.to_ron().map_err(|e| e.to_string())?, found }
+            }
+            Task::Fit(what) => {
+                let (made, mut found) = inside::fit(&self.kernel, doc, &regen.bodies, what)?;
+                found.notes = notes;
+                Answer::Fit { doc: made.map(|d| d.to_ron()).transpose().map_err(|e| e.to_string())?, found }
+            }
+        })
     }
 
     /// Bodies that run into each other as built. With a scene, what it
@@ -529,6 +551,19 @@ impl Worker {
         let printed: Option<Vec<(String, Mesh)>> = printed.map(|p| p.into_iter().map(|p| (p.name, p.mesh)).collect());
         Ok(overlaps(&self.kernel, &regen.bodies, printed.as_deref(), tolerance))
     }
+}
+
+/// What the design's steps had to say, or the first that failed.
+fn notes(doc: &Document, status: &[FeatureStatus]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (feature, status) in doc.features.iter().zip(status) {
+        match status {
+            FeatureStatus::Error(e) => return Err(format!("{}: {e}", feature.name)),
+            FeatureStatus::Warning(w) => out.push(format!("{}: {w}", feature.name)),
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// One of a scene's pieces, meshed.
@@ -679,6 +714,14 @@ impl KernelClient {
         let text = doc.to_ron().map_err(|_| Crashed)?;
         match self.call(&Request::Enclosure { doc: text, task: task.clone(), check })? {
             Reply::Enclosure(result) => Ok(result),
+            _ => Err(Crashed),
+        }
+    }
+
+    fn mesh(&mut self, doc: &Document, task: &crate::mesh::Task) -> Result<Result<Box<crate::mesh::Answer>, String>, Crashed> {
+        let text = doc.to_ron().map_err(|_| Crashed)?;
+        match self.call(&Request::Mesh { doc: text, task: task.clone() })? {
+            Reply::Mesh(result) => Ok(result),
             _ => Err(Crashed),
         }
     }
@@ -854,6 +897,17 @@ impl Kernel {
             Err(Crashed) => {
                 self.client = None;
                 Err("the geometry kernel crashed while making the case".into())
+            }
+        }
+    }
+
+    /// Hollow a mesh, or see whether parts fit in it.
+    pub fn mesh(&mut self, doc: &Document, task: &crate::mesh::Task) -> Result<crate::mesh::Answer, String> {
+        match self.client()?.mesh(doc, task) {
+            Ok(result) => result.map(|a| *a),
+            Err(Crashed) => {
+                self.client = None;
+                Err("the geometry kernel crashed while working on the mesh".into())
             }
         }
     }

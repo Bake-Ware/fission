@@ -3,6 +3,7 @@ mod enclosure;
 mod export;
 mod gizmo;
 mod knobs;
+mod mesh;
 mod motion;
 mod parts;
 mod png;
@@ -42,6 +43,11 @@ usage:
                                         the library of real parts (boards, screens,
                                         switches) to design around: see
                                         fission-app parts --help
+  fission-app mesh report|add|find|hollow|fit ...
+                                        a sculpt or scan (.stl, .3mf, .obj) to work with: look
+                                        it over, put it in a design, hollow it, fit parts
+                                        inside; then enclosure --skin makes a case of it: see
+                                        fission-app mesh --help
   fission-app enclosure <design> [--parts NAME,NAME] [--style box|soft|hug] ...
                                         a case round the parts placed in a design: a base and
                                         a lid with standoffs, openings and screws or snaps,
@@ -90,6 +96,7 @@ fn main() -> ExitCode {
         Some("enclosure") => enclosure::cli::run(&args[1..]),
         Some("knobs") => knobs::cli(&args[1..]),
         Some("parts") => parts::run(&args[1..]),
+        Some("mesh") => mesh::run(&args[1..]),
         Some("install-desktop") => install_desktop(),
         Some("kernel-worker") => worker::run_worker(args.get(1).map_or("", String::as_str)),
         Some("-h" | "--help") => {
@@ -200,7 +207,7 @@ fn load_design(input: &str, kernel: &mut worker::Kernel) -> Result<Document, Str
         fission_model::f3d::document_with(&timeline, name, &mut rebuild).doc
     } else {
         let text = std::fs::read_to_string(input).map_err(|e| format!("can't read {input}: {e}"))?;
-        Document::from_ron(&text).map_err(|e| format!("{input}: {e}"))?
+        Document::read_from(Path::new(input), &text).map_err(|e| format!("{input}: {e}"))?
     };
     for problem in doc.apply_expressions() {
         eprintln!("fission: {problem}");

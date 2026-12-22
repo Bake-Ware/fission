@@ -15,6 +15,7 @@ mod history;
 pub mod thread;
 pub mod f3d;
 pub mod material;
+pub mod meshes;
 pub mod meshfile;
 pub mod motion;
 pub mod overlap;
@@ -528,6 +529,41 @@ pub enum FeatureKind {
         #[serde(default)]
         hidden_parts: Vec<usize>,
     },
+    /// A mesh somebody made elsewhere (a sculpt, a scan) as a body: read from
+    /// a file, mended, grown `scale` times and turned about X, then Y, then
+    /// Z. A field body with the file's own triangles for its surface.
+    ImportMesh {
+        /// The .stl, .3mf or .obj file: as named from the design's folder,
+        /// or in full.
+        path: String,
+        /// Its SHA-256 when it was put in, so a changed file is noticed, and
+        /// a copy kept on this machine can stand in for a missing one.
+        #[serde(default)]
+        sha256: String,
+        /// What it is, where it came from, whose it is and what its licence
+        /// allows.
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        author: String,
+        #[serde(default)]
+        license: String,
+        #[serde(default = "one")]
+        scale: f64,
+        #[serde(default)]
+        turn: [f64; 3],
+        #[serde(default)]
+        at: [f64; 3],
+        /// `at` is where the middle of its underside goes, whatever its size
+        /// and turn; otherwise where its file's origin goes.
+        #[serde(default)]
+        stand: bool,
+        /// Take it as a solid even if it is too open to tell its inside.
+        #[serde(default)]
+        anyway: bool,
+    },
     /// A real module from the parts library (a board, a screen, a switch),
     /// for reference: it shows, can be measured and checked for
     /// interference, but keeps its maker's shape and is left out of
@@ -735,6 +771,10 @@ fn full_crop() -> [f64; 4] {
 
 fn up_z() -> [f64; 3] {
     [0.0, 0.0, 1.0]
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 fn yes() -> bool {
@@ -967,6 +1007,7 @@ impl FeatureKind {
             FeatureKind::Fillet { .. } => "Fillet",
             FeatureKind::Chamfer { .. } => "Chamfer",
             FeatureKind::ImportStep { .. } => "Import",
+            FeatureKind::ImportMesh { .. } => "Mesh",
             FeatureKind::Part { .. } => "Part",
             FeatureKind::Pocket { .. } => "Pocket",
             FeatureKind::Shell { .. } => "Shell",
@@ -1401,7 +1442,7 @@ impl Document {
                 | FeatureKind::Coil { operation, .. }
                 | FeatureKind::Pocket { operation, .. }
                 | FeatureKind::ImportStep { operation, .. } => *operation == Operation::NewBody,
-                FeatureKind::Part { .. } => true,
+                FeatureKind::Part { .. } | FeatureKind::ImportMesh { .. } => true,
                 FeatureKind::Split { .. } | FeatureKind::Mirror { join: false, .. } | FeatureKind::Pattern { join: false, .. } => true,
                 FeatureKind::Move { copy, .. } => *copy,
                 _ => false,
@@ -1632,6 +1673,9 @@ fn step_key(previous: u64, feature: &Feature) -> u64 {
             (meta.len(), meta.modified().ok()).hash(&mut h);
         }
     }
+    if let FeatureKind::ImportMesh { path, sha256, .. } = &feature.kind {
+        meshes::state(path, sha256).hash(&mut h);
+    }
     // So can a library part's, or it can arrive.
     if let FeatureKind::Part { id, sha256, .. } = &feature.kind {
         parts::library_state(id, sha256).hash(&mut h);
@@ -1779,6 +1823,13 @@ fn apply<K: Kernel>(
                 _ => kernel.compound(&shown),
             };
             combine(kernel, bodies, tool, *operation, target, index, warning)
+        }
+        FeatureKind::ImportMesh { path, sha256, title, source, scale, turn, at, stand, anyway, .. } => {
+            let solid = meshes::body(kernel, path, sha256, source, *scale, *turn, *at, *stand, *anyway, warning)?;
+            let file = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned());
+            let name = if title.is_empty() { file.unwrap_or_else(|| "Mesh".into()) } else { title.clone() };
+            bodies.push(Body { name, solid, created_by: index, part: None });
+            Ok(())
         }
         FeatureKind::Sketch { .. }
         | FeatureKind::Plane { .. }

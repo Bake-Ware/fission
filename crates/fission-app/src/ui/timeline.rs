@@ -27,7 +27,7 @@ pub fn icon_for(kind: &FeatureKind) -> Icon {
         FeatureKind::Revolve { .. } => Icon::Revolve,
         FeatureKind::Fillet { .. } => Icon::Fillet,
         FeatureKind::Chamfer { .. } => Icon::Chamfer,
-        FeatureKind::ImportStep { .. } | FeatureKind::Part { .. } => Icon::ExportStep,
+        FeatureKind::ImportStep { .. } | FeatureKind::ImportMesh { .. } | FeatureKind::Part { .. } => Icon::ExportStep,
         FeatureKind::Pocket { .. } => Icon::Shell,
         FeatureKind::Shell { .. } => Icon::Shell,
         FeatureKind::Draft { .. } => Icon::Draft,

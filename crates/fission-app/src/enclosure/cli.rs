@@ -108,7 +108,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn triple(f: &crate::Flags, name: &str) -> Result<Option<Vec3>, String> {
+pub(crate) fn triple(f: &crate::Flags, name: &str) -> Result<Option<Vec3>, String> {
     let Some(text) = f.values.get(name) else { return Ok(None) };
     let parts: Vec<f64> = text.split([',', 'x']).map(|n| n.trim().parse().ok().filter(|v: &f64| v.is_finite()).ok_or_else(|| format!("--{name}: '{n}' isn't a number"))).collect::<Result<_, _>>()?;
     parts.try_into().map(Some).map_err(|_| format!("--{name} takes X,Y,Z"))
@@ -198,7 +198,7 @@ fn work(args: &[String]) -> Result<(String, bool), String> {
     let doc = Document::from_ron(&answer.doc).map_err(|e| e.to_string())?;
     let mut saved = String::new();
     if !checking {
-        let text = doc.to_ron().map_err(|e| e.to_string())?;
+        let text = doc.written_to(Path::new(&output)).map_err(|e| e.to_string())?;
         // Whole or not at all: a full disk mustn't cost the design.
         let part = Path::new(&output).with_extension("fission.part");
         std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &output)).map_err(|e| format!("can't write {output}: {e}"))?;

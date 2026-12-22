@@ -128,10 +128,13 @@ fn save(input: &str, output: &str, doc: &Document) -> Result<(), String> {
     if !output.to_ascii_lowercase().ends_with(".fission") {
         return Err(format!("knobs are saved in a .fission file: add --out NAME.fission (not '{output}')"));
     }
-    let edited = std::fs::read_to_string(input).ok().and_then(|text| edit_expressions(&text, doc));
+    // Mesh files are named from the design's folder, so in another folder
+    // its text can't stay as it is.
+    let moved = doc.has_meshes() && Path::new(input).parent() != Path::new(output).parent();
+    let edited = std::fs::read_to_string(input).ok().filter(|_| !moved).and_then(|text| edit_expressions(&text, doc));
     let text = match edited {
         Some(text) => text,
-        None => doc.to_ron().map_err(|e| e.to_string())?,
+        None => doc.written_to(Path::new(output)).map_err(|e| e.to_string())?,
     };
     // Whole or not at all: a full disk mustn't cost the design.
     let path = Path::new(output);

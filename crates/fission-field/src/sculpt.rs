@@ -135,6 +135,19 @@ impl PlacedSculpt {
         PlacedSculpt { scale: factor * self.scale, by: Isometry { shift, ..self.by }, sculpt: self.sculpt.clone() }
     }
 
+    /// The box round it as it lies.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in self.sculpt.sdf.tris.iter().flatten() {
+            let p = self.by.apply(p.map(|c| c * self.scale));
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        (lo, hi)
+    }
+
     /// The same mesh in the same place.
     pub fn same(&self, other: &PlacedSculpt) -> bool {
         Rc::ptr_eq(&self.sculpt, &other.sculpt) && self.scale == other.scale && self.by == other.by

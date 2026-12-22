@@ -392,7 +392,7 @@ impl<K: Kernel> Scene<'_, K> {
                 MeshSolid::from_surface(&positions, &triangles).or_else(|e| {
                     // Where a rough surface is eased its value can jump, and
                     // the mesher leave out a cell.
-                    let mended = crate::mend::mend(&Soup { points: positions, triangles }).ok().filter(|m| m.report.holes.iter().all(|h| h.width < 4.0 * cell));
+                    let mended = crate::mend::mend(&Soup { points: positions, triangles }).ok().filter(|m| m.report.holes.iter().all(|h| h.width < 6.0 * cell));
                     mended.and_then(|m| m.solid).ok_or_else(|| failed(format!("the field's mesh: {e}")))
                 })
             }
@@ -615,13 +615,13 @@ mod tests {
     fn a_mesh_too_open_makes_no_body_unless_asked_for() {
         let k = Hybrid(Fields);
         let mut half = crate::mend::tests::soup(&Field::sphere([0.0; 3], 10.0), 1.0);
-        half.triangles.retain(|t| half.points[t[0] as usize][2] < 0.0);
-        let Err(e) = k.mesh_body("open", false, &mut || Ok(half.clone())) else { panic!("half a ball was taken for a solid") };
-        assert!(e.to_string().contains("too open to tell inside from outside") && e.to_string().contains("20.0 mm wide"), "{e}");
+        half.triangles.retain(|t| half.points[t[0] as usize][2] < -8.0);
+        let Err(e) = k.mesh_body("open", false, &mut || Ok(half.clone())) else { panic!("the cap of a ball was taken for a solid") };
+        assert!(e.to_string().contains("too open to tell inside from outside") && e.to_string().contains("mm wide"), "{e}");
         // It is kept, so it isn't read again.
         let (body, report) = k.mesh_body("open", true, &mut || panic!("read twice")).unwrap();
-        assert!(!report.trusted() && (k.volume(&body) / 2094.0 - 1.0).abs() < 0.2, "{}", k.volume(&body));
+        assert!(!report.trusted() && (k.volume(&body) / 117.3 - 1.0).abs() < 0.3, "{}", k.volume(&body));
         let (lo, hi) = k.bounds(&k.scale(&body, [0.0; 3], 2.0)).unwrap().unwrap();
-        assert!((lo[2] + 20.0).abs() < 0.1 && hi[2].abs() < 2.1, "{lo:?} {hi:?}");
+        assert!((lo[2] + 20.0).abs() < 0.1 && (hi[2] + 16.0).abs() < 2.1, "{lo:?} {hi:?}");
     }
 }

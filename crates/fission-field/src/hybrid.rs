@@ -126,11 +126,6 @@ impl<K: Kernel> Hybrid<K> {
         Ok(Some(mesh))
     }
 
-    /// Whether a mesh from a file still lies along the axes as it did.
-    fn is_level(&self, solid: &Solid<K::Solid>) -> bool {
-        solid.sculpt.as_ref().is_some_and(|s| s.by.turn.iter().flatten().all(|x| *x == 0.0 || x.abs() == 1.0))
-    }
-
     /// A B-rep-only operation: refused on a field body, and the result has no recipe.
     fn brep_only(&self, solid: &Solid<K::Solid>, op: &'static str, why: &str, run: impl FnOnce(&K::Solid) -> Result<K::Solid>) -> Result<Solid<K::Solid>> {
         match &solid.brep {
@@ -388,9 +383,8 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
-        if let (Some(_), Some(field)) = (&solid.sculpt, solid.field()) {
-            // Turned, its box is only one it lies inside; its mesh knows.
-            return Ok(if self.is_level(solid) { field.bounds() } else { fission_kernel::mesh_bounds(&self.fine_mesh(solid)?.positions) });
+        if let Some(sculpt) = &solid.sculpt {
+            return Ok(Some(sculpt.bounds()));
         }
         match &solid.brep {
             Some(b) => self.0.bounds(b),

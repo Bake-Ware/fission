@@ -435,7 +435,7 @@ pub(crate) fn body_named<'a>(doc: &Document, bodies: &'a [Body<Solid>], name: &s
 
 /// What a body is called in a scene that is to follow it: its feature's
 /// name, unless that made more than one.
-fn lasting_name(doc: &Document, bodies: &[Body<Solid>], body: &Body<Solid>) -> String {
+pub(crate) fn lasting_name(doc: &Document, bodies: &[Body<Solid>], body: &Body<Solid>) -> String {
     let alone = bodies.iter().filter(|b| b.created_by == body.created_by).count() == 1;
     match doc.features.get(body.created_by) {
         Some(f) if alone && doc.find_body(bodies, &f.name).is_some_and(|i| std::ptr::eq(&bodies[i], body)) => f.name.clone(),

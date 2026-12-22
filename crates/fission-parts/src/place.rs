@@ -40,6 +40,15 @@ impl Placement {
         p.then(&Placement::shift(at))
     }
 
+    /// The turn as [`Placement::new`] takes it: degrees about X, then Y, then Z.
+    pub fn angles(&self) -> [f64; 3] {
+        let t = &self.turn;
+        let y = (-t[2][0]).clamp(-1.0, 1.0).asin();
+        // Straight up or down, X and Z turn about the same line.
+        let (x, z) = if t[2][0].abs() < 1.0 - 1e-12 { (t[2][1].atan2(t[2][2]), t[1][0].atan2(t[0][0])) } else { ((-t[1][2]).atan2(t[1][1]), 0.0) };
+        [x, y, z].map(|a| a.to_degrees()).map(|a| if (a - a.round()).abs() < 1e-9 { a.round() + 0.0 } else { a })
+    }
+
     /// This, then `next`.
     pub fn then(&self, next: &Placement) -> Placement {
         let turn = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| next.turn[r][k] * self.turn[k][c]).sum()));

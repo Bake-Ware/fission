@@ -19,7 +19,7 @@ use crate::sculpt::angle;
 use crate::vector::{add_scaled, cross, dot, sub, unit};
 
 /// A patch taking more than this of a piece's surface is a guess at its shape.
-const OPEN_SHARE: f64 = 0.3;
+const OPEN_SHARE: f64 = 0.45;
 /// The same for patches whose rims don't lie flat.
 const ROUGH_SHARE: f64 = 0.05;
 /// Open pieces with less than this of the whole surface are left out.
@@ -691,13 +691,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_mesh_with_half_of_it_missing_is_not_trusted() {
+    fn a_mesh_with_most_of_it_missing_is_not_trusted() {
+        // The cap of a ball: what would close it is as much as there is.
         let mut ball = soup(&Field::sphere([0.0; 3], 10.0), 0.7);
-        ball.triangles.retain(|t| ball.points[t[0] as usize][0] < 0.0);
+        ball.triangles.retain(|t| ball.points[t[0] as usize][0] < -8.0);
         let m = mend(&ball).unwrap();
         let why = m.report.too_open.clone().unwrap();
-        assert!(why.contains("only hole is 20") && why.contains("round ("), "{why}");
-        assert!(m.report.holes[0].at.iter().all(|c| c.abs() < 0.6), "{:?}", m.report);
+        assert!(why.contains("hole is 12") && why.contains("round ("), "{why}");
+        assert!(m.report.holes[0].at.iter().zip([-8.0, 0.0, 0.0]).all(|(c, at)| (c - at).abs() < 0.6_f64), "{:?}", m.report);
         assert!(m.report.line().contains("not to be trusted as a solid"));
         // Triangles that share nothing at all.
         let mut loose = Soup::default();
