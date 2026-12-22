@@ -7,9 +7,9 @@ use fission_model::scene::{Copies, End, Node, On, Shape};
 use fission_model::Num;
 use fission_parts::Hole;
 
-use super::fasten::Screw;
+use super::fasten::{Screw, NUT_FLOOR, NUT_SLIDE};
 use super::raster::{flipped, Heights};
-use super::{along, column, cut, dir3, dot, field, intersect, mm, mm3, place, rod, say, union, uses, Maker, Thing, CLEARANCE, SKIN, WAY_IN, WAY_UP};
+use super::{along, column, cut, dir3, dot, field, intersect, mm, mm3, place, rod, say, union, uses, Maker, Thing, Vec3, CLEARANCE, SKIN, WAY_IN, WAY_UP};
 
 /// The least plastic between a screw's head, or its nut, and the board.
 const GRIP: f64 = 2.0;
@@ -67,7 +67,16 @@ fn standoff(m: &mut Maker, i: usize, hole: &Hole) -> Result<Result<String, Strin
     }
     // A screw goes into a thread from the side it opens to. A plain hole can
     // be used from either side: from the base's.
-    let turned = !threaded && lean > 0.0;
+    let mut turned = !threaded && lean > 0.0;
+    if !threaded && m.sculpt {
+        // A sculpt can be far deeper on one side: then from the other.
+        let at = first.point(hole.at);
+        let far = |way: Vec3| m.crossing(&uses(SKIN), at, way, 200.0).map(|c| c.map_or(f64::INFINITY, |c| c.1));
+        let down = if turned { axis.map(|x| -x) } else { axis };
+        if 1.5 * far(down.map(|x| -x))? < far(down)? {
+            turned = !turned;
+        }
+    }
     let own = if turned { hole.axis.map(|x| -x) } else { hole.axis };
     let to_base = dot(first.dir(own), m.up()) < 0.0;
     let dir = first.dir(own);
@@ -125,6 +134,14 @@ fn standoff(m: &mut Maker, i: usize, hole: &Hole) -> Result<Result<String, Strin
         let length = Screw::at_least(board + seat + screw.nut_height + 0.5);
         vec![format!("{} x {} mm cap screw", screw.name, say(length)), format!("{} nut", screw.name)]
     };
+    // In a sculpt the nut goes in from the hollow, if it can.
+    let slot = if threaded || !m.sculpt || out < seat + screw.nut_height + NUT_SLIDE + NUT_FLOOR {
+        None
+    } else {
+        let own_frame = Isometry::frame(hole.at, own, None).ok_or("a hole's axis has no direction")?;
+        let turn = Isometry { turn: first.turn, shift: first.by };
+        m.way_out(&Isometry { turn: own_frame.then(&turn).turn, shift: along(start, dir, seat) }, foot)?
+    };
     let sunk = out - seat;
     let (need, what) = if threaded { (screw.head_height, "screw's head") } else { (screw.nut_height, "nut") };
 
@@ -137,7 +154,10 @@ fn standoff(m: &mut Maker, i: usize, hole: &Hole) -> Result<Result<String, Strin
     let on = |node: Node| place(node, On::Part(thing.name.clone()), mm3(hole.at), own, None);
     let node = cut(on(union(body)), others(m, i, to_base));
     let sink = if threaded { screw.head_room(tip + seat, rest) } else { screw.nut_room(tip + seat, rest) };
-    let cutter = on(union(vec![screw.hole(tip - 1.0, rest), sink]));
+    let cutter = on(match slot {
+        Some(degrees) => union(vec![screw.hole(tip - 1.0, tip + seat + screw.nut_height + NUT_SLIDE + 0.8), super::spun(screw.nut_slot(tip + seat, foot + 0.5), degrees)]),
+        None => union(vec![screw.hole(tip - 1.0, rest), sink]),
+    });
     let title = thing.title.clone();
     if sunk < need - 0.05 {
         m.report.warnings.push(format!("{title}: the {what} under a standoff stands {} mm out of the case", say(need - sunk)));
@@ -148,8 +168,8 @@ fn standoff(m: &mut Maker, i: usize, hole: &Hole) -> Result<Result<String, Strin
     for one in hardware {
         m.report.need(copies, &format!("{one}, for {title}"));
     }
-    let how = if threaded { "a screw from outside goes into its thread" } else { "a screw from the board goes into a nut held in it" };
-    Ok(Ok(format!("a standoff {} mm long in the {}; {how}", say(out - m.value(super::WALL)), if to_base { "base" } else { "lid" })))
+    let how = if threaded { "a screw from outside goes into its thread" } else if slot.is_some() { "a screw from the board goes into a nut that slides into it from the side" } else { "a screw from the board goes into a nut held in it" };
+    Ok(Ok(format!("a standoff {} mm long in the {}; {how}", say(out - m.value(super::WALL)), if to_base { "base" } else if threaded { "lid" } else { "lid, so the part goes on the lid first" })))
 }
 
 /// Ribs under and over a part, and a low rim round it.
@@ -164,8 +184,20 @@ fn cradle(m: &mut Maker, i: usize, no_holes: bool) -> Result<(), String> {
     let (name, title) = (thing.name.clone(), thing.title.clone());
     let body = || Node::Body(name.clone());
     let (lo, hi) = m.bounds([&thing.mesh]).ok_or_else(|| format!("{name} has no shape"))?;
-    let (up, across) = (m.up(), m.across());
+    let across = m.across();
     let grown = m.options.skin.is_none() && m.options.size.is_none();
+    // Ribs from the far side of a tall skin would be poles: it lies on the
+    // side that is near, which can be the lid, and nothing is over it.
+    let middle = m.world(std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0));
+    let far = |way: Vec3| -> Result<f64, String> {
+        let out = m.crossing(&uses(SKIN), middle, way, 400.0)?.map_or(0.0, |(_, out)| out);
+        Ok(out - (hi[2] - lo[2]) / 2.0 - m.value(super::WALL))
+    };
+    let (down, over) = if grown { (0.0, 0.0) } else { (far(m.up().map(|x| -x))?, far(m.up())?) };
+    let in_lid = down > LONGEST && over < down;
+    let away = if in_lid { down } else { over };
+    let up = if in_lid { m.up().map(|x| -x) } else { m.up() };
+    let (way_in, way_up) = if in_lid { (WAY_UP, WAY_IN) } else { (WAY_IN, WAY_UP) };
 
     // Two rows of ribs, crossing, in the middle of the part.
     let crate_ = || {
@@ -193,16 +225,23 @@ fn cradle(m: &mut Maker, i: usize, no_holes: bool) -> Result<(), String> {
     let rim = super::fasten::by_the_wall(m, |by| column(body(), up, across, End::Past, End::Bottom(mm(high)), format!("{CLEARANCE} + {}", say(THICK + by)).as_str()));
     // Hollow down to the floor, where only the ribs are.
     base.push(cut(rim, vec![column(body(), up, across, End::Past, End::Past, CLEARANCE)]));
-    let base = cut(union(base), vec![uses(WAY_IN)]);
-    m.base.push(base);
+    let base = cut(union(base), vec![uses(way_in)]);
+    if in_lid { &mut m.lid } else { &mut m.base }.push(base);
 
     // Over it, unless another part is there and holds it down.
     let over = intersect(vec![column(body(), up, across, End::Top(CLEARANCE.into()), End::Past, Num::ZERO), crate_()]);
     let ribs = m.ends.1 - hi[2] > LEAST || !grown || m.options.style == super::Style::Hug;
-    if ribs {
-        m.lid.push(cut(over, vec![uses(WAY_UP)]));
+    let (near, other) = if in_lid { ("lid", "base") } else { ("base", "lid") };
+    if away > LONGEST {
+        m.report.made.push(format!("a cradle for {title} in the {near}"));
+        m.report.skip(format!("{title}: ribs to keep it down"), format!("the {other} is {} mm away from it, so they would be poles: stick it down, or put something in between", say(away.round())));
+        return Ok(());
     }
-    m.report.made.push(format!("a cradle for {title}{}", if ribs { ", and ribs in the lid to keep it down" } else { "; the lid itself keeps it down" }));
+    if ribs {
+        if in_lid { &mut m.base } else { &mut m.lid }.push(cut(over, vec![uses(way_up)]));
+    }
+    let how = if ribs { format!(", and ribs in the {other} to keep it down") } else { "; the lid itself keeps it down".into() };
+    m.report.made.push(format!("a cradle for {title}{how}"));
     if no_holes && m.things[i].library.is_some() {
         m.report.skip(format!("{title}: standoffs"), "its library entry names no mounting holes, so it lies in a cradle instead");
     }

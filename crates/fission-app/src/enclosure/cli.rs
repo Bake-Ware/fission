@@ -26,6 +26,8 @@ clearance, the split and the corners (fission-app knobs). It follows the parts
 when they are moved. Run it again to plan it afresh; the knobs stay as they are.
 
   --parts NAME,NAME     what goes in it (default: every library part in the design)
+  --ports KIND,KIND     the openings to make, by kind or name (usb-c,ethernet; none):
+                        the rest stay closed (default: all the library names)
   --style box|soft|hug  a round-cornered box; one soft outline round everything; or
                         each part's own shape flowing into the next (default: box)
   --wall MM  --clearance MM  --corner MM  --blend MM
@@ -33,9 +35,11 @@ when they are moved. Run it again to plan it afresh; the knobs stay as they are.
                         the upright corners (5), and of a hugging case's seams (6)
   --size X,Y,Z          instead of growing one: a box this big outside
   --skin NAME           instead of growing one: a body of the design, or a node its
-                        scene defines, as the outside. Any shape will do; the check
-                        says by how much a part doesn't fit in it
-  --up X,Y,Z            which way the lid comes off and the parts go in (0,0,1)
+                        scene defines, as the outside. Any shape will do, a sculpt
+                        from an STL too (fission-app mesh); the check says by how
+                        much a part doesn't fit in it
+  --up X,Y,Z            which way the lid comes off and the parts go in (0,0,1);
+                        0,0,-1 for a lid underneath
   --split MM            how far up the case comes apart, from the bottom of the parts
                         (of the skin, if that is given). Default: through the middle
                         of the ports in its sides, or halfway up
@@ -89,8 +93,8 @@ pub struct Answer {
 }
 
 const SWITCHES: [&str; 6] = ["json", "no-lid", "replace", "no-check", "open", "help"];
-const VALUES: [&str; 25] = [
-    "parts", "style", "wall", "clearance", "corner", "blend", "size", "skin", "up", "split", "split-normal", "fasten", "count", "lip", "cell", "out", "export", "part", "height", "plate", "body", "at", "normal",
+const VALUES: [&str; 26] = [
+    "parts", "ports", "style", "wall", "clearance", "corner", "blend", "size", "skin", "up", "split", "split-normal", "fasten", "count", "lip", "cell", "out", "export", "part", "height", "plate", "body", "at", "normal",
     "wide", "deep",
 ];
 
@@ -124,6 +128,7 @@ pub(super) fn options(f: &crate::Flags) -> Result<Options, String> {
     let names = f.str("parts").split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
     let options = Options {
         parts: names,
+        ports: f.values.get("ports").map(|t| t.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()),
         skin: f.values.get("skin").cloned(),
         size: triple(f, "size")?,
         style: f.values.get("style").map_or(Ok(d.style), |s| Style::parse(s))?,

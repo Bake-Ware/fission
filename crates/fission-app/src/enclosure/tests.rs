@@ -338,8 +338,9 @@ fn any_field_body_can_be_the_skin_and_any_plane_the_split() {
         let (low, high) = on.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p[2]), h.max(p[2])));
         assert!(high - low > 4.0, "the split is level: {low} to {high}");
         // One hollow, with nothing left standing where the blobs meet.
+        // (From x = 28 on there is the funnel of its USB socket.)
         let base = made.solid(BASE);
-        assert_eq!(inside(&base, [-30.0, 0.0, 6.0], X, 60.0), 0.0);
+        assert_eq!(inside(&base, [-30.0, 0.0, 6.0], X, 55.0), 0.0);
     });
 }
 
@@ -482,5 +483,135 @@ fn only_the_case_is_exported_a_file_to_a_piece() {
             // Lying on the bed.
             assert!(low.abs() < 1e-3, "{name} starts at {low}");
         }
+    });
+}
+
+/// A bust for a sculpt: a block to stand on, shoulders, a head with a nose,
+/// all bumps. Written to a file, and read back as a stranger's mesh.
+fn bust(folder: &std::path::Path) -> FeatureKind {
+    let join = |a: &Field, b: &Field, r: f64| Field::boolean(a, b, BooleanOp::Union, fission_field::Edge::Round(r));
+    let block = Field::cuboid([0.0, 0.0, 13.0], [64.0, 50.0, 26.0], 2.0);
+    let mut shape = join(&join(&block, &Field::sphere([0.0, 0.0, 30.0], 20.0), 6.0), &Field::sphere([0.0, 0.0, 58.0], 18.0), 4.0);
+    for i in 0..9 {
+        let (s, c) = (f64::from(i) * 0.7).sin_cos();
+        shape = join(&shape, &Field::sphere([17.0 * c, 17.0 * s, 60.0 + f64::from(i % 3) * 3.0], 3.0), 1.0);
+    }
+    let path = folder.join("bust.stl");
+    crate::app::write_meshes(&[("bust".into(), fission_field::mesh::build(&shape, 0.6))], &path).unwrap();
+    crate::mesh::feature(&path).unwrap()
+}
+
+#[test]
+fn a_sculpt_becomes_the_outside_and_keeps_its_surface() {
+    let shelf = shelf("case-sculpt");
+    let store = shelf.dir.join("meshes");
+    fission_model::meshes::with_store(&store, || {
+        shelf.run(|l| {
+            let k = kernel();
+            let mut doc = Document::default();
+            doc.push(bust(&shelf.dir));
+            // Its socket 7 mm behind the block's side, its underside down.
+            doc.push(placed(&l.need("board").unwrap(), [2.0, 0.0, 8.0], [0.0; 3]));
+            // The lid underneath, so that all the screws are.
+            let options = Options { skin: Some("Mesh1".into()), up: [0.0, 0.0, -1.0], ports: Some(vec!["usb-c".into()]), fasten: Fasten::Screws("M2".into()), count: 2, ..Options::default() };
+            let made = build(&k, &doc, options);
+            made.fits();
+            assert!(made.said("with its own surface kept") && made.said("slide into slots in the posts"), "{:?}", made.report);
+            assert!(made.said("in the lid, so the part goes on the lid first"), "{:?}", made.report);
+            assert!(made.said("the base is printed standing on the split") && made.report.skipped.iter().any(|s| s.what.contains("screen") && s.why.contains("--ports")), "{:?}", made.report);
+            // The triangles of the file are still there, but where the split
+            // and the socket's opening go, and under it, where the screws are.
+            let file = fission_model::meshfile::read(&shelf.dir.join("bust.stl")).unwrap().soup;
+            let sunk = file.points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            let (base, lid) = (made.solid(BASE), made.solid(LID));
+            let split = -made.printed[0].mesh.positions.iter().map(|p| -f64::from(p[2])).fold(f64::NEG_INFINITY, f64::max);
+            let away = |p: &Vec3| p[2] > 0.5 && (p[2] - split).abs() > 0.5 && !(p[0] > 25.0 && p[1].abs() < 8.0 && p[2] < 20.0);
+            let points: Vec<Vec3> = file.points.iter().map(|p| [p[0], p[1], p[2] - sunk]).filter(away).collect();
+            let off = |p: &Vec3| base.eval(*p).abs().min(lid.eval(*p).abs());
+            let mut off: Vec<f64> = points.iter().step_by(5).map(off).collect();
+            off.sort_by(f64::total_cmp);
+            assert!(off.len() > 1000 && off[off.len() - 1] < 0.002, "{:?}", &off[off.len() - 5..]);
+            // As a file, with corners that round to the same tenth of a micron
+            // taken as one, every edge still has just two triangles.
+            for piece in &made.printed {
+                let mut at = std::collections::HashMap::new();
+                let corners: Vec<usize> = piece.mesh.indices.iter().map(|&i| {
+                    let place = piece.mesh.positions[i as usize].map(|x| (f64::from(x) * 1e4).round() as i64);
+                    let n = at.len();
+                    *at.entry(place).or_insert(n)
+                }).collect();
+                let mut edges = std::collections::HashSet::new();
+                for t in corners.chunks_exact(3) {
+                    for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                        assert!(a != b && edges.insert((a, b)), "a triangle folds over");
+                    }
+                }
+                assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))));
+            }
+            // And said so.
+            let fate = made.printed[0].report.sculpt.as_ref().unwrap();
+            assert!(fate.remade < 0.001 && fate.own > 0.7, "{}", fate.line());
+            // Its wall is as thick as was asked, over the crown and in the side.
+            near(inside(&base, [0.0, 0.0, 85.0], [0.0, 0.0, -1.0], 20.0), 2.0, 0.15);
+            near(inside(&base, [0.0, 40.0, 18.0], [0.0, -1.0, 0.0], 18.0), 2.0, 0.15);
+            // It stands on its split, and the lid on its underside.
+            assert!(made.printed[0].up.unwrap()[2] > 0.99 && made.printed[1].up.unwrap()[2] > 0.99, "{:?} {:?}", made.printed[0].up, made.printed[1].up);
+        })
+    });
+}
+
+#[test]
+fn a_part_without_holes_lies_on_the_near_side_of_a_tall_sculpt() {
+    let shelf = shelf("case-cradle");
+    fission_model::meshes::with_store(&shelf.dir.join("meshes"), || {
+        let k = kernel();
+        let mut doc = Document::default();
+        doc.push(bust(&shelf.dir));
+        let sketch = fission_model::Sketch::Rect { plane: fission_model::OriginPlane::XY, offset: 7.0, center: [0.0; 2], size: [30.0, 20.0] };
+        doc.push(FeatureKind::Extrude { sketch, distance: 5.0, symmetric: false, operation: fission_model::Operation::NewBody });
+        let name = doc.features[1].name.clone();
+        let options = Options { skin: Some("Mesh1".into()), parts: vec![name], up: [0.0, 0.0, -1.0], split: Some(70.0), fasten: Fasten::None, ..Options::default() };
+        let made = build(&k, &doc, options);
+        made.fits();
+        assert!(made.said("in the lid") && made.report.skipped.iter().any(|s| s.why.contains("they would be poles")), "{:?}", made.report);
+        // The lid has ribs under it, and the base nothing over it.
+        let (base, lid) = (made.solid(BASE), made.solid(LID));
+        let ribs = (0..60).filter(|i| lid.eval([-15.0 + f64::from(*i) * 0.5, 2.0, 5.0]) < 0.0).count();
+        assert!((4..40).contains(&ribs), "{ribs}");
+        assert!((0..36).all(|i| base.eval([-9.0 + f64::from(i) * 0.5, 2.0, 50.0]) > 0.0));
+    });
+}
+
+#[test]
+fn a_port_deep_in_a_sculpt_gets_a_funnel() {
+    let shelf = shelf("case-funnel");
+    fission_model::meshes::with_store(&shelf.dir.join("meshes"), || {
+        shelf.run(|l| {
+            let k = kernel();
+            let mut doc = Document::default();
+            let mut mesh = bust(&shelf.dir);
+            if let FeatureKind::ImportMesh { scale, .. } = &mut mesh {
+                *scale = 1.3;
+            }
+            doc.push(mesh);
+            doc.push(placed(&l.need("board").unwrap(), [2.0, 0.0, 10.0], [0.0; 3]));
+            let options = Options { skin: Some("Mesh1".into()), up: [0.0, 0.0, -1.0], ports: Some(vec!["usb-c".into()]), fasten: Fasten::None, ..Options::default() };
+            let made = build(&k, &doc, options);
+            made.fits();
+            assert!(made.said("widens to a funnel"), "{:?}", made.report);
+            // The skin is at x = 41.6 and the socket at 23: from 10 mm out it
+            // widens by 0.6 a side. The funnel is open, and has a wall.
+            let base = made.solid(BASE);
+            let r = 12.95f64.hypot(7.1) / 2.0;
+            for x in [36.0, 40.0] {
+                let wide = r + 0.6 * (x - 23.0 - 10.0);
+                let across = |y: f64| base.eval([x, y, 14.6]);
+                assert!(across(wide - 0.3) > 0.0 && across(wide + 1.0) < 0.0, "at {x}: {} {}", across(wide - 0.3), across(wide + 1.0));
+            }
+            // Nothing asked for that isn't there.
+            let bodies = bodies(&k, &doc);
+            let odd = Options { skin: Some("Mesh1".into()), ports: Some(vec!["scart".into()]), ..Options::default() };
+            assert!(make(&k, &doc, &bodies, &odd).unwrap_err().contains("they have: jst, screen, usb-c"));
+        })
     });
 }

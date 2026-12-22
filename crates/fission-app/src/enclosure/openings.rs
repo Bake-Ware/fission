@@ -10,7 +10,13 @@ use super::{along, dot, mm, mm3, place, say, uses, Maker, Vec3, SKIN};
 
 /// What a plug of a kind needs: the largest body its connector's standard
 /// lets it have, width by height.
-const PLUGS: [(&str, [f64; 2], &str); 2] = [("usb-c", [12.35, 6.5], "the largest plug the USB-C standard allows"), ("micro-usb", [10.6, 8.5], "the largest plug the micro-USB standard allows")];
+const PLUGS: [(&str, [f64; 2], &str); 4] = [
+    ("usb-c", [12.35, 6.5], "the largest plug the USB-C standard allows"),
+    ("micro-usb", [10.6, 8.5], "the largest plug the micro-USB standard allows"),
+    ("usb-a", [16.0, 8.0], "the largest plug the USB-A standard allows"),
+    // The plug goes into the socket, latch and all.
+    ("ethernet", [11.7, 8.3], "an RJ45 plug, which is smaller than its socket"),
+];
 
 /// Kinds that are inside a case: a cable or an antenna goes on them before
 /// it is shut.
@@ -27,6 +33,11 @@ const POKE: f64 = 3.0;
 const PAST_WALL: f64 = 8.0;
 /// Further from the wall than this, a plug would hardly reach.
 const DEEP: f64 = 12.0;
+/// Where a funnel for a plug starts, and how much it widens as it goes out:
+/// about 30 degrees to a side. A deeper one would take too much of a sculpt.
+const FUNNEL: f64 = 10.0;
+const WIDENS: f64 = 0.6;
+const DEEPEST: f64 = 45.0;
 /// Further back than this, nothing thin enough for the hole presses a button.
 const TOO_DEEP: f64 = 30.0;
 
@@ -87,6 +98,15 @@ impl Placed<'_> {
 
 /// Every opening of every copy of the parts that go in.
 fn placed<'a>(m: &'a Maker) -> Vec<Placed<'a>> {
+    every(m).into_iter().filter(|p| wanted(m, p.opening)).collect()
+}
+
+fn wanted(m: &Maker, o: &Opening) -> bool {
+    m.options.ports.as_ref().is_none_or(|ports| ports.iter().any(|p| p.eq_ignore_ascii_case(&o.kind) || (!o.name.is_empty() && p.eq_ignore_ascii_case(&o.name))))
+}
+
+/// The same, whether asked for or not.
+fn every<'a>(m: &'a Maker) -> Vec<Placed<'a>> {
     let mut out = Vec::new();
     for (i, thing) in m.things.iter().enumerate() {
         let Some((points, places)) = &thing.library else { continue };
@@ -208,6 +228,7 @@ pub fn make(m: &mut Maker) -> Result<(), String> {
     let mut made = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut warnings = Vec::new();
+    let (mut liners, mut funnels): (Vec<Node>, Vec<Node>) = Default::default();
     for thing in &m.things {
         match &thing.library {
             None => skipped.push((format!("{}: openings", thing.title), "it is a body of the design, which names no ports; cut any it needs into the case by hand".into())),
@@ -219,7 +240,21 @@ pub fn make(m: &mut Maker) -> Result<(), String> {
         }
     }
     let mut done: Vec<(usize, *const Opening)> = Vec::new();
-    for p in placed(m) {
+    let every = every(m);
+    if let Some(ports) = &m.options.ports {
+        let known = |port: &String| port == "none" || every.iter().any(|p| port.eq_ignore_ascii_case(&p.opening.kind) || port.eq_ignore_ascii_case(&p.opening.name));
+        if let Some(odd) = ports.iter().find(|p| !known(p)) {
+            let mut kinds: Vec<&str> = every.iter().map(|p| p.opening.kind.as_str()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            return Err(format!("--ports: none of the parts has an opening called {odd} (they have: {})", kinds.join(", ")));
+        }
+    }
+    for p in every {
+        if !wanted(m, p.opening) {
+            skipped.push((p.name.clone(), "left closed, as it isn't in --ports".into()));
+            continue;
+        }
         let Some(c) = cutter(p.opening) else {
             skipped.push((p.name.clone(), "it is used inside the case, so it has no opening".into()));
             continue;
@@ -246,7 +281,12 @@ pub fn make(m: &mut Maker) -> Result<(), String> {
             skipped.push((p.name.clone(), format!("it is {} mm behind the wall, too far to press it through a hole: turn the part so it is nearer", say(deep))));
             continue;
         }
-        if deep > DEEP && !matches!(p.opening.kind.as_str(), "screen" | "display" | "led" | "light") {
+        let light = matches!(p.opening.kind.as_str(), "screen" | "display" | "led" | "light");
+        let funnel = m.options.skin.is_some() && !c.cone && !light && deep > DEEP && deep <= DEEPEST;
+        if funnel {
+            let across = c.size[0].hypot(c.size[1]) + 2.0 * WIDENS * (exit - FUNNEL);
+            made.push(format!("{} is {} mm behind the skin, so its opening widens to a funnel about {} mm wide outside, for the plug to reach it", p.name, say(deep), say(across.round())));
+        } else if deep > DEEP && !matches!(p.opening.kind.as_str(), "screen" | "display" | "led" | "light") {
             warnings.push(format!("{} is {} mm behind the wall: check that what goes in reaches it, or turn the part so it is nearer", p.name, say(deep)));
         }
         let (w, h) = (say(c.size[0]), say(c.size[1]));
@@ -273,7 +313,31 @@ pub fn make(m: &mut Maker) -> Result<(), String> {
             };
             Shape::Extrude { profile, distance: mm(length), symmetric: false, round: Num::ZERO }
         };
-        cuts.push(place(Node::Exact(shape), On::Part(m.things[p.thing].name.clone()), mm3(p.opening.at), p.opening.out, Some(p.opening.across)));
+        let on = |node: Node| place(node, On::Part(m.things[p.thing].name.clone()), mm3(p.opening.at), p.opening.out, Some(p.opening.across));
+        if funnel {
+            // A cone from where the plug's end is, and a wall round it.
+            let far = exit + PAST_WALL;
+            let cone = |from: f64, more: f64| {
+                let r = c.size[0].hypot(c.size[1]) / 2.0 + more;
+                let at = |t: f64| r + WIDENS * (t - FUNNEL).max(0.0);
+                let points = if from < FUNNEL { vec![[0.0, from], [r, from], [r, FUNNEL], [at(far), far], [0.0, far]] } else { vec![[0.0, from], [r, from], [at(far), far], [0.0, far]] };
+                let points = points.into_iter().map(|p| p.map(mm)).collect();
+                Shape::Revolve { profile: Profile::Polygon { plane: OriginPlane::XZ, offset: Num::ZERO, points }, origin: mm3([0.0; 3]), axis: mm3([0.0, 0.0, 1.0]), degrees: 360.0.into(), round: Num::ZERO }
+            };
+            let wall = m.value(super::WALL);
+            let lined = |by: f64| on(super::field(cone(FUNNEL - wall - by, (wall + by) * 1.0f64.hypot(WIDENS))));
+            liners.push(super::fasten::by_the_wall(m, lined));
+            funnels.push(lined(3.0));
+            cuts.push(on(Node::Exact(cone(FUNNEL, 0.0))));
+        }
+        cuts.push(on(Node::Exact(shape)));
+    }
+    if !liners.is_empty() {
+        let clear = |way: &str| super::cut(super::union(liners.clone()), if m.defines(way) { vec![uses(way)] } else { vec![] });
+        let (low, high) = (clear(super::WAY_IN), clear(super::WAY_UP));
+        m.base.push(low);
+        m.lid.push(high);
+        m.funnels = funnels;
     }
     m.cuts.extend(cuts);
     m.report.made.extend(made);

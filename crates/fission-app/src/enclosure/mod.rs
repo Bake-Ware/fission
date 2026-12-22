@@ -48,6 +48,9 @@ pub type Vec3 = [f64; 3];
 pub struct Options {
     /// The bodies to go in it, by name; none: every library part.
     pub parts: Vec<String>,
+    /// The openings to make, by kind or name (`usb-c`, `power`); none given:
+    /// all of them.
+    pub ports: Option<Vec<String>>,
     /// A given outer skin: a body or a defined node of the design.
     pub skin: Option<String>,
     /// Or the outside of a box of this size, round nothing in particular.
@@ -87,6 +90,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             parts: vec![],
+            ports: None,
             skin: None,
             size: None,
             style: Style::Box,
@@ -222,6 +226,11 @@ pub(crate) fn dir3(v: Vec3) -> [Num; 3] {
     v.map(|x| Num::Value((x * 1e7).round() / 1e7 + 0.0))
 }
 
+/// Turned `degrees` about the z axis.
+pub(crate) fn spun(node: Node, degrees: f64) -> Node {
+    Node::Move { node: Box::new(node), by: [Num::ZERO, Num::ZERO, Num::ZERO], axis: mm3([0.0, 0.0, 1.0]), degrees: mm(degrees), about: mm3([0.0; 3]) }
+}
+
 /// An upright column from z = 0 up to `height` (down, when negative), as a
 /// shape to Place.
 pub(crate) fn rod(radius: impl Into<Num>, from: f64, height: f64) -> Shape {
@@ -287,6 +296,15 @@ pub(crate) struct Maker<'a> {
     /// How low and how high what a grown case holds goes, along its up.
     pub ends: (f64, f64),
     pub report: Report,
+    /// The skin is a mesh from a file, or has one in it: its outside is to
+    /// stay as it is wherever that can be.
+    pub sculpt: bool,
+    /// And it has nothing flat to stand on at the base's end, so the base is
+    /// printed standing on the split.
+    pub on_split: bool,
+    /// The funnels of openings deep behind the skin, with their walls: the
+    /// lip leaves off round them.
+    pub funnels: Vec<Node>,
     /// Fixed nodes to go into the base and the lid, and exact cutters.
     pub base: Vec<Node>,
     pub lid: Vec<Node>,
@@ -362,6 +380,22 @@ impl Maker<'_> {
         let Some(first) = (0..=steps).find(inside) else { return Ok(None) };
         let last = (first..=steps).find(|i| !inside(i)).map_or(steps, |i| i - 1);
         Ok(Some((if first == 0 { 0.0 } else { at(first - 1, first) }, if last == steps { reach } else { at(last, last + 1) })))
+    }
+
+    /// Which way out of a post, seen along `frame`'s z axis, there is most
+    /// room to put something in from the side: in degrees about it, `from`
+    /// its axis. None if there is none.
+    pub fn way_out(&self, frame: &Isometry, from: f64) -> Result<Option<f64>, String> {
+        const WAYS: usize = 24;
+        let at = |i: usize, r: f64| {
+            let (s, c) = (i as f64 * std::f64::consts::TAU / WAYS as f64).sin_cos();
+            frame.apply([r * c, r * s, 0.0])
+        };
+        let points: Vec<Vec3> = (0..WAYS).flat_map(|i| [at(i, from), at(i, from + 6.0)]).collect();
+        let d = self.distance(&uses(SKIN), &points)?;
+        let room: Vec<f64> = d.chunks_exact(2).map(|d| -d[0].max(d[1]) - self.value(WALL)).collect();
+        let best = (0..WAYS).max_by(|a, b| room[*a].total_cmp(&room[*b])).expect("there are ways");
+        Ok((room[best] > 0.5).then(|| best as f64 * 360.0 / WAYS as f64))
     }
 
     /// The box round some nodes' meshes in the case's own coordinates.
@@ -523,7 +557,7 @@ pub fn make(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], options: 
     doc.scene = Some(was.or(doc.scene.as_ref().filter(|s| !s.define.is_empty())).map_or_else(Scene::default, kept));
     doc.scene.as_mut().unwrap().cell = mm(options.cell);
 
-    let mut m = Maker { kernel, bodies, doc, options, things, frame, ends: (0.0, 0.0), report, base: vec![], lid: vec![], cuts: vec![], trees: Default::default() };
+    let mut m = Maker { kernel, bodies, doc, options, things, frame, ends: (0.0, 0.0), report, sculpt: false, on_split: false, funnels: vec![], base: vec![], lid: vec![], cuts: vec![], trees: Default::default() };
     m.knob(WALL, options.wall, 2.0, "Wall", (0.8, 5.0, 0.1));
     m.knob(CLEARANCE, options.clearance, 0.5, "Clearance", (0.1, 2.0, 0.05));
     if !m.things.is_empty() {
@@ -573,7 +607,17 @@ impl Maker<'_> {
 
 /// The scene's pieces, from everything that was made for them.
 fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Document, Report) {
+    let sculpt = m.sculpt;
     let shell = |m: &mut Maker, name: &str, inside: Vec<Node>| {
+        if sculpt {
+            // All that is made is the hollow, and that is cut out of the
+            // sculpt once: nothing is joined on to its surface.
+            if inside.is_empty() {
+                return cut(uses(SKIN), vec![uses(INSIDE)]);
+            }
+            m.define(name, union(inside));
+            return cut(uses(SKIN), vec![cut(uses(INSIDE), vec![uses(name)])]);
+        }
         let shell = Node::Shell { node: Box::new(uses(SKIN)), thickness: WALL.into() };
         if inside.is_empty() {
             return shell;
@@ -599,6 +643,19 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
     }
     let (in_base, in_lid) = (std::mem::take(&mut m.base), std::mem::take(&mut m.lid));
     let (down, up) = (m.up().map(|x| -x), m.up());
+    // A box stands on its floor, open side up. A head would stand on its
+    // crown: it goes on the split, unless it has something to stand on.
+    let stands = split.is_none() || !m.on_split;
+    let base_up = if stands { up } else { down };
+    let lid_up = if !sculpt || contact(&m, up) { down } else { up };
+    if !stands || lid_up == up {
+        let which = match (stands, lid_up == up) {
+            (false, true) => "the base and the lid are",
+            (false, false) => "the base is",
+            _ => "the lid is",
+        };
+        m.report.made.push(format!("{which} printed standing on the split, as nothing else of the sculpt is flat{}", if lid_up == up && !split.is_some_and(|s| s.reaching.is_empty()) { "; the lid's lip then needs support, or --lip 0" } else { "" }));
+    }
     let mut pieces = Vec::new();
     let mut piece = |name: &str, node: Node, up: Vec3| {
         let look = looks.iter().find(|p| p.name == name);
@@ -620,7 +677,7 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
             };
             let (base_holes, lid_holes) = (holes(&mut m, BASE_HOLES, &split.base_cuts), holes(&mut m, LID_HOLES, &split.lid_cuts));
             let node = cut(shell(&mut m, IN_BASE, in_base), [vec![uses(ABOVE)], base_holes, cutters.clone()].concat());
-            piece(BASE, node, up);
+            piece(BASE, node, base_up);
             let lid = cut(shell(&mut m, IN_LID, in_lid), vec![uses(BELOW)]);
             // What goes down into the base is joined on after the cut.
             let mut reaching = split.reaching.clone();
@@ -629,11 +686,28 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
                 reaching.push(uses(HOOKS));
             }
             let whole = if reaching.is_empty() { lid } else { union([vec![lid], reaching].concat()) };
-            piece(LID, cut(whole, [lid_holes, cutters].concat()), down);
+            piece(LID, cut(whole, [lid_holes, cutters].concat()), lid_up);
         }
     }
     m.doc.scene.as_mut().unwrap().pieces = pieces;
     (m.doc, m.report)
+}
+
+/// Whether the skin has something flat to stand on, with `way` down.
+fn contact(m: &Maker, way: Vec3) -> bool {
+    /// Less than this, in mm², is standing on a point.
+    const LEAST: f64 = 100.0;
+    const NEAR: f64 = 0.3;
+    let Ok((mesh, _)) = m.tree(&uses(SKIN)).and_then(|t| m.kernel.mesh_scene(&t, crate::worker::DISPLAY_TOLERANCE, 0.0).map_err(|e| e.to_string())) else { return true };
+    let at = |i: u32| mesh.positions[i as usize].map(f64::from);
+    let far = mesh.positions.iter().map(|p| dot(p.map(f64::from), way)).fold(f64::NEG_INFINITY, f64::max);
+    let low = |t: &&[u32]| t.iter().all(|&i| dot(at(i), way) > far - NEAR);
+    let area = |t: &[u32]| {
+        let [a, b, c] = [at(t[0]), at(t[1]), at(t[2])];
+        let (u, v): (Vec3, Vec3) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+        dot([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]], way) / 2.0
+    };
+    mesh.indices.chunks_exact(3).filter(low).map(area).sum::<f64>() > LEAST
 }
 
 /// A Place, in short.

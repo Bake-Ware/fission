@@ -89,7 +89,7 @@ the gap: the knob example's ball hangs 3 mm clear of its base.
 - A Shell follows the body's distance, which reads short near joins inside the
   body, so walls there come out thicker, never thinner.
 - A body with a step no field can express (an edge fillet, a thread, a loft,
-  an import) is converted from its mesh instead of from its recipe: exact to
+  a STEP import) is converted from its mesh instead of from its recipe: exact to
   the mesh's 0.02 mm, with that mesh's facets.
 - Where a shallow sharp rim passes through a cell, the mesher can leave a few
   edges shared by four triangles (the knob's bore has four at export size).
@@ -113,6 +113,10 @@ Everything is in `crates/fission-field`, pure Rust:
   where the surface's tangent planes meet, so edges stay sharp. Empty space is
   skipped in blocks, and cells are sampled on every core.
 - `sampled.rs`: distance to a triangle mesh, for bodies with no recipe.
+- `mend.rs`: what is wrong with a mesh from a file, and putting it right.
+- `sculpt.rs`: distance to that mesh and which side of it a point is on: a tree
+  over its triangles, winding number for the side, a grid of distances near the
+  surface. See [meshes.md](meshes.md).
 - `fields.rs`: `Fields`, a `Kernel` of field bodies alone.
 - `hybrid.rs`: `Hybrid<K>`, any `Kernel` with field bodies beside its own. The
   app runs `Hybrid<Occt>`.

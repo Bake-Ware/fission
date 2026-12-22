@@ -161,7 +161,7 @@ impl<K: Kernel> Hybrid<K> {
 
     /// Whether a mesh from a file is part of a node's surface and can stay
     /// the mesh it is there, instead of being meshed again from a field.
-    fn keeps(&self, tree: &Tree<Solid<K::Solid>>) -> bool {
+    pub fn keeps(&self, tree: &Tree<Solid<K::Solid>>) -> bool {
         match tree {
             Tree::Solid(body) => body.is_sculpt(),
             Tree::Moved { node, .. } | Tree::Beside { node, .. } | Tree::Measured { node, .. } | Tree::Shell { node, .. } => self.keeps(node),
@@ -318,7 +318,7 @@ impl<K: Kernel> Scene<'_, K> {
         /// Places looked at on each.
         const PLACES: usize = 20_000;
         /// Nearer than this to where it was, it is still the same triangles.
-        const SAME: f64 = 5e-5;
+        const SAME: f64 = 1.5 * LEAST_EDGE;
         /// The scene means the surface to be here if it is solid this far in
         /// and air this far out.
         const HAIR: f64 = 0.02;
@@ -400,6 +400,10 @@ impl<K: Kernel> Scene<'_, K> {
     }
 }
 
+/// Edges shorter than this, in mm, are dropped from a scene that keeps a
+/// mesh from a file.
+const LEAST_EDGE: f64 = 2e-4;
+
 /// How many of a group's nodes, from the first, are put together with a
 /// blended seam among them: up to the last of those it can only be a field.
 fn blended<S>(nodes: &[(Tree<S>, f64)]) -> usize {
@@ -429,7 +433,13 @@ pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Sol
     let cell = if how.cell > 0.0 && how.cell.is_finite() { how.cell } else { 0.0 };
     let mut scene = Scene { kernel, how: Meshing { cell, ..how }, widest: thinnest(tree) / 3f64.sqrt(), made: Vec::new(), report: SceneReport::default() };
     let whole = scene.eval(tree)?;
-    let (solid, specks) = scene.as_exact(whole)?.without_specks();
+    let mut solid = scene.as_exact(whole)?;
+    // Cutting a fine mesh leaves edges so short that a file's rounding would
+    // fold their triangles over.
+    if how.careful && kernel.keeps(tree) {
+        solid = solid.without_short_edges(LEAST_EDGE);
+    }
+    let (solid, specks) = solid.without_specks();
     if (how.stop)() {
         return Err(KernelError::Stopped);
     }

@@ -139,18 +139,30 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
     let cutters: Vec<_> = trees.collect();
     let measure = |tree: &_, points: &[Vec3]| fission_kernel::Kernel::scene_distance(kernel, tree, points).map_err(|e| e.to_string());
 
+    // Under every bump of a sculpt the hollow is as round as its cells are small.
+    let slack = if kernel.keeps(&skin) { SLACK.max(0.2 * doc.scene_cell().unwrap_or(Ok(0.0))?) } else { SLACK };
+
     // Which way it opens: the lid is printed the other way up.
-    let up = printed.iter().find(|p| p.name != LID).and_then(|p| p.up).unwrap_or([0.0, 0.0, 1.0]);
+    // The way in is drawn along it; a piece may be printed another way up.
+    let way = scene.define.iter().find(|d| d.name == super::WAY_IN).and_then(|d| match &d.node {
+        Node::Union { nodes, .. } => nodes.iter().find_map(|n| if let Node::Column { along, .. } = n { Some(along.clone()) } else { None }),
+        _ => None,
+    });
+    let way = way.and_then(|w| w.iter().map(|n| if let fission_model::Num::Value(v) = n { Some(*v) } else { None }).collect::<Option<Vec<f64>>>()).and_then(|w| w.try_into().ok());
+    let up = way.or_else(|| printed.iter().find(|p| p.name != LID).and_then(|p| p.up)).unwrap_or([0.0, 0.0, 1.0]);
     let frame = Isometry::frame([0.0; 3], up, None).ok_or("the case has no up")?;
 
     for p in printed {
         let (lo, hi) = own_bounds(&p.mesh, &frame).ok_or_else(|| format!("{} is empty", p.name))?;
-        let mut piece = PieceCheck { name: p.name.clone(), closed: p.report.closed, loose: p.report.pieces, size: std::array::from_fn(|k| tidy(hi[k] - lo[k])), volume: p.mesh.volume, wall: None, thinnest_at: None };
+        let mut piece = PieceCheck { name: p.name.clone(), closed: p.report.closed, loose: if printed.len() > 1 { p.report.pieces - p.report.hollows.min(p.report.pieces) } else { p.report.pieces }, size: std::array::from_fn(|k| tidy(hi[k] - lo[k])), volume: p.mesh.volume, wall: None, thinnest_at: None };
         if !p.report.closed {
             out.problems.push(format!("{} isn't closed ({} open edges, {} shared by more than two triangles)", p.name, p.report.open_edges, p.report.shared_edges));
         }
         let hollow = printed.len() == 1 && p.report.genus < 0;
-        if p.report.pieces != 1 && !hollow {
+        if printed.len() > 1 && p.report.hollows > 0 {
+            out.notes.push(format!("{} has {} closed inside it, with no way in: solid enough, but powder or resin would stay in there", p.name, if p.report.hollows == 1 { "a pocket".into() } else { format!("{} pockets", p.report.hollows) }));
+        }
+        if p.report.pieces - p.report.hollows.min(p.report.pieces - 1) != 1 && !hollow {
             let loose: Vec<String> = loose(&p.mesh, &frame).iter().skip(1).take(3).map(|(size, at)| format!("{} x {} x {} mm at {}", say(size[0]), say(size[1]), say(size[2]), spot(*at))).collect();
             out.problems.push(format!("{} is in {} pieces, not one; apart from the largest: {}", p.name, p.report.pieces, loose.join(", ")));
         }
@@ -170,7 +182,7 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         let thick = everywhere(&at, |p| thickness(&solid, p, ways[&p.map(f64::to_bits)], 4.0 * wall));
         // What is thin only as the rim of a hole is no thin wall.
         let cutters = &cutters[usize::from(p.name == LID)];
-        let thin: Vec<usize> = (0..at.len()).filter(|i| thick[*i] < wall - SLACK).collect();
+        let thin: Vec<usize> = (0..at.len()).filter(|i| thick[*i] < wall - slack).collect();
         let rims = if let (false, Some(cutters)) = (thin.is_empty(), cutters) {
             let samples: Vec<Sample> = thin.iter().map(|&i| Sample { at: at[i], out: outside[i].1, thick: thick[i] }).collect();
             rims(&samples, |points| measure(cutters, points), |points| measure(&skin, points))?
@@ -187,7 +199,7 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         }
         if let Some((i, least)) = thick.iter().copied().enumerate().filter(|(i, _)| !rims.contains(i)).min_by(|a, b| a.1.total_cmp(&b.1)) {
             (piece.wall, piece.thinnest_at) = (Some(tidy(least)), Some(at[i].map(tidy)));
-            if least < wall - SLACK {
+            if least < wall - slack {
                 out.problems.push(format!("{}'s wall is only {} mm thick at {}, not {}", p.name, say(least), spot(at[i]), say(wall)));
             }
         }
