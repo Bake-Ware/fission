@@ -90,6 +90,18 @@ impl<S: Clone> Build<'_, S> {
         }
     }
 
+    /// `inner`'s section on the plane a Section names.
+    pub(super) fn section(&self, outer: &Node, inner: Tree<S>, on: &On, at: &Num3, z: &Num3, along: &Num3) -> Result<Tree<S>, String> {
+        let here = |e: String| format!("{}: {e}", outer.label());
+        let along = point(along, &self.values, "along").map_err(here)?;
+        let made = |frame: Isometry, on| Ok(Tree::Section { node: Box::new(inner.clone()), on, frame, along });
+        match self.placed(outer, inner.clone(), on, at, z, &None)? {
+            Tree::Moved { by, .. } => made(by, None),
+            Tree::Beside { of, side, frame, .. } => made(frame, Some(Box::new((*of, side)))),
+            _ => Err(here("a part placed in several copies has no one plane to go by".into())),
+        }
+    }
+
     /// The tree of something that is only measured.
     fn measured(&self, outer: &Node, place: &str, inner: &Node) -> Result<Tree<S>, String> {
         self.within(outer, place, inner, Role::Measured)?.ok_or_else(|| format!("{} > {place}: there is nothing in it", outer.label()))

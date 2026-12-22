@@ -264,8 +264,9 @@ pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> Strin
     };
     let pieces = if report.pieces == 1 { "1 piece".to_string() } else { format!("{} pieces", report.pieces) };
     let cells = if report.fields_meshed > 0 { format!(", field cells {:.3} mm", report.cell) } else { String::new() };
+    let specks = if report.specks > 0 { format!("; {} speck(s) left out", report.specks) } else { String::new() };
     format!(
-        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}",
+        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}{specks}",
         mesh.triangle_count(),
         report.genus,
         mesh.volume,

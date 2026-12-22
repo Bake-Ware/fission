@@ -100,6 +100,24 @@ impl MeshSolid {
         }
     }
 
+    /// The solid without the loose bits no printer can make, and how many
+    /// there were: where a sharp cut just grazes a surface it leaves some.
+    /// A bit is under a fifth of a cubic millimetre, and next to nothing of
+    /// the whole.
+    pub fn without_specks(self) -> (MeshSolid, usize) {
+        if self.0.is_empty() {
+            return (self, 0);
+        }
+        let parts = self.0.decompose();
+        let least = 0.2f64.min(1e-4 * self.volume());
+        let count = parts.len();
+        let kept: Vec<Manifold> = parts.into_iter().filter(|p| p.volume().abs() >= least).collect();
+        match count - kept.len() {
+            0 => (self, 0),
+            specks => (MeshSolid(Rc::new(Manifold::compose(&kept))), specks),
+        }
+    }
+
     /// Shared vertices and triangles, counter-clockwise from outside.
     /// Where the solid pinches (two sheets meeting along an edge or at a
     /// point), it keeps a vertex for each sheet; those are moved a micron

@@ -103,7 +103,10 @@ fn sized(m: &mut Maker, size: [f64; 3]) -> Result<(), String> {
         place(node, On::World, [Num::ZERO, Num::ZERO, Num::ZERO], up, Some(across))
     } else {
         // Round the middle of the parts, which stand on its floor.
-        let on = On::Box { of: Box::new(uses(PARTS)), side: [Num::ZERO, Num::ZERO, Num::Value(-1.0)] };
+        // With room for their plugs, which can be lower than they are.
+        let contents = [vec![uses(PARTS)], (0..m.things.len()).flat_map(|i| super::openings::stubs(m, i)).collect()].concat();
+        m.define(CONTENTS, union(contents));
+        let on = On::Box { of: Box::new(uses(CONTENTS)), side: [Num::ZERO, Num::ZERO, Num::Value(-1.0)] };
         place(node, on, [Num::ZERO, Num::ZERO, format!("-({WALL} + {CLEARANCE})").as_str().into()], up, Some(across))
     };
     m.define(SKIN, node);

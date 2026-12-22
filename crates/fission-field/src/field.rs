@@ -103,6 +103,9 @@ enum Node {
     Cuboid { center: Vec3, half: Vec3, round: f64 },
     Ellipsoid { center: Vec3, radii: Vec3 },
     Tube(Arc<Tube>),
+    /// What of `a` lies on the plane `flat . p = level`, carried along
+    /// `along`, whose length is such that `flat . along` is 1.
+    Section { a: Field, flat: Vec3, level: f64, along: Vec3 },
     /// `a`, but how deep a point is in it is measured from a mesh of its
     /// surface.
     Measured { a: Field, mesh: Arc<MeshSdf> },
@@ -611,6 +614,12 @@ fn bounds_of(node: &Node) -> Box3 {
         Node::RoundCone { a, b, ra, rb } => box_of([a.map(|c| c - ra), a.map(|c| c + ra), b.map(|c| c - rb), b.map(|c| c + rb)]),
         Node::Cuboid { center, half, .. } => Some((std::array::from_fn(|k| center[k] - half[k]), std::array::from_fn(|k| center[k] + half[k]))),
         Node::Shared { a, .. } | Node::Measured { a, .. } => a.bounds(),
+        // Without end, as far as anything here goes.
+        Node::Section { a, along, .. } => a.bounds().and_then(|(lo, hi)| {
+            const FAR: f64 = 1000.0;
+            let past = |c: Vec3| [add_scaled(c, *along, FAR), add_scaled(c, *along, -FAR)];
+            box_of(corners((lo, hi)).flat_map(past))
+        }),
     }
 }
 
@@ -668,12 +677,13 @@ impl Field {
         let steepness = match &node {
             Node::Bool { a, b, edge, .. } => if *edge == Edge::Sharp { 1.0f64 } else { 3.0 }.max(a.0.steepness).max(b.0.steepness),
             Node::Blend { parts, .. } => parts.iter().map(|f| f.0.steepness).fold(3.0, f64::max),
-            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } => a.0.steepness,
+            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } | Node::Section { a, .. } => a.0.steepness,
             Node::Swell { a, near, by, reach } => 2.0 * swell_slope(a, near, *by, *reach),
             _ => 1.0,
         };
         let joined = match &node {
             Node::Bool { .. } | Node::Blend { .. } | Node::Measured { .. } => true,
+            Node::Section { a, .. } => a.0.joined,
             Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Swell { a, .. } | Node::Shared { a, .. } => a.0.joined,
             _ => false,
         };
@@ -863,6 +873,18 @@ impl Field {
         Ok(Field::new(Node::Sampled { mesh: Arc::new(MeshSdf::new(mesh)?), off }))
     }
 
+    /// What of it lies on the plane through `at` square to `normal`, carried
+    /// along `along` both ways without end.
+    pub fn section(&self, at: Vec3, normal: Vec3, along: Vec3) -> Result<Field, String> {
+        let flat = unit(normal).ok_or("a section's plane has no direction")?;
+        let along = unit(along).ok_or("a section needs a direction to go on in")?;
+        let lean = dot(flat, along);
+        if lean.abs() < 0.05 {
+            return Err("a section can't go on along its own plane".into());
+        }
+        Ok(Field::new(Node::Section { a: self.clone(), flat, level: dot(flat, at), along: along.map(|x| x / lean) }))
+    }
+
     /// The same solid, but how deep a point is in it is measured from a mesh
     /// of its surface with cells of this size, not from its pieces: a join
     /// reads no deeper than the deepest of them, and steps where an eased
@@ -899,7 +921,7 @@ impl Field {
             Node::Sampled { off, .. } => *off,
             Node::Bool { a, b, .. } | Node::Swell { a, near: b, .. } => a.off().max(b.off()),
             Node::Blend { parts, .. } => parts.iter().map(Field::off).fold(0.0, f64::max),
-            Node::Shell { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } => a.off(),
+            Node::Shell { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } | Node::Section { a, .. } => a.off(),
             Node::Moved { a, scale, .. } => scale * a.off(),
             _ => 0.0,
         }
@@ -964,6 +986,7 @@ impl Field {
             Node::Grow { a, by } => Field::new(Node::Grow { a: a.eased(edge), by: *by }),
             Node::Swell { a, near, by, reach } => a.eased(edge).swollen(near, *by, *reach),
             Node::Shared { a, .. } => a.eased(edge).shared(),
+            Node::Section { a, flat, level, along } => Field::new(Node::Section { a: a.eased(edge), flat: *flat, level: *level, along: *along }),
             // Its edges are its surface's, which is made already.
             Node::Measured { .. } => self.clone(),
         }
@@ -1051,6 +1074,8 @@ impl Field {
             Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii).0,
             Node::Tube(tube) => tube.distance(p).0,
             Node::Shared { a, id } => once(*id, p, |s| &mut s.value, || a.eval(p)),
+            // Seen aslant the plane, everything on it is nearer together.
+            Node::Section { a, flat, level, along } => a.eval(add_scaled(p, *along, level - dot(*flat, p))) / dot(*along, *along).sqrt(),
             Node::Measured { a, mesh } => {
                 let deep = mesh.distance(p).0;
                 match under(deep) {
@@ -1551,5 +1576,20 @@ mod tests {
         let mesh = crate::mesh::build(&whole.shell(2.0, &[]), 0.5);
         let solid = crate::meshbool::MeshSolid::new(&mesh).unwrap();
         assert_eq!((solid.pieces(), solid.genus()), (2, -1));
+    }
+
+    #[test]
+    fn a_section_goes_straight_on() {
+        // A ball, cut half way up: a rod as wide as it is there.
+        let rod = Field::sphere([0.0; 3], 10.0).section([0.0, 0.0, 6.0], [0.0, 0.0, 2.0], [0.0, 0.0, -1.0]).unwrap();
+        for z in [-50.0, 0.0, 6.0, 80.0] {
+            close(rod.eval([8.0, 0.0, z]), 0.0);
+            assert!(rod.eval([7.0, 0.0, z]) < 0.0 && rod.eval([0.0, 9.0, z]) > 0.0);
+        }
+        // On a plane that leans it is still carried along the axis.
+        let rod = Field::sphere([0.0; 3], 10.0).section([0.0; 3], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]).unwrap();
+        close(rod.eval([10.0 / 2f64.sqrt(), 0.0, 33.0]), 0.0);
+        close(rod.eval([0.0, 10.0, -7.0]), 0.0);
+        assert!(Field::sphere([0.0; 3], 1.0).section([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]).is_err());
     }
 }

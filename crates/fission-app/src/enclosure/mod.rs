@@ -157,6 +157,8 @@ const IN_BASE: &str = "Case base inside";
 const IN_LID: &str = "Case lid inside";
 const BASE_HOLES: &str = "Case base holes";
 const LID_HOLES: &str = "Case lid holes";
+/// What catches in the base, and has to bend to get there.
+const HOOKS: &str = "Case hooks";
 pub const BASE: &str = "Base";
 pub const LID: &str = "Lid";
 
@@ -596,19 +598,24 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
             piece("Case", node, up);
         }
         Some(split) => {
-            let mut holes = |name: &str, cuts: &[Node]| {
+            let holes = |m: &mut Maker, name: &str, cuts: &[Node]| {
                 if cuts.is_empty() {
                     return vec![];
                 }
                 m.define(name, union(cuts.to_vec()));
                 vec![uses(name)]
             };
-            let (base_holes, lid_holes) = (holes(BASE_HOLES, &split.base_cuts), holes(LID_HOLES, &split.lid_cuts));
+            let (base_holes, lid_holes) = (holes(&mut m, BASE_HOLES, &split.base_cuts), holes(&mut m, LID_HOLES, &split.lid_cuts));
             let node = cut(shell(&mut m, IN_BASE, in_base), [vec![uses(ABOVE)], base_holes, cutters.clone()].concat());
             piece(BASE, node, up);
             let lid = cut(shell(&mut m, IN_LID, in_lid), vec![uses(BELOW)]);
             // What goes down into the base is joined on after the cut.
-            let whole = if split.reaching.is_empty() { lid } else { union([vec![lid], split.reaching.clone()].concat()) };
+            let mut reaching = split.reaching.clone();
+            if !split.hooks.is_empty() {
+                m.define(HOOKS, union(split.hooks.clone()));
+                reaching.push(uses(HOOKS));
+            }
+            let whole = if reaching.is_empty() { lid } else { union([vec![lid], reaching].concat()) };
             piece(LID, cut(whole, [lid_holes, cutters].concat()), down);
         }
     }

@@ -98,12 +98,15 @@ impl MeshSdf {
             let [a, b, c] = t.map(|i| points[i as usize]);
             let n = cross(sub(b, a), sub(c, a));
             let len = dot(n, n).sqrt();
-            if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] || len < 1e-14 {
+            if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
                 continue;
             }
+            // One with its corners in a line still joins those on its sides:
+            // without it there would be a slit between them.
             corners.push(t);
-            normals.push(n.map(|x| x / len));
+            normals.push(if len < 1e-14 { [0.0; 3] } else { n.map(|x| x / len) });
         }
+        straighten(&points, &corners, &mut normals);
         MeshSdf::from_corners(points, corners, normals, false)
     }
 
@@ -216,6 +219,59 @@ struct Hit {
     /// From the nearest point to there, and the normal there.
     away: Vec3,
     normal: Vec3,
+}
+
+/// Triangles so thin that their corners' rounding decides which way they
+/// face, which an exact cut leaves here and there, take the way of those
+/// beside them. Their own could be any, and would turn the sign round of
+/// what is nearest their edges.
+fn straighten(points: &[Vec3], corners: &[[u32; 3]], normals: &mut [Vec3]) {
+    const THIN: f64 = 1e-3;
+    let high = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| points[i as usize]);
+        let n = cross(sub(b, a), sub(c, a));
+        let longest = [sub(b, a), sub(c, b), sub(a, c)].map(|e| dot(e, e)).into_iter().fold(0.0, f64::max);
+        (dot(n, n) / longest).sqrt()
+    };
+    let mut thin: Vec<usize> = (0..corners.len()).filter(|&t| high(&corners[t]) < THIN).collect();
+    if thin.is_empty() {
+        return;
+    }
+    let mut known = vec![true; corners.len()];
+    let mut at: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let edges = |t: usize| (0..3).map(move |i| (corners[t][i], corners[t][(i + 1) % 3])).map(|(a, b)| (a.min(b), a.max(b)));
+    for &t in &thin {
+        known[t] = false;
+        edges(t).for_each(|e| {
+            at.entry(e).or_default();
+        });
+    }
+    for t in 0..corners.len() {
+        for e in edges(t) {
+            if let Some(on) = at.get_mut(&e) {
+                on.push(t);
+            }
+        }
+    }
+    // From the sound ones inwards, a row at a time.
+    while !thin.is_empty() {
+        let beside = |t: usize| {
+            let mut sum = [0.0; 3];
+            for e in edges(t) {
+                at[&e].iter().filter(|o| known[**o]).for_each(|o| add_to(&mut sum, normals[*o], 1.0));
+            }
+            let len = dot(sum, sum).sqrt();
+            (len > 1e-6).then(|| sum.map(|x| x / len))
+        };
+        let found: Vec<(usize, Vec3)> = thin.iter().filter_map(|&t| Some((t, beside(t)?))).collect();
+        if found.is_empty() {
+            break;
+        }
+        for (t, n) in found {
+            (normals[t], known[t]) = (n, true);
+        }
+        thin.retain(|t| !known[*t]);
+    }
 }
 
 /// Triangles in groups joined along their edges. Where solids touch, more

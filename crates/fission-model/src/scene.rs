@@ -197,6 +197,18 @@ pub enum Node {
         #[serde(default)]
         blend: Num,
     },
+    /// What of a node lies on a plane, carried straight along `along` both
+    /// ways without end: a wall that is as wide all the way as it is there.
+    /// The plane goes through `at`, square to `z`, counted as in a Place (on
+    /// the world or a Box). To cut or intersect with.
+    Section {
+        node: Box<Node>,
+        #[serde(default)]
+        on: On,
+        at: Num3,
+        z: Num3,
+        along: Num3,
+    },
     /// A node as the one solid it looks like from outside, whatever it is
     /// made of: its surface is meshed, with cells of this size, and how deep
     /// a point is in it is measured from that. For hollowing or shrinking
@@ -359,6 +371,7 @@ impl Node {
             Node::Use(name) => format!("Use \"{name}\""),
             Node::Exact(shape) => format!("Exact {}", shape.label()),
             Node::Place { .. } => "Place".into(),
+            Node::Section { .. } => "Section".into(),
             Node::Column { .. } => "Column".into(),
         }
     }
@@ -374,7 +387,7 @@ impl Node {
                 }
             }
             Node::Exact(_) => {}
-            Node::Place { node, on, .. } => {
+            Node::Place { node, on, .. } | Node::Section { node, on, .. } => {
                 node.visit(defined, deep, measured, f);
                 match on {
                     On::World => {}
@@ -552,6 +565,10 @@ impl<S: Clone> Build<'_, S> {
                     _ => Err(here("only a Box, an Extrude or a Revolve can be exact, and not with a `round`".into())),
                 }
             }
+            Node::Section { node: inner, on, at, z, along } => match self.within(node, "node", inner, role)? {
+                Some(tree) => self.section(node, tree, on, at, z, along).map(Some),
+                None => Ok(None),
+            },
             Node::Place { node: inner, on, at, z, x } => match self.within(node, "node", inner, role)? {
                 Some(tree) => self.placed(node, tree, on, at, z, x).map(Some),
                 None => Ok(None),

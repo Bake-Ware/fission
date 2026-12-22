@@ -10,7 +10,7 @@ use fission_model::{Body, Document};
 use serde::{Deserialize, Serialize};
 
 use super::raster::{flipped, Heights};
-use super::{along, dot, mesh_of, say, tidy, union, uses, Vec3, ABOVE, BASE, BASE_HOLES, BELOW, CLEARANCE, INSIDE, LID, LID_HOLES, OPENINGS, PARTS, SKIN, WALL};
+use super::{along, dot, mesh_of, say, tidy, union, uses, Vec3, ABOVE, BASE, BASE_HOLES, BELOW, CLEARANCE, HOOKS, INSIDE, LID, LID_HOLES, OPENINGS, PARTS, SKIN, WALL};
 use crate::app::{Geometry, Solid};
 use crate::worker::Printed;
 
@@ -98,12 +98,15 @@ fn thickness(solid: &Field, from: Vec3, way: Vec3, most: f64) -> f64 {
     let mut t = STEP;
     while t < most {
         let d = solid.eval(along(from, way, t));
-        if d > 0.0 {
+        // Coming out, it is hardly out yet: each step goes no further than
+        // the surface was. More than that is an edge so sharp that the mesh
+        // doesn't say which side of it this is.
+        if d > 0.0 && d < 2.0 * STEP {
             // Back to the surface it passed.
             return t - d.min(STEP);
         }
         // Nothing of the surface is nearer than that.
-        t += (-d).max(STEP);
+        t += d.abs().max(STEP);
     }
     most
 }
@@ -119,11 +122,13 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         let own: Vec<Node> = own.into_iter().filter(|n| scene.define.iter().any(|d| d.name == *n)).map(uses).collect();
         if own.is_empty() { None } else { Some(union(own)) }
     });
-    let nodes = [Some(uses(SKIN)), Some(uses(INSIDE))].into_iter().chain(cutters.iter().cloned());
+    let hooks = scene.define.iter().any(|d| d.name == HOOKS).then(|| uses(HOOKS));
+    let nodes = [Some(uses(SKIN)), Some(uses(INSIDE)), hooks].into_iter().chain(cutters.iter().cloned());
     let nodes: Vec<Option<Node>> = nodes.collect();
     let mut trees = doc.measured_trees(bodies, &nodes.iter().flatten().collect::<Vec<_>>())?.into_iter();
     let mut trees = nodes.iter().map(|n| n.as_ref().and_then(|_| trees.next())).collect::<Vec<_>>().into_iter();
     let (skin, inside) = (trees.next().flatten().expect("a case has a skin"), trees.next().flatten().expect("and an inside"));
+    let hooks = trees.next().flatten();
     let cutters: Vec<_> = trees.collect();
     let measure = |tree: &_, points: &[Vec3]| fission_kernel::Kernel::scene_distance(kernel, tree, points).map_err(|e| e.to_string());
 
@@ -139,14 +144,17 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         }
         let hollow = printed.len() == 1 && p.report.genus < 0;
         if p.report.pieces != 1 && !hollow {
-            out.problems.push(format!("{} is in {} loose pieces", p.name, p.report.pieces));
+            let loose: Vec<String> = loose(&p.mesh, &frame).iter().skip(1).take(3).map(|(size, at)| format!("{} x {} x {} mm at {}", say(size[0]), say(size[1]), say(size[2]), spot(*at))).collect();
+            out.problems.push(format!("{} is in {} pieces, not one; apart from the largest: {}", p.name, p.report.pieces, loose.join(", ")));
         }
         // Straight in from its outside, wherever that is the skin's.
         let solid = Field::sampled(&p.mesh, 0.0).map_err(|e| format!("{}: {e}", p.name))?;
         let faces: Vec<(Vec3, Vec3)> = p.mesh.indices.chunks_exact(3).filter_map(|t| face(&p.mesh, t)).collect();
         let middles: Vec<Vec3> = faces.iter().map(|f| f.0).collect();
         let on_skin = measure(&skin, &middles)?;
-        let mut outside: Vec<(Vec3, Vec3)> = faces.into_iter().zip(on_skin).filter(|(_, d)| d.abs() < 0.03).map(|(f, _)| f).collect();
+        // Not on an edge, where straight in runs along the other side of it.
+        let under = |(p, n): &(Vec3, Vec3)| solid.eval(along(*p, *n, -0.02)) < -0.01;
+        let mut outside: Vec<(Vec3, Vec3)> = faces.into_iter().zip(on_skin).filter(|(f, d)| d.abs() < 0.03 && under(f)).map(|(f, _)| f).collect();
         let step = outside.len().div_ceil(20_000).max(1);
         outside = outside.into_iter().step_by(step).collect();
         let at: Vec<Vec3> = outside.iter().map(|f| f.0).collect();
@@ -162,7 +170,10 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         } else {
             vec![false; thin.len()]
         };
-        let rims: std::collections::HashSet<usize> = thin.into_iter().zip(rims).filter(|(_, rim)| *rim).map(|(i, _)| i).collect();
+        // Nor is an outer corner, where straight in comes out of the skin again.
+        let ends: Vec<Vec3> = thin.iter().map(|&i| along(at[i], outside[i].1, -thick[i])).collect();
+        let corner: Vec<bool> = measure(&skin, &ends)?.iter().zip(&thin).map(|(d, &i)| -d < 0.3 * thick[i]).collect();
+        let rims: std::collections::HashSet<usize> = thin.into_iter().zip(rims.into_iter().zip(corner)).filter(|(_, (rim, corner))| *rim || *corner).map(|(i, _)| i).collect();
         if let Some((i, least)) = thick.iter().copied().enumerate().filter(|(i, _)| !rims.contains(i)).min_by(|a, b| a.1.total_cmp(&b.1)) {
             (piece.wall, piece.thinnest_at) = (Some(tidy(least)), Some(at[i].map(tidy)));
             if least < wall - SLACK {
@@ -199,7 +210,11 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         }
     }
 
-    assembly(kernel, &frame, &parts, printed, &mut out);
+    let hooks = match hooks {
+        Some(tree) => Some(fission_kernel::Kernel::mesh_scene(kernel, &tree, crate::app::EXPORT_TOLERANCE, 0.0).map_err(|e| format!("the hooks: {e}"))?.0),
+        None => None,
+    };
+    assembly(kernel, &frame, &parts, printed, hooks.as_ref(), &mut out);
     out.fits = out.problems.is_empty();
     Ok(out)
 }
@@ -218,6 +233,8 @@ struct Sample {
 /// the skin: by a rim that ends much nearer the cut than it started.
 fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, skin: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>) -> Result<Vec<bool>, String> {
     const H: f64 = 1e-3;
+    // A hole that leaves the skin at up to 60 degrees from square to it.
+    const RIM: f64 = 0.75;
     let near: Vec<Vec3> = samples.iter().flat_map(|s| (0..4).map(|k| std::array::from_fn(|i| s.at[i] + if k == i + 1 { H } else { 0.0 }))).collect();
     let d = cut(&near)?;
     let nearest: Vec<Vec3> = samples.iter().zip(d.chunks_exact(4)).map(|(s, d)| std::array::from_fn(|k| s.at[k] - d[0] * (d[k + 1] - d[0]) / H)).collect();
@@ -225,7 +242,7 @@ fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, s
     let over: Vec<Vec3> = samples.iter().zip(&nearest).zip(deep).map(|((s, p), deep)| along(*p, s.out, -deep)).collect();
     let left = cut(&over)?;
     // Else something other than a cut made it thin.
-    Ok(samples.iter().zip(d.chunks_exact(4)).zip(left).map(|((s, d), left)| d[0] <= s.thick + SLACK && left < 0.6 * d[0].max(0.02)).collect())
+    Ok(samples.iter().zip(d.chunks_exact(4)).zip(left).map(|((s, d), left)| d[0] <= s.thick + SLACK && left < RIM * d[0].max(0.02)).collect())
 }
 
 /// A triangle's middle and its normal, unless it is a sliver.
@@ -235,6 +252,39 @@ fn face(mesh: &Mesh, t: &[u32]) -> Option<(Vec3, Vec3)> {
     let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
     let len = dot(n, n).sqrt();
     (len > 1e-3).then(|| (std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0), n.map(|x| x / len)))
+}
+
+/// The pieces a mesh is in, the largest first: how big each is along the
+/// case's own axes, and where its middle is.
+fn loose(mesh: &Mesh, frame: &Isometry) -> Vec<(Vec3, Vec3)> {
+    fn root(of: &mut [u32], mut i: u32) -> u32 {
+        while of[i as usize] != i {
+            of[i as usize] = of[of[i as usize] as usize];
+            i = of[i as usize];
+        }
+        i
+    }
+    let mut first = std::collections::HashMap::new();
+    let mut of: Vec<u32> = mesh.positions.iter().enumerate().map(|(i, p)| *first.entry(p.map(f32::to_bits)).or_insert(i as u32)).collect();
+    for t in mesh.indices.chunks_exact(3) {
+        for i in 1..3 {
+            let (a, b) = (root(&mut of, t[0]), root(&mut of, t[i]));
+            of[a as usize] = b;
+        }
+    }
+    let back = frame.inverse();
+    let mut boxes: std::collections::HashMap<u32, (Vec3, Vec3)> = Default::default();
+    for (i, p) in mesh.positions.iter().enumerate() {
+        let p = back.apply(p.map(f64::from));
+        let (lo, hi) = boxes.entry(root(&mut of, i as u32)).or_insert((p, p));
+        for k in 0..3 {
+            (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+        }
+    }
+    let mut out: Vec<(Vec3, Vec3)> = boxes.into_values().map(|(lo, hi)| (std::array::from_fn(|k| hi[k] - lo[k]), frame.apply(std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0)))).collect();
+    let big = |s: &Vec3| s[0] * s[1] * s[2];
+    out.sort_by(|a, b| big(&b.0).total_cmp(&big(&a.0)));
+    out
 }
 
 fn spot(p: Vec3) -> String {
@@ -279,7 +329,7 @@ fn in_the_way(bottom: &Heights, there: &Heights) -> Option<(f64, [f64; 2])> {
 
 /// Whether everything can be lowered into its place: the parts into the
 /// base, in some order, and the lid over them.
-fn assembly(kernel: &Geometry, frame: &Isometry, parts: &[(String, Mesh)], printed: &[Printed], out: &mut Check) {
+fn assembly(kernel: &Geometry, frame: &Isometry, parts: &[(String, Mesh)], printed: &[Printed], hooks: Option<&Mesh>, out: &mut Check) {
     let Some(base) = printed.iter().find(|p| p.name == BASE) else {
         if !parts.is_empty() {
             out.problems.push("the case is one closed piece, so nothing can be put in it: give it a lid".into());
@@ -351,6 +401,19 @@ fn assembly(kernel: &Geometry, frame: &Isometry, parts: &[(String, Mesh)], print
         for ((name, _), (high, _)) in parts.iter().zip(&maps) {
             if let Some((by, at)) = in_the_way(&low, high) {
                 out.problems.push(format!("the lid can't be put on: it is {} mm lower than the top of {name}, {}", say(by), world(at)));
+            }
+        }
+        let mut base_top = base_top;
+        if let Some(hooks) = hooks {
+            // A hook bends to pass what it catches under, which is less than
+            // half of it.
+            let own = top(hooks);
+            let at: Vec<usize> = (0..own.top.len()).filter(|i| own.top[*i].is_finite()).collect();
+            let rows = own.size[1];
+            let under = |i: usize| -low.top[(rows - 1 - i / own.size[0]) * own.size[0] + i % own.size[0]];
+            let caught = at.iter().filter(|i| base_top.top[**i] - under(**i) > SLACK).count();
+            if 2 * caught < at.len() {
+                at.iter().for_each(|i| base_top.top[*i] = f64::NEG_INFINITY);
             }
         }
         if let Some((by, at)) = in_the_way(&low, &base_top) {

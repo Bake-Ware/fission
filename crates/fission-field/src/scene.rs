@@ -92,6 +92,14 @@ impl<K: Kernel> Hybrid<K> {
                 }
                 self.node_field(node)?.shell(*thickness, &[])
             }
+            Tree::Section { node, on, frame, along } => {
+                let by = match on {
+                    Some(on) => self.beside(&on.0, on.1, frame)?,
+                    None => *frame,
+                };
+                let normal = std::array::from_fn(|r| by.turn[r][2]);
+                self.node_field(node)?.section(by.shift, normal, *along).map_err(failed)?
+            }
             Tree::Measured { node, cell } => {
                 if !(*cell > 0.0 && cell.is_finite()) {
                     return Err(failed("measuring a node takes cells of some size".into()));
@@ -131,7 +139,7 @@ impl<K: Kernel> Hybrid<K> {
                 let blended = nodes.iter().skip(1).rposition(|(_, blend)| *blend != 0.0).map_or(0, |i| i + 2);
                 nodes[blended..].iter().all(|(n, _)| self.only_fields(n))
             }
-            Tree::Shape(_) | Tree::Column(_) | Tree::Measured { .. } | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => true,
+            Tree::Shape(_) | Tree::Column(_) | Tree::Section { .. } | Tree::Measured { .. } | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => true,
         }
     }
 
@@ -179,7 +187,7 @@ impl<K: Kernel> Scene<'_, K> {
             Tree::Shared(shared) if !self.kernel.only_fields(&shared.node) => self.eval(&shared.node)?,
             Tree::Shared(_) => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
             // Only a field can be these, so everything under them is one.
-            Tree::Shape(_) | Tree::Column(_) | Tree::Measured { .. } | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
+            Tree::Shape(_) | Tree::Column(_) | Tree::Section { .. } | Tree::Measured { .. } | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
             Tree::Combine { op, nodes } => {
                 // Up to the last blended seam it can only be a field.
                 let blended = nodes.iter().skip(1).rposition(|(_, blend)| *blend != 0.0).map_or(0, |i| i + 2);
@@ -253,7 +261,7 @@ fn thinnest<S>(tree: &Tree<S>) -> f64 {
         Tree::Solid(_) | Tree::Shape(_) | Tree::Exact(_) | Tree::Column(_) => f64::INFINITY,
         Tree::Combine { nodes, .. } => nodes.iter().map(|(n, _)| thinnest(n)).fold(f64::INFINITY, f64::min),
         Tree::Shell { node, thickness } => thinnest(node).min(*thickness),
-        Tree::Moved { node, .. } | Tree::Beside { node, .. } | Tree::Measured { node, .. } => thinnest(node),
+        Tree::Moved { node, .. } | Tree::Beside { node, .. } | Tree::Measured { node, .. } | Tree::Section { node, .. } => thinnest(node),
         Tree::Shared(shared) => thinnest(&shared.node),
         // Shrinking a wall takes from both its sides.
         Tree::Grow { node, by } | Tree::Swell { node, by, .. } => match thinnest(node) + 2.0 * by.min(0.0) {
@@ -268,7 +276,7 @@ pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Sol
     let cell = if how.cell > 0.0 && how.cell.is_finite() { how.cell } else { 0.0 };
     let mut scene = Scene { kernel, how: Meshing { cell, ..how }, widest: thinnest(tree) / 3f64.sqrt(), report: SceneReport::default() };
     let whole = scene.eval(tree)?;
-    let solid = scene.as_exact(whole)?;
+    let (solid, specks) = scene.as_exact(whole)?.without_specks();
     if (how.stop)() {
         return Err(KernelError::Stopped);
     }
@@ -277,6 +285,7 @@ pub(crate) fn mesh_scene<K: Kernel>(kernel: &Hybrid<K>, tree: &Tree<Solid<K::Sol
         return Err(failed("the scene came out empty".into()));
     }
     let mut report = scene.report;
+    report.specks = specks;
     report.pieces = solid.pieces();
     report.genus = solid.genus();
     // Creases split faces for display; the mesher's own cell size if one

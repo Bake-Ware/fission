@@ -236,6 +236,10 @@ pub enum Tree<S> {
     /// from -1 to 1 along each (0: the middle). `frame`'s shift counts from
     /// there, along those axes too.
     Beside { node: Box<Tree<S>>, of: Box<Tree<S>>, side: Vec3, frame: Isometry },
+    /// What of the node lies on a plane, carried along `along` both ways
+    /// without end. The plane is z = 0 of `frame`, which with an `on` counts
+    /// from a point of the box round that, as for [`Tree::Beside`].
+    Section { node: Box<Tree<S>>, on: Option<Box<(Tree<S>, Vec3)>>, frame: Isometry, along: Vec3 },
     /// Grown by `by` where it touches `near`, easing off to nothing `reach`
     /// mm away from it.
     Swell { node: Box<Tree<S>>, near: Box<Near<S>>, by: f64, reach: f64 },
@@ -349,4 +353,7 @@ pub struct SceneReport {
     /// Separate pieces, and the genus (holes through) of the whole.
     pub pieces: usize,
     pub genus: i32,
+    /// Loose bits too small to print, left out.
+    #[serde(default)]
+    pub specks: usize,
 }
