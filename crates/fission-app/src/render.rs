@@ -94,7 +94,7 @@ pub fn body_colors(doc: &Document, bodies: &[worker::MeshBody]) -> Vec<[f32; 4]>
 /// Render the design as built; the summary line, and whether any feature failed.
 pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Result<(String, bool), String> {
     let mut regen = kernel.regenerate(doc, None)?;
-    let failed = crate::report_problems(doc, &regen.status);
+    let failed = crate::report_problems(doc, &regen.status) || (doc.scene.is_some() && regen.scene.is_none());
     for e in &regen.errors {
         eprintln!("fission: {e}");
     }

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod curve;
 mod expr;
+pub mod knobs;
 mod num;
 mod params;
 mod history;
@@ -18,6 +19,7 @@ pub mod scene;
 pub use scene::{Node, Scene};
 pub use curve::{Curve3, Path3d};
 pub use expr::{evaluate, evaluate_with, names_in, Quantity};
+pub use knobs::{Knob, KnobState};
 pub use num::{Num, Num3};
 pub use params::{dim_key, Driven, Field, Parameter};
 pub use history::History;

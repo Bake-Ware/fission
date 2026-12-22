@@ -522,7 +522,7 @@ fn construction_planes_follow_the_marker_and_suppression() {
 }
 
 fn param(name: &str, expression: &str) -> Parameter {
-    Parameter { name: name.into(), expression: expression.into(), quantity: crate::Quantity::Length, comment: String::new() }
+    Parameter { name: name.into(), expression: expression.into(), quantity: crate::Quantity::Length, comment: String::new(), knob: None }
 }
 
 #[test]
@@ -756,7 +756,7 @@ fn joint_turns_its_bodies_within_limits() {
 fn joint_value_set_through_its_parameter() {
     let mut doc = two_boxes();
     let j = hinge(&mut doc, 0.0);
-    doc.parameters.push(Parameter { name: "fold".into(), expression: "-30 deg".into(), quantity: Quantity::Angle, comment: String::new() });
+    doc.parameters.push(Parameter { name: "fold".into(), expression: "-30 deg".into(), quantity: Quantity::Angle, comment: String::new(), knob: None });
     doc.features[j].exprs.insert("value".into(), "fold".into());
     assert!(doc.apply_expressions().is_empty());
     assert_eq!(doc.joint("").unwrap().value, -30.0);

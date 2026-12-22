@@ -2,6 +2,7 @@ mod animate;
 mod app;
 mod export;
 mod gizmo;
+mod knobs;
 mod motion;
 mod png;
 mod render;
@@ -37,6 +38,11 @@ usage:
                      [--fov DEG] [--dark] [--no-grid]
                                         render one still headless; frames the whole
                                         model unless a box is given
+  fission-app knobs <design> [--json]   list the design's knobs: the values it offers to turn
+  fission-app knobs <design> --set KNOB=VALUE... [--out FILE.fission]
+                                        turn knobs and save the design, once it's known to
+                                        build. export, render, interfere and animate take
+                                        --set too, for that one run; the file stays as it is
   fission-app install-desktop           add a launcher + icon to ~/.local/share";
 
 fn main() -> ExitCode {
@@ -45,16 +51,21 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("export") => {
+            let (args, sets) = match knobs::take_sets(&args[1..]) {
+                Ok(taken) => taken,
+                Err(e) => return fail(e),
+            };
             let bodies = args.iter().any(|a| a == "--bodies");
-            let rest: Vec<&String> = args[1..].iter().filter(|a| *a != "--bodies").collect();
+            let rest: Vec<&String> = args.iter().filter(|a| *a != "--bodies").collect();
             match rest.as_slice() {
-                [input, output] => export_cli(input, Path::new(output), bodies),
+                [input, output] => export_cli(input, Path::new(output), bodies, &sets),
                 _ => usage_error(),
             }
         }
         Some("interfere") => interfere_cli(&args[1..]),
         Some("animate") => animate_cli(&args[1..]),
         Some("render") => render_cli(&args[1..]),
+        Some("knobs") => knobs::cli(&args[1..]),
         Some("install-desktop") => install_desktop(),
         Some("kernel-worker") => worker::run_worker(args.get(1).map_or("", String::as_str)),
         Some("-h" | "--help") => {
@@ -244,7 +255,7 @@ impl Flags {
 fn render_cli(args: &[String]) -> ExitCode {
     let run = || -> Result<ExitCode, String> {
         // The image may follow the design, as in `export`, or come as --out.
-        let mut args = args.to_vec();
+        let (mut args, sets) = knobs::take_sets(args)?;
         let positional = (args.len() > 1 && !args[0].starts_with("--") && !args[1].starts_with("--")).then(|| args.remove(1));
         let f = flags(&args, &["dark", "no-grid"])?;
         let design = f.design.clone().ok_or("render needs a design")?;
@@ -277,7 +288,8 @@ fn render_cli(args: &[String]) -> ExitCode {
             out: PathBuf::from(out),
         };
         let mut kernel = worker::Kernel::new();
-        let doc = load_design(&design, &mut kernel)?;
+        let mut doc = load_design(&design, &mut kernel)?;
+        knobs::apply(&mut doc, &sets)?;
         let (summary, failed) = render::run(&doc, &mut kernel, &opts)?;
         println!("{summary}");
         Ok(if failed { ExitCode::from(3) } else { ExitCode::SUCCESS })
@@ -292,10 +304,12 @@ fn fail(message: impl std::fmt::Display) -> ExitCode {
 
 fn interfere_cli(args: &[String]) -> ExitCode {
     let run = || -> Result<ExitCode, String> {
-        let f = flags(args, &["json"])?;
+        let (args, sets) = knobs::take_sets(args)?;
+        let f = flags(&args, &["json"])?;
         let design = f.design.clone().ok_or("interfere needs a design")?;
         let mut kernel = worker::Kernel::new();
-        let doc = load_design(&design, &mut kernel)?;
+        let mut doc = load_design(&design, &mut kernel)?;
+        knobs::apply(&mut doc, &sets)?;
         let joint = doc.joint(f.str("joint"))?;
         let from = f.num("from")?.unwrap_or(joint.min);
         let to = f.num("to")?.unwrap_or(joint.max);
@@ -347,7 +361,8 @@ fn serde_json_like(sweep: &fission_model::motion::Sweep, collides: bool) -> Stri
 
 fn animate_cli(args: &[String]) -> ExitCode {
     let run = || -> Result<ExitCode, String> {
-        let f = flags(args, &["pingpong", "dark"])?;
+        let (args, sets) = knobs::take_sets(args)?;
+        let f = flags(&args, &["pingpong", "dark"])?;
         let design = f.design.clone().ok_or("animate needs a design")?;
         let out = f.values.get("out").ok_or("animate needs --out <dir|file.gif|file.mp4>")?;
         let (size, view) = (f.size([960, 640])?, f.view()?);
@@ -364,7 +379,8 @@ fn animate_cli(args: &[String]) -> ExitCode {
             out: PathBuf::from(out),
         };
         let mut kernel = worker::Kernel::new();
-        let doc = load_design(&design, &mut kernel)?;
+        let mut doc = load_design(&design, &mut kernel)?;
+        knobs::apply(&mut doc, &sets)?;
         println!("{}", animate::run(&doc, &mut kernel, &opts)?);
         Ok(ExitCode::SUCCESS)
     };
@@ -387,7 +403,7 @@ pub(crate) fn report_problems(doc: &fission_model::Document, status: &[fission_m
     failed
 }
 
-fn export_cli(input: &str, output: &Path, bodies_only: bool) -> ExitCode {
+fn export_cli(input: &str, output: &Path, bodies_only: bool, sets: &knobs::Sets) -> ExitCode {
     // All kernel work goes through the worker process, so a design that
     // crashes OpenCascade loses only the crashing feature, as in the editor.
     let mut kernel = worker::Kernel::new();
@@ -395,6 +411,9 @@ fn export_cli(input: &str, output: &Path, bodies_only: bool) -> ExitCode {
         Ok(doc) => doc,
         Err(e) => return fail(e),
     };
+    if let Err(e) = knobs::apply(&mut doc, sets) {
+        return fail(e);
+    }
     if bodies_only {
         doc.scene = None;
     }
@@ -408,6 +427,9 @@ fn export_cli(input: &str, output: &Path, bodies_only: bool) -> ExitCode {
         }
     };
     let failed = report_problems(&doc, &regen.status);
+    if failed && !sets.is_empty() {
+        return fail(format!("the design doesn't build with {}, so nothing was exported", knobs::describe(sets)));
+    }
     match kernel.export(&doc, &[], output) {
         Ok(summary) => {
             println!("{summary}");

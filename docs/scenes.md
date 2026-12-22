@@ -98,12 +98,50 @@ apart, so the file stays manifold. `render` and the viewport show the scene in p
 bodies it takes in; hide **Scene** in the browser to see and pick those
 bodies. STEP is refused for a scene: it is a mesh.
 
+## Knobs
+
+A **knob** is a user parameter meant to be turned: it has a label in its
+user's terms, a range, a step and a group. Whoever makes the design picks
+the few that matter; the rest stay parameters.
+
+```ron
+parameters: [
+    (name: "wrist", expression: "64 mm", knob: Some((
+        label: "Wrist width", min: 56, max: 76, step: 1, group: "Fit"))),
+    (name: "wall", expression: "2.4 mm", knob: Some((
+        label: "Shell thickness", min: 1.6, max: 4, step: 0.2, group: "Fit"))),
+    (name: "inner", expression: "wrist / 2 - wall"),   // follows them, no knob
+],
+```
+
+`label` and `group` may be left out, and `step: 0` slides smoothly. `min` and
+`max` are in mm, degrees, or plain numbers for a parameter whose `quantity`
+is `Count`; a count only takes values on its steps. A knob's own expression
+has to be a plain value: a parameter that follows others can't be one.
+
+```sh
+fission-app knobs arm.fission                                  # list them, by group
+fission-app knobs arm.fission --json
+fission-app knobs arm.fission --set wrist=68 --set wall=3      # save into the file
+fission-app knobs arm.fission --set wrist=68 --out big.fission # or into a copy
+fission-app export arm.fission big.3mf --set wrist=68          # for this export only
+fission-app render arm.fission big.png --set "Wrist width=68"  # labels work too
+```
+
+Saving changes only the values in the file's text: comments and layout
+stay. A value out of range is refused with the range. So is one the design
+can't be built at, with what failed; nothing is saved or written then, and
+several `--set`s go in together or not at all.
+
+In the app, a design with knobs shows them as a panel of sliders. A turn the
+model can't follow says why there, and the knob goes back to the last value
+that built. One turn is one undo step.
+
 ## Not yet
 
 - Fields that read B-rep geometry live: distance from a body's face, keep-out
   zones taken from a body instead of a shape.
-- Named knobs (an agent's "wrist width", "rib depth") shown as sliders and
-  handles.
+- Handles in the viewport for knobs (they are sliders in a panel).
 - A sculpting brush whose strokes land in the tree as field nodes.
 - Editing the scene in the UI: today it is edited in the design file.
 - Moving and patterning field nodes; more shapes (ellipsoids, sketch

@@ -21,6 +21,10 @@ pub struct Parameter {
     pub quantity: Quantity,
     #[serde(default)]
     pub comment: String,
+    /// Set on a parameter meant to be turned: its label, range and step
+    /// (see [`crate::knobs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knob: Option<crate::Knob>,
 }
 
 fn length() -> Quantity {

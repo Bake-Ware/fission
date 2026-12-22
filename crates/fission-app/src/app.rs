@@ -88,6 +88,10 @@ pub struct FissionApp {
     /// INSPECT ▸ Measure, while open.
     pub measure: Option<ui::measure::Measure>,
     pub params_dialog: Option<ui::params::ParamsDialog>,
+    /// The sliders for the design's knobs.
+    pub knobs: ui::knobs::KnobPanel,
+    /// Why the design's scene couldn't be built, if it couldn't.
+    pub scene_error: Option<String>,
     pub section: Option<ui::section::Section>,
     pub appearance: Option<ui::appearance::AppearanceDialog>,
     pub import_part_faces: Vec<Vec<(usize, usize)>>,
@@ -141,6 +145,8 @@ impl FissionApp {
             import_parts: Vec::new(),
             measure: None,
             params_dialog: None,
+            knobs: Default::default(),
+            scene_error: None,
             section: None,
             appearance: None,
             import_part_faces: Vec::new(),
@@ -344,6 +350,12 @@ impl FissionApp {
                         Err(e) => log::warn!("{e}"),
                     }
                 }
+                // Turn a knob: `knob:wrist=62`.
+                ("knob", _) => {
+                    if let Some((knob, Ok(value))) = arg.split_once('=').map(|(k, v)| (k, v.trim().parse())) {
+                        self.turn_knob(knob, value);
+                    }
+                }
                 // Insert a reference image: `canvas:<path>`.
                 ("canvas", _) => self.insert_canvas(Path::new(arg)),
                 ("view", _) => {
@@ -375,6 +387,7 @@ impl FissionApp {
 
     /// Apply a change as one undoable step.
     pub fn commit(&mut self, change: impl FnOnce(&mut Document)) {
+        self.settle_knobs();
         let before = self.doc.clone();
         change(&mut self.doc);
         if self.doc != before {
@@ -492,9 +505,13 @@ impl FissionApp {
                 return;
             }
         };
+        if !self.knobs_built(&job.doc, &result) {
+            return;
+        }
         for e in &result.errors {
             self.notify(e.clone(), true);
         }
+        self.scene_error = result.errors.first().filter(|_| job.doc.scene.is_some() && result.scene.is_none()).cloned();
         self.status = result.status;
         self.import_parts = result.parts;
         self.import_part_faces = result.part_faces;
@@ -1150,6 +1167,7 @@ impl FissionApp {
         }
         if index < self.doc.features.len() {
             self.finish_edit(true);
+            self.settle_knobs();
             self.editing = Some(Edit { index, before: self.doc.clone(), is_new: false });
             self.selected_feature = Some(index);
             self.edit_preview = false;
@@ -1623,6 +1641,8 @@ impl FissionApp {
 
     pub fn new_document(&mut self) {
         self.finish_edit(true);
+        self.settle_knobs();
+        self.knobs = Default::default();
         let before = std::mem::take(&mut self.doc);
         self.history.record(before);
         self.saved = self.doc.clone();
@@ -1669,6 +1689,7 @@ impl FissionApp {
                     }
                     self.finish_edit(false);
                     self.history = History::default();
+                    self.knobs = Default::default();
                     self.doc = doc;
                     self.saved = self.doc.clone();
                     self.path = None;
@@ -1704,6 +1725,7 @@ impl FissionApp {
             Ok(doc) => {
                 self.finish_edit(false);
                 self.history = History::default();
+                self.knobs = Default::default();
                 self.saved = doc.clone();
                 self.doc = doc;
                 self.path = Some(path.to_path_buf());
@@ -1719,6 +1741,7 @@ impl FissionApp {
 
     pub fn save(&mut self, save_as: bool) {
         self.finish_edit(true);
+        self.settle_knobs();
         let path = match (&self.path, save_as) {
             (Some(path), false) => Some(path.clone()),
             _ => rfd::FileDialog::new()
@@ -1848,12 +1871,14 @@ impl FissionApp {
             self.sketch_undo(false);
         } else if pressed(cmd_shift(Key::Z)) || pressed(cmd(Key::Y)) {
             self.finish_edit(true);
+            self.settle_knobs();
             let before = self.doc.clone();
             if self.history.redo(&mut self.doc) {
                 self.changed_from(&before);
             }
         } else if pressed(cmd(Key::Z)) {
             self.finish_edit(true);
+            self.settle_knobs();
             let before = self.doc.clone();
             if self.history.undo(&mut self.doc) {
                 self.changed_from(&before);
@@ -2068,6 +2093,7 @@ impl eframe::App for FissionApp {
             ui::dialog::show(self, &ctx, rect);
             ui::measure::show(self, &ctx, rect);
             ui::params::show(self, &ctx);
+            ui::knobs::show(self, &ctx, rect);
             ui::section::show(self, &ctx, rect);
             ui::appearance::show(self, &ctx);
             ui::hud::show(self, &ctx);
