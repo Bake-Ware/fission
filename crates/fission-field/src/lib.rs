@@ -24,6 +24,7 @@ mod fields;
 mod hybrid;
 pub mod mesh;
 pub mod meshbool;
+mod outline;
 pub mod profile;
 mod sampled;
 mod scene;
