@@ -3,8 +3,9 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::sync::Arc;
 
-use fission_kernel::{BooleanOp, FaceHint, Mesh, Profile, Vec3};
+use fission_kernel::{BooleanOp, FaceHint, Isometry, Mesh, Profile, Vec3};
 
+use crate::organic::{ellipsoid, Tube};
 use crate::profile::Shape2;
 use crate::sampled::MeshSdf;
 
@@ -29,6 +30,13 @@ impl Edge {
         }
     }
 
+    fn size(self) -> f64 {
+        match self {
+            Edge::Sharp => 0.0,
+            Edge::Round(r) | Edge::Chamfer(r) => r,
+        }
+    }
+
     fn or_sharp(self) -> Edge {
         match self {
             Edge::Round(r) | Edge::Chamfer(r) if r <= 0.0 => Edge::Sharp,
@@ -40,7 +48,18 @@ impl Edge {
 /// A solid as a signed distance function: negative inside, zero on the
 /// surface, positive outside, in mm. Cheap to clone.
 #[derive(Clone)]
-pub struct Field(Arc<Node>);
+pub struct Field(Arc<Built>);
+
+struct Built {
+    node: Node,
+    /// See [`Field::bounds`].
+    bounds: Box3,
+    /// A box no nearer than which the value ever reads, for passing over
+    /// what is far off (none: no such promise).
+    reach: Box3,
+    /// See [`Field::steepness`].
+    steepness: f64,
+}
 
 enum Node {
     Empty,
@@ -54,13 +73,21 @@ enum Node {
     /// `a` moved: a point here is `a`'s point `back`, and distances scale by `scale`.
     Moved { a: Field, back: Affine, there: Affine, scale: f64 },
     /// A triangle mesh's distance: what a B-rep body with no recipe becomes.
-    Sampled(Arc<MeshSdf>),
+    /// The mesh is within `off` of the surface it stands for.
+    Sampled { mesh: Arc<MeshSdf>, off: f64 },
+    /// `a` grown by `by` (shrunk, when negative).
+    Grow { a: Field, by: f64 },
+    /// `a` grown by `by` where it touches `near`, less further off, and by
+    /// nothing from `reach` away.
+    Swell { a: Field, near: Field, by: f64, reach: f64 },
     Sphere { center: Vec3, radius: f64 },
     /// A rod from `a` to `b` with ball ends, radius `ra` at `a` and `rb` at
     /// `b`, the two balls' common tangent cone between them.
     RoundCone { a: Vec3, b: Vec3, ra: f64, rb: f64 },
     /// An axis-aligned box, `half` its half-size, edges rounded by `round`.
     Cuboid { center: Vec3, half: Vec3, round: f64 },
+    Ellipsoid { center: Vec3, radii: Vec3 },
+    Tube(Arc<Tube>),
 }
 
 /// A sketch plane's axes.
@@ -237,7 +264,7 @@ fn eased_guard(x: f64, y: f64, reach: f64) -> f64 {
 /// Exact distance to a rod from `a` to `b` with ball ends of radius `ra` and
 /// `rb`, whose sides are the cone tangent to both balls (neither ball inside
 /// the other). After Inigo Quilez's round cone.
-fn round_cone(p: Vec3, a: Vec3, b: Vec3, ra: f64, rb: f64) -> f64 {
+pub(crate) fn round_cone(p: Vec3, a: Vec3, b: Vec3, ra: f64, rb: f64) -> f64 {
     let ba = sub(b, a);
     let l2 = dot(ba, ba);
     let rr = ra - rb;
@@ -276,9 +303,119 @@ fn corners((lo, hi): (Vec3, Vec3)) -> impl Iterator<Item = Vec3> {
     (0..8).map(move |i| std::array::from_fn(|k| if i >> k & 1 == 0 { lo[k] } else { hi[k] }))
 }
 
+/// See [`Field::bounds`].
+fn bounds_of(node: &Node) -> Box3 {
+    match node {
+        Node::Empty => None,
+        Node::Extrude { frame, shape, lo, hi, .. } => {
+            let (a, b) = shape.bounds();
+            box_of(corners(([a[0], a[1], *lo], [b[0], b[1], *hi])).map(|c| frame.world(c)))
+        }
+        Node::Revolve { turn, shape } => {
+            let (a, b) = shape.bounds();
+            // The profile's corners as (out, up) from the axis, then the
+            // can they sweep.
+            let mut reach = 0.0f64;
+            let (mut bottom, mut top) = (f64::INFINITY, f64::NEG_INFINITY);
+            for c in [[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]] {
+                let v = sub(turn.frame.world([c[0], c[1], 0.0]), turn.origin);
+                reach = reach.max(dot(v, turn.out).abs());
+                bottom = bottom.min(dot(v, turn.axis));
+                top = top.max(dot(v, turn.axis));
+            }
+            let can = Frame { origin: turn.origin, x: turn.out, y: turn.along, n: turn.axis };
+            box_of(corners(([-reach, -reach, bottom], [reach, reach, top])).map(|c| can.world(c)))
+        }
+        Node::Bool { a, b, op, .. } => match (op, a.bounds(), b.bounds()) {
+            (BooleanOp::Union, a, None) => a,
+            (BooleanOp::Union, None, b) => b,
+            (BooleanOp::Union, Some(a), Some(b)) => box_of([a.0, a.1, b.0, b.1]),
+            (BooleanOp::Subtract, a, _) => a,
+            (BooleanOp::Intersect, Some(a), Some(b)) => {
+                let lo: Vec3 = std::array::from_fn(|k| a.0[k].max(b.0[k]));
+                let hi: Vec3 = std::array::from_fn(|k| a.1[k].min(b.1[k]));
+                (0..3).all(|k| lo[k] <= hi[k]).then_some((lo, hi))
+            }
+            (BooleanOp::Intersect, _, _) => None,
+        },
+        Node::Shell { a, .. } => a.bounds(),
+        Node::Moved { a, there, .. } => box_of(corners(a.bounds()?).map(|c| there.apply(c))),
+        Node::Sampled { mesh, .. } => Some(mesh.bounds()),
+        Node::Grow { a, by } => a.bounds().map(|b| widened(b, *by)),
+        Node::Swell { a, by, .. } => a.bounds().map(|b| widened(b, by.max(0.0))),
+        Node::Ellipsoid { center, radii } => box_of([std::array::from_fn(|k| center[k] - radii[k]), std::array::from_fn(|k| center[k] + radii[k])]),
+        Node::Tube(tube) => box_of(tube.extremes()),
+        Node::Sphere { center, radius } => Some((center.map(|c| c - radius), center.map(|c| c + radius))),
+        Node::RoundCone { a, b, ra, rb } => box_of([a.map(|c| c - ra), a.map(|c| c + ra), b.map(|c| c - rb), b.map(|c| c + rb)]),
+        Node::Cuboid { center, half, .. } => Some((std::array::from_fn(|k| center[k] - half[k]), std::array::from_fn(|k| center[k] + half[k]))),
+    }
+}
+
+/// `b` with every side `by` further out (or in; none if nothing is left).
+fn widened((lo, hi): (Vec3, Vec3), by: f64) -> (Vec3, Vec3) {
+    let middle = |k: usize| (lo[k] + hi[k]) / 2.0;
+    (std::array::from_fn(|k| (lo[k] - by).min(middle(k))), std::array::from_fn(|k| (hi[k] + by).max(middle(k))))
+}
+
+/// A swelling's value before scaling, and how much steeper than a distance
+/// it can be there. The swelling is a smooth step from `by` at `near` to 0 at
+/// `reach`; dividing by the slope keeps the value from reading long.
+fn swell(value: f64, near: f64, by: f64, reach: f64) -> (f64, f64) {
+    let t = (near / reach).clamp(0.0, 1.0);
+    (value - by * (1.0 - t * t * (3.0 - 2.0 * t)), 1.0 + by.abs() / reach * 6.0 * t * (1.0 - t))
+}
+
+/// The steepest a swelling's value gets before scaling.
+fn swell_slope(a: &Field, near: &Field, by: f64, reach: f64) -> f64 {
+    a.steepness() + 1.5 * by.abs() / reach * near.steepness()
+}
+
 impl Field {
     fn new(node: Node) -> Field {
-        Field(Arc::new(node))
+        let bounds = bounds_of(&node);
+        let reach = match &node {
+            Node::Bool { a, b, op: BooleanOp::Union, .. } => a.0.reach.zip(b.0.reach).and_then(|(a, b)| box_of([a.0, a.1, b.0, b.1])),
+            Node::Bool { a, .. } | Node::Shell { a, .. } => a.0.reach,
+            Node::Moved { a, there, .. } => a.0.reach.and_then(|r| box_of(corners(r).map(|c| there.apply(c)))),
+            Node::Grow { a, by } => a.0.reach.map(|r| widened(r, by.max(0.0))),
+            // Its value is scaled down where it swells.
+            Node::Swell { .. } => None,
+            _ => bounds,
+        };
+        let steepness = match &node {
+            Node::Bool { a, b, edge, .. } => if *edge == Edge::Sharp { 1.0f64 } else { 3.0 }.max(a.0.steepness).max(b.0.steepness),
+            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } => a.0.steepness,
+            Node::Swell { a, near, by, reach } => 2.0 * swell_slope(a, near, *by, *reach),
+            _ => 1.0,
+        };
+        Field(Arc::new(Built { node, bounds, reach, steepness }))
+    }
+
+    /// The most the value can change per mm: 1 for a true distance.
+    fn steepness(&self) -> f64 {
+        self.0.steepness
+    }
+
+    /// No surface nearer than this, without looking (0: it may be right here).
+    fn at_least(&self, p: Vec3) -> f64 {
+        let Some((lo, hi)) = self.0.reach else { return 0.0 };
+        let off = |k: usize| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0);
+        let (x, y, z) = (off(0), off(1), off(2));
+        (x * x + y * y + z * z).sqrt()
+    }
+
+    /// A union's two values at `p` by `value`; a part so far off that it
+    /// can't matter, nor meet the other within `size`, isn't looked at and
+    /// reads as endlessly far.
+    fn either(a: &Field, b: &Field, p: Vec3, size: f64, value: impl Fn(&Field) -> f64) -> (f64, f64) {
+        let (far_a, far_b) = (a.at_least(p), b.at_least(p));
+        if far_a <= far_b {
+            let x = value(a);
+            (x, if far_b > x.max(0.0) + size { f64::INFINITY } else { value(b) })
+        } else {
+            let y = value(b);
+            (if far_a > y.max(0.0) + size { f64::INFINITY } else { value(a) }, y)
+        }
     }
 
     /// No solid at all.
@@ -363,12 +500,52 @@ impl Field {
             Shape::Sphere { center, radius } => Field::sphere(center, radius),
             Shape::Capsule { a, b, radius, .. } => Field::capsule(a, b, radius, shape.end_radius()),
             Shape::Box { center, size, round } => Field::cuboid(center, size, round),
+            Shape::Ellipsoid { center, radii } => Field::new(Node::Ellipsoid { center, radii }),
+            Shape::Tube { ref points } => Field::new(Node::Tube(Arc::new(Tube::new(points)))),
+            Shape::Extrude { ref profile, distance, round } => Field::extrude(profile, distance)?.eased(Edge::Round(round)),
+            Shape::Revolve { ref profile, origin, axis, degrees, round } => Field::revolve(profile, origin, axis, degrees)?.eased(Edge::Round(round)),
         })
     }
 
-    /// The distance to a triangle mesh (closed, outward-facing).
-    pub fn sampled(mesh: &Mesh) -> Result<Field, String> {
-        Ok(Field::new(Node::Sampled(Arc::new(MeshSdf::new(mesh)?))))
+    /// The distance to a triangle mesh (outward-facing), which stands for a
+    /// surface no further than `off` from it. Each closed part is a solid,
+    /// or a cavity in one; open sheets have distance but no inside.
+    pub fn sampled(mesh: &Mesh, off: f64) -> Result<Field, String> {
+        Ok(Field::new(Node::Sampled { mesh: Arc::new(MeshSdf::new(mesh)?), off }))
+    }
+
+    /// The distance to one face of a mesh, with no inside.
+    pub fn face(mesh: &Mesh, face: u32) -> Result<Field, String> {
+        Ok(Field::new(Node::Sampled { mesh: Arc::new(MeshSdf::face(mesh, face)?), off: 0.0 }))
+    }
+
+    /// Everything within `by` of the solid; shrunk to what is `-by` deep in
+    /// it when negative. A solid measured from a mesh grows by as much more
+    /// as the mesh can be off, so a clearance is never less than asked.
+    pub fn grown(&self, by: f64) -> Field {
+        Field::new(Node::Grow { a: self.clone(), by: by + if by > 0.0 { self.off() } else { 0.0 } })
+    }
+
+    /// Grown by `by` where it touches `near`, easing off smoothly to nothing
+    /// at `reach` away from it.
+    pub fn swollen(&self, near: &Field, by: f64, reach: f64) -> Field {
+        Field::new(Node::Swell { a: self.clone(), near: near.clone(), by, reach })
+    }
+
+    /// How far the meshes in it can be off the surfaces they stand for.
+    fn off(&self) -> f64 {
+        match &self.0.node {
+            Node::Sampled { off, .. } => *off,
+            Node::Bool { a, b, .. } | Node::Swell { a, near: b, .. } => a.off().max(b.off()),
+            Node::Shell { a, .. } | Node::Grow { a, .. } => a.off(),
+            Node::Moved { a, scale, .. } => scale * a.off(),
+            _ => 0.0,
+        }
+    }
+
+    pub fn placed(&self, by: &Isometry) -> Field {
+        let affine = |i: &Isometry| Affine { m: i.turn, b: i.shift };
+        self.moved(affine(&by.inverse()), affine(by), 1.0)
     }
 
     fn moved(&self, back: Affine, there: Affine, scale: f64) -> Field {
@@ -376,27 +553,12 @@ impl Field {
     }
 
     pub fn translated(&self, by: Vec3) -> Field {
-        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        self.moved(Affine { m: id, b: by.map(|x| -x) }, Affine { m: id, b: by }, 1.0)
+        self.placed(&Isometry::shift(by))
     }
 
     /// Turned `degrees` about the line through `origin` along `axis`.
     pub fn rotated(&self, origin: Vec3, axis: Vec3, degrees: f64) -> Field {
-        let Some(k) = unit(axis) else { return self.clone() };
-        let (s, c) = degrees.to_radians().sin_cos();
-        // Rodrigues' rotation, as a matrix.
-        let r: [[f64; 3]; 3] = std::array::from_fn(|i| {
-            std::array::from_fn(|j| {
-                let skew = [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]][i][j];
-                (if i == j { c } else { 0.0 }) + s * skew + (1.0 - c) * k[i] * k[j]
-            })
-        });
-        let rt: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| r[j][i]));
-        let about = |m: [[f64; 3]; 3]| {
-            let turned = Affine { m, b: [0.0; 3] }.apply(origin);
-            Affine { m, b: sub(origin, turned) }
-        };
-        self.moved(about(rt), about(r), 1.0)
+        Isometry::rotation(origin, axis, degrees).map_or_else(|| self.clone(), |by| self.placed(&by))
     }
 
     /// Grown or shrunk evenly about `center`.
@@ -407,10 +569,7 @@ impl Field {
 
     /// Reflected across the plane through `origin` with `normal`.
     pub fn mirrored(&self, origin: Vec3, normal: Vec3) -> Field {
-        let Some(n) = unit(normal) else { return self.clone() };
-        let m: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (if i == j { 1.0 } else { 0.0 }) - 2.0 * n[i] * n[j]));
-        let flip = Affine { m, b: n.map(|x| 2.0 * dot(origin, n) * x) };
-        self.moved(flip, flip, 1.0)
+        Isometry::mirror(origin, normal).map_or_else(|| self.clone(), |by| self.placed(&by))
     }
 
     /// Every sharp edge this tree makes, eased: where operations meet, round
@@ -425,9 +584,9 @@ impl Field {
             Edge::Chamfer(c) => (c, true),
         };
         let pick = |own: Edge| if own == Edge::Sharp { edge } else { own };
-        match &*self.0 {
+        match &self.0.node {
             // Smooth all over already.
-            Node::Empty | Node::Sampled(_) | Node::Sphere { .. } | Node::RoundCone { .. } => self.clone(),
+            Node::Empty | Node::Sampled { .. } | Node::Sphere { .. } | Node::RoundCone { .. } | Node::Ellipsoid { .. } | Node::Tube(_) => self.clone(),
             Node::Cuboid { center, half, round } => match edge {
                 Edge::Round(r) => Field::new(Node::Cuboid { center: *center, half: *half, round: round.max(r.min(half.iter().copied().fold(f64::INFINITY, f64::min))) }),
                 _ => self.clone(),
@@ -439,13 +598,15 @@ impl Field {
             Node::Bool { a, b, op, edge: own } => Field::new(Node::Bool { a: a.eased(edge), b: b.eased(edge), op: *op, edge: pick(*own) }),
             Node::Shell { a, thickness, open } => Field::new(Node::Shell { a: a.eased(edge), thickness: *thickness, open: open.clone() }),
             Node::Moved { a, back, there, scale } => a.eased(edge.scaled(1.0 / scale)).moved(*back, *there, *scale),
+            Node::Grow { a, by } => Field::new(Node::Grow { a: a.eased(edge), by: *by }),
+            Node::Swell { a, near, by, reach } => a.eased(edge).swollen(near, *by, *reach),
         }
     }
 
     /// Signed distance at `p`: negative inside. Exact on flat and round
     /// faces; near where operations meet it can read short (never long).
     pub fn eval(&self, p: Vec3) -> f64 {
-        match &*self.0 {
+        match &self.0.node {
             Node::Empty => f64::INFINITY,
             Node::Extrude { frame, shape, lo, hi, rim } => {
                 let [u, v, w] = frame.local(p);
@@ -480,15 +641,19 @@ impl Field {
                 let wedge = if sweep <= PI { -start.min(end) } else { -start.max(end) };
                 at(r).max(wedge)
             }
+            Node::Bool { a, b, op: BooleanOp::Union, edge } => {
+                // As an intersection of what isn't in either.
+                let (x, y) = Field::either(a, b, p, edge.size(), |f| f.eval(p));
+                -ease(p, (a, -1.0, -x), (b, -1.0, -y), *edge)
+            }
             Node::Bool { a, b, op, edge } => {
-                // Every boolean as an intersection: a union is its complement's.
-                let (sa, sb, flip) = match op {
-                    BooleanOp::Union => (-1.0, -1.0, -1.0),
-                    BooleanOp::Subtract => (1.0, -1.0, 1.0),
-                    BooleanOp::Intersect => (1.0, 1.0, 1.0),
-                };
-                let (x, y) = (sa * a.eval(p), sb * b.eval(p));
-                flip * ease(p, (a, sa, x), (b, sb, y), *edge)
+                // A cut is an intersection with what isn't in `b`.
+                let sb = if *op == BooleanOp::Subtract { -1.0 } else { 1.0 };
+                let x = a.eval(p);
+                if sb < 0.0 && b.at_least(p) > (-x).max(edge.size()) {
+                    return x;
+                }
+                ease(p, (a, 1.0, x), (b, sb, sb * b.eval(p)), *edge)
             }
             Node::Shell { a, thickness, open } => {
                 let d = a.eval(p);
@@ -506,7 +671,14 @@ impl Field {
                 d.max(-hollow)
             }
             Node::Moved { a, back, scale, .. } => scale * a.eval(back.apply(p)),
-            Node::Sampled(mesh) => mesh.distance(p),
+            Node::Sampled { mesh, .. } => mesh.distance(p),
+            Node::Grow { a, by } => a.eval(p) - by,
+            Node::Swell { a, near, by, reach } => {
+                let (value, steeper) = swell(a.eval(p), near.eval(p), *by, *reach);
+                value / steeper
+            }
+            Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii),
+            Node::Tube(tube) => tube.distance(p),
             Node::Sphere { center, radius } => fission_kernel::dist(p, *center) - radius,
             Node::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb),
             Node::Cuboid { center, half, round } => {
@@ -530,46 +702,7 @@ impl Field {
 
     /// A box the solid lies inside (none: there is no solid).
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        match &*self.0 {
-            Node::Empty => None,
-            Node::Extrude { frame, shape, lo, hi, .. } => {
-                let (a, b) = shape.bounds();
-                box_of(corners(([a[0], a[1], *lo], [b[0], b[1], *hi])).map(|c| frame.world(c)))
-            }
-            Node::Revolve { turn, shape } => {
-                let (a, b) = shape.bounds();
-                // The profile's corners as (out, up) from the axis, then the
-                // can they sweep.
-                let mut reach = 0.0f64;
-                let (mut bottom, mut top) = (f64::INFINITY, f64::NEG_INFINITY);
-                for c in [[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]] {
-                    let v = sub(turn.frame.world([c[0], c[1], 0.0]), turn.origin);
-                    reach = reach.max(dot(v, turn.out).abs());
-                    bottom = bottom.min(dot(v, turn.axis));
-                    top = top.max(dot(v, turn.axis));
-                }
-                let can = Frame { origin: turn.origin, x: turn.out, y: turn.along, n: turn.axis };
-                box_of(corners(([-reach, -reach, bottom], [reach, reach, top])).map(|c| can.world(c)))
-            }
-            Node::Bool { a, b, op, .. } => match (op, a.bounds(), b.bounds()) {
-                (BooleanOp::Union, a, None) => a,
-                (BooleanOp::Union, None, b) => b,
-                (BooleanOp::Union, Some(a), Some(b)) => box_of([a.0, a.1, b.0, b.1]),
-                (BooleanOp::Subtract, a, _) => a,
-                (BooleanOp::Intersect, Some(a), Some(b)) => {
-                    let lo: Vec3 = std::array::from_fn(|k| a.0[k].max(b.0[k]));
-                    let hi: Vec3 = std::array::from_fn(|k| a.1[k].min(b.1[k]));
-                    (0..3).all(|k| lo[k] <= hi[k]).then_some((lo, hi))
-                }
-                (BooleanOp::Intersect, _, _) => None,
-            },
-            Node::Shell { a, .. } => a.bounds(),
-            Node::Moved { a, there, .. } => box_of(corners(a.bounds()?).map(|c| there.apply(c))),
-            Node::Sampled(mesh) => Some(mesh.bounds()),
-            Node::Sphere { center, radius } => Some((center.map(|c| c - radius), center.map(|c| c + radius))),
-            Node::RoundCone { a, b, ra, rb } => box_of([a.map(|c| c - ra), a.map(|c| c + ra), b.map(|c| c - rb), b.map(|c| c + rb)]),
-            Node::Cuboid { center, half, .. } => Some((std::array::from_fn(|k| center[k] - half[k]), std::array::from_fn(|k| center[k] + half[k]))),
-        }
+        self.0.bounds
     }
 
     /// A value to skip empty space by: no surface lies nearer `p` than its
@@ -578,31 +711,29 @@ impl Field {
     /// it; an eased join can change faster than a distance does, so there
     /// this falls back on what its two solids promise.
     pub fn guard(&self, p: Vec3) -> f64 {
-        match &*self.0 {
+        match &self.0.node {
             Node::Bool { a, b, op, edge } => {
                 let (sa, sb, flip) = match op {
                     BooleanOp::Union => (-1.0, -1.0, -1.0),
                     BooleanOp::Subtract => (1.0, -1.0, 1.0),
                     BooleanOp::Intersect => (1.0, 1.0, 1.0),
                 };
-                let (x, y) = (sa * a.guard(p), sb * b.guard(p));
+                let (x, y) = match op {
+                    BooleanOp::Union => Field::either(a, b, p, edge.size(), |f| f.guard(p)),
+                    _ => (a.guard(p), b.guard(p)),
+                };
+                let (x, y) = (sa * x, sb * y);
                 flip * match edge {
                     Edge::Sharp => x.max(y),
                     Edge::Round(r) | Edge::Chamfer(r) => eased_guard(x, y, *r),
                 }
             }
             Node::Moved { a, back, scale, .. } => scale * a.guard(back.apply(p)),
-            // The hollow's wall is set by the value itself, eased or not.
-            Node::Shell { a, .. } if a.has_eased_join() => self.eval(p) / 3.0,
+            // These set their surface by the value itself, away from where
+            // it is zero, so how fast it changes counts, eased or not.
+            Node::Shell { a, .. } | Node::Grow { a, .. } => self.eval(p) / a.steepness(),
+            Node::Swell { a, near, by, reach } => swell(a.eval(p), near.eval(p), *by, *reach).0 / swell_slope(a, near, *by, *reach),
             _ => self.eval(p),
-        }
-    }
-
-    fn has_eased_join(&self) -> bool {
-        match &*self.0 {
-            Node::Bool { a, b, edge, .. } => *edge != Edge::Sharp || a.has_eased_join() || b.has_eased_join(),
-            Node::Shell { a, .. } | Node::Moved { a, .. } => a.has_eased_join(),
-            _ => false,
         }
     }
 }

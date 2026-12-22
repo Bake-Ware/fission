@@ -25,10 +25,11 @@ mod hash;
 mod hybrid;
 pub mod mesh;
 pub mod meshbool;
+mod organic;
 pub mod profile;
 mod sampled;
 mod scene;
 
 pub use field::{Edge, Field};
 pub use fields::{FieldSolid, Fields};
-pub use hybrid::{Body, Hybrid, Solid};
+pub use hybrid::{Body, Hybrid, Solid, SAMPLED_TOLERANCE};

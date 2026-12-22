@@ -41,6 +41,20 @@ scene: Some((
 | `Cut(from: ..., tools: [...], blend: r)` | `from` with each tool taken away. |
 | `Intersect(nodes: [...], blend: r)` | What all of `nodes` share. |
 | `Shell(node: ..., thickness: t)` | Hollowed inward to a closed wall `t` thick. Open it with a Cut or an Intersect. |
+| `Move(node: ..., by: (x, y, z), axis: (0, 0, 1), degrees: d, about: (0, 0, 0))` | The node turned, then shifted. Leave out what you don't need. |
+| `Pattern(node: ..., copies: ..., blend: r)` | Copies of the node, joined with their seams rounded by `blend`. |
+| `Grow(node: ..., by: c, blend: r)` | Everything within `c` of the node: a body, a Union of bodies, or anything else. See [Following bodies](#following-bodies). |
+| `Swell(node: ..., near: ..., by: h, reach: d, blend: r)` | The node grown by `h` where it touches `near`, easing off to nothing `d` away. |
+
+`copies` is one of
+
+- `Linear(count: n, step: (x, y, z))`
+- `Circular(count: n, axis: (0, 0, 1), about: (0, 0, 0), degrees: 360)`: spread
+  evenly all the way round, or from first to last over fewer degrees
+- `Mirror(normal: (1, 0, 0), origin: (0, 0, 0))`: the node and its reflection
+
+A moved or patterned body stays a B-rep part: its sharp seams are still cut
+exactly, once for each copy.
 
 Shapes, in world mm:
 
@@ -49,6 +63,19 @@ Shapes, in world mm:
 | `Sphere` | `center`, `radius` |
 | `Capsule` | `a`, `b`, `radius` (at `a`), `end_radius` (at `b`; 0 or left out: the same). A tapered rod with round ends. |
 | `Box` | `center`, `size`, `round` (edge and corner radius) |
+| `Ellipsoid` | `center`, `radii: (x, y, z)` |
+| `Tube` | `points: [(x, y, z), ...]`, `radius`, `end_radius`, or `radii: [...]` with one for each point; `closed`. A round rod along the smooth curve through the points: ribs, tendons, struts, handles. |
+| `Extrude` | `profile`, `distance`, `symmetric`, `round` (both ends' rims and straight corners) |
+| `Revolve` | `profile`, `axis`, `origin`, `degrees` (left out: all the way round), `round` (straight corners). The axis lies in the profile's plane. |
+
+A `profile` is
+
+- `Sketch(name: "Outline")`: a sketch in the timeline, by its feature's name.
+  All of it but its holes; or `at: [(x, y), ...]` for just the regions round
+  those points
+- `Rect(center: (x, y), size: (w, h))`, `Circle(center: (x, y), radius: r)` or
+  `Polygon(points: [(x, y), ...])`, each with `plane: XY` (or `XZ`, `YZ`) and
+  `offset` along the plane's normal if need be
 
 Every number can be an **expression** over the document's user parameters,
 in quotes: `radius: "wrist / 2 + clearance"`, `center: (0, "deck_y", 0)`,
@@ -77,6 +104,63 @@ Put the precise cuts last, sharp, as B-rep bodies. In the gauntlet example
 the bores are vertices exactly on their 1.6 mm cylinder with facets within
 0.01 mm; cut in the field instead, at 1 mm cells, the same bores come out
 up to 0.14 mm off and with about ten facets round.
+
+## Following bodies
+
+`Grow` and `Swell` read the geometry of timeline bodies as it is each time the
+design is built, so the skin follows when a body changes. A body used only
+this way is measured, not taken in: it stays a body of its own beside the
+scene, and isn't exported with it.
+
+**A keep-out**: whatever is cut with a grown body stays that far from it.
+
+```ron
+tools: [Grow(node: Body("Board"), by: "clearance")]
+```
+
+**A case**: grow the parts together, round it off with a blend, hollow it.
+
+```ron
+Shell(thickness: "wall", node: Union(blend: 3, nodes: [
+    Grow(node: Union(nodes: [Body("Board"), Body("Battery")]), by: "clearance + wall"),
+    Field(shape: ...),
+]))
+```
+
+**A skin that swells** near a body, or near one of its faces:
+
+```ron
+Swell(node: ..., near: Body("Standoffs"), by: 1.5, reach: 10)
+Swell(node: ..., near: Face(body: "Board", normal: (0, 0, 1)), by: 1.5, reach: 10)
+```
+
+The face is looked for afresh each time: the one pointing along `normal`
+(within 10 degrees), the furthest out if there are several, or the one centered
+nearest `at: (x, y, z)` if that is given. `near: Node(...)` takes any node.
+
+## How exact it is
+
+| | Distance |
+|---|---|
+| `Sphere`, `Capsule`, `Box`, `Ellipsoid`, `Extrude`, `Revolve`, and a body made only of extrudes, revolves, booleans and moves | Exact, outside and on the surface. |
+| `Tube` | Within 0.005 mm of the smooth curve and of the radius asked for. |
+| A body with a fillet, chamfer, thread..., or from a STEP file | Measured from its mesh, which is within 0.02 mm of it. Each solid in a file counts by itself, so solids that touch or run into each other are fine, a cavity stays one, and a loose surface has a clearance but no inside. |
+| Inside a join, or outside a cut or an intersection | Can read short near a seam, never long. So a `Shell` wall can come out thicker near an inside corner, not thinner; and growing a *cut* gives sharp corners where a true offset is round. |
+| `Swell` | Its surface is where the numbers put it. Away from that, exact where the swelling is flat (at `near`, and out of `reach`) and short on the slope between. So a `Shell` *of* a swelling is never thinner than asked, but on the slope up to about half as thick again (2 mm asked, 1.97 to 3.03 measured, swelling 1.5 over 10). For an even wall, shell first and swell that. |
+
+`Grow` adds that 0.02 mm for a body measured from a mesh, so the distance is
+never short. What is left is the scene's own mesh: flat faces are exact, and
+round an edge its facets cut across the curve. Measured round a STEP file of
+three touching solids, one with rounded edges, with 0.5 mm cells:
+
+| Clearance asked | Least | Most |
+|---|---|---|
+| 3 mm | 2.990 | 3.051 |
+| 1.5 mm | 1.503 | 1.573 |
+| 0.8 mm | 0.770 | 0.926 |
+| 0.4 mm | 0.387 | 0.502 |
+
+Keep `cell` no larger than the clearance, and smaller if hundredths matter.
 
 ## Using it
 
@@ -141,11 +225,11 @@ that built. One turn is one undo step.
 
 A change to a design with a scene is shown twice: at once as a quick look with
 larger field cells, then with the design's own cells when nothing has changed
-for 0.2 s. The quick look's cells adapt
-to the machine and the scene, aiming at about 70 ms a picture. If they tear a
-thin wall open (the picture has holes or loose pieces the finished scene
-didn't), smaller ones are used instead. Work on a value you have already moved past is stopped, and the
-window never waits for any of it.
+for 0.2 s. The quick look's cells adapt to the machine and the scene, aiming at
+about 70 ms a picture. If they tear a thin wall open (the picture has holes or
+loose pieces the finished scene didn't), smaller ones are used instead. Work
+on a value you have already moved past is stopped, and the window never waits
+for any of it.
 
 The quick look is only ever for the window. Exports and command-line renders
 always use the design's cells, and an export also checks its meshes for places
@@ -153,10 +237,7 @@ they pass through themselves.
 
 ## Not yet
 
-- Fields that read B-rep geometry live: distance from a body's face, keep-out
-  zones taken from a body instead of a shape.
 - Handles in the viewport for knobs (they are sliders in a panel).
 - A sculpting brush whose strokes land in the tree as field nodes.
 - Editing the scene in the UI: today it is edited in the design file.
-- Moving and patterning field nodes; more shapes (ellipsoids, sketch
-  profiles as field nodes without a timeline body).
+- Picking a Swell's face in the viewport.

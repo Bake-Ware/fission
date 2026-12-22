@@ -22,7 +22,9 @@ enum Curve {
     Seam { a: P2, b: P2 },
 }
 
-/// A closed region of a plane: one outer loop, any number of holes.
+/// A closed region of a plane: one outer loop, any number of holes, and
+/// islands in the holes (or beside the first loop): what an odd number of
+/// loops go round is in.
 #[derive(Clone, Debug)]
 pub struct Shape2 {
     outer: Vec<Curve>,
@@ -59,7 +61,7 @@ impl Shape2 {
                 hi[k] = hi[k].max(p[k]);
             }
         };
-        for curve in &outer {
+        for curve in outer.iter().chain(holes.iter().flatten()) {
             match *curve {
                 Curve::Line { a, b } | Curve::Seam { a, b } => {
                     grow(a);
@@ -85,7 +87,7 @@ impl Shape2 {
         Shape2 { outer, holes, lo, hi }
     }
 
-    /// The box around the outer loop.
+    /// The box around it.
     pub fn bounds(&self) -> (P2, P2) {
         (self.lo, self.hi)
     }
@@ -93,20 +95,12 @@ impl Shape2 {
     /// Distance from `p` to the boundary: negative inside, positive outside.
     pub fn distance(&self, p: P2) -> f64 {
         let mut d2 = f64::INFINITY;
-        let mut inside = false;
-        for (i, lp) in std::iter::once(&self.outer).chain(&self.holes).enumerate() {
-            let mut crossings = 0;
-            for curve in lp {
-                d2 = d2.min(curve.distance2(p));
-                crossings += curve.crossings(p);
-            }
-            let within = crossings % 2 == 1;
-            if i == 0 {
-                inside = within;
-            } else if within {
-                inside = false;
-            }
+        let mut crossings = 0;
+        for curve in self.outer.iter().chain(self.holes.iter().flatten()) {
+            d2 = d2.min(curve.distance2(p));
+            crossings += curve.crossings(p);
         }
+        let inside = crossings % 2 == 1;
         let d = d2.sqrt();
         if inside { -d } else { d }
     }

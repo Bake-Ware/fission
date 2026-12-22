@@ -5,7 +5,8 @@
 //! its body name or the name of the feature that made it. A field node is a
 //! shape plus the radius it blends into its neighbours with. A group joins,
 //! cuts or intersects its nodes, its seams rounded by the larger of its own
-//! blend and each node's. Sharp seams with a B-rep body on either side are
+//! blend and each node's. Any node can be moved, patterned, shelled, or
+//! grown by a clearance. Sharp seams with a B-rep body on either side are
 //! cut on meshes after the field is meshed, so B-rep holes stay exact
 //! (see [`fission_kernel::Kernel::mesh_scene`]).
 //!
@@ -24,11 +25,17 @@
 //! )),
 //! ```
 
-use fission_kernel::{BooleanOp, Tree};
+use std::cell::OnceCell;
+
+use fission_kernel::{BooleanOp, Isometry, Tree};
 use serde::{Deserialize, Serialize};
 
+use crate::expr::Quantity;
 use crate::num::{point, Num, Num3, Values};
-use crate::{Body, Document};
+use crate::{Body, Document, SketchOutput};
+
+mod shapes;
+pub use shapes::{Profile, Shape};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
@@ -36,56 +43,6 @@ pub struct Scene {
     #[serde(default)]
     pub cell: Num,
     pub root: Node,
-}
-
-/// A field shape, placed in world coordinates (mm).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Shape {
-    Sphere { center: Num3, radius: Num },
-    /// A rod from `a` to `b` with round ends, `radius` thick at `a` and
-    /// `end_radius` at `b` (0 or not given: the same): a tapered capsule.
-    Capsule {
-        a: Num3,
-        b: Num3,
-        radius: Num,
-        #[serde(default)]
-        end_radius: Num,
-    },
-    /// An axis-aligned box, its edges and corners rounded by `round`.
-    Box {
-        center: Num3,
-        size: Num3,
-        #[serde(default)]
-        round: Num,
-    },
-}
-
-impl Shape {
-    fn label(&self) -> &'static str {
-        match self {
-            Shape::Sphere { .. } => "Sphere",
-            Shape::Capsule { .. } => "Capsule",
-            Shape::Box { .. } => "Box",
-        }
-    }
-
-    fn resolve(&self, v: &Values) -> Result<fission_kernel::Shape, String> {
-        use fission_kernel::Shape as Built;
-        let built = match self {
-            Shape::Sphere { center, radius } => Built::Sphere { center: point(center, v, "center")?, radius: radius.length(v, "radius")? },
-            Shape::Capsule { a, b, radius, end_radius } => Built::Capsule {
-                a: point(a, v, "a")?,
-                b: point(b, v, "b")?,
-                radius: radius.length(v, "radius")?,
-                end_radius: end_radius.length(v, "end_radius")?,
-            },
-            Shape::Box { center, size, round } => {
-                Built::Box { center: point(center, v, "center")?, size: point(size, v, "size")?, round: round.length(v, "round")? }
-            }
-        };
-        built.check()?;
-        Ok(built)
-    }
 }
 
 /// A node of the scene's tree.
@@ -120,13 +77,101 @@ pub enum Node {
     /// Hollowed inward to a closed wall `thickness` thick (cut it open with
     /// an Intersect or a Cut).
     Shell { node: Box<Node>, thickness: Num },
+    /// Turned `degrees` about the line through `about` along `axis`, then
+    /// shifted `by`.
+    Move {
+        node: Box<Node>,
+        #[serde(default)]
+        by: Num3,
+        #[serde(default = "z_axis")]
+        axis: Num3,
+        #[serde(default)]
+        degrees: Num,
+        #[serde(default)]
+        about: Num3,
+    },
+    /// Copies of a node joined, their seams rounded by `blend`.
+    Pattern {
+        node: Box<Node>,
+        copies: Copies,
+        #[serde(default)]
+        blend: Num,
+    },
+    /// Everything within `by` of a node (or, when negative, what is that
+    /// deep in it). The node may be a body, or a Union of several: they are
+    /// only measured, so they stay bodies beside the scene.
+    Grow {
+        node: Box<Node>,
+        by: Num,
+        #[serde(default)]
+        blend: Num,
+    },
+    /// Grown by `by` where it touches `near`, less and less further from it,
+    /// and not at all `reach` away.
+    Swell {
+        node: Box<Node>,
+        near: Near,
+        by: Num,
+        reach: Num,
+        #[serde(default)]
+        blend: Num,
+    },
+}
+
+fn z_axis() -> Num3 {
+    [Num::ZERO, Num::ZERO, Num::Value(1.0)]
+}
+
+/// Where a Pattern's copies go. The node itself is the first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Copies {
+    /// `count` in a row, each `step` on from the last.
+    Linear { count: Num, step: Num3 },
+    /// `count` spread round an axis: evenly all the way round, or from the
+    /// first to the last over `degrees`.
+    Circular {
+        count: Num,
+        #[serde(default = "z_axis")]
+        axis: Num3,
+        #[serde(default)]
+        about: Num3,
+        #[serde(default = "full_turn")]
+        degrees: Num,
+    },
+    /// The node and its reflection in the plane through `origin`.
+    Mirror {
+        #[serde(default)]
+        origin: Num3,
+        normal: Num3,
+    },
+}
+
+fn full_turn() -> Num {
+    Num::Value(360.0)
+}
+
+/// What a Swell keeps its distance by. It is only measured.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Near {
+    Body(String),
+    /// The face of a body that points along `normal` (within 10 degrees): of
+    /// several, the one centered nearest `at`, or without that the furthest
+    /// out. Looked for afresh each time, so it follows the timeline.
+    Face {
+        body: String,
+        normal: Num3,
+        #[serde(default)]
+        at: Option<Num3>,
+    },
+    Node(Box<Node>),
 }
 
 impl Node {
     /// The radius this node asks to meet its neighbours with.
     fn own_blend(&self, v: &Values) -> Result<f64, String> {
         match self {
-            Node::Field { blend, .. } => blend_radius(blend, v),
+            Node::Field { blend, .. } | Node::Grow { blend, .. } | Node::Swell { blend, .. } => blend_radius(blend, v),
+            Node::Move { node, .. } | Node::Pattern { node, .. } => node.own_blend(v),
             _ => Ok(0.0),
         }
     }
@@ -140,30 +185,53 @@ impl Node {
             Node::Cut { .. } => "Cut".into(),
             Node::Intersect { .. } => "Intersect".into(),
             Node::Shell { .. } => "Shell".into(),
+            Node::Move { .. } => "Move".into(),
+            Node::Pattern { .. } => "Pattern".into(),
+            Node::Grow { .. } => "Grow".into(),
+            Node::Swell { .. } => "Swell".into(),
         }
     }
 
-    /// Every body this node names.
+    /// Every body that is part of this node: joined into it or cut from it.
+    /// One that is only measured (grown, or swollen near) isn't.
     pub fn bodies(&self) -> Vec<&str> {
+        self.names(false)
+    }
+
+    /// Every body this node looks at, measured ones too.
+    pub fn all_bodies(&self) -> Vec<&str> {
+        self.names(true)
+    }
+
+    fn names(&self, measured: bool) -> Vec<&str> {
         let mut out = Vec::new();
-        self.visit(&mut |n| {
-            if let Node::Body(name) = n {
-                out.push(name.as_str());
+        self.visit(false, &mut |name, only_measured| {
+            if measured || !only_measured {
+                out.push(name);
             }
         });
         out
     }
 
-    fn visit<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
-        f(self);
+    /// Every body named, and whether it is only measured there.
+    fn visit<'a>(&'a self, measured: bool, f: &mut impl FnMut(&'a str, bool)) {
         match self {
-            Node::Body(_) | Node::Field { .. } => {}
-            Node::Union { nodes, .. } | Node::Intersect { nodes, .. } => nodes.iter().for_each(|n| n.visit(f)),
+            Node::Body(name) => f(name, measured),
+            Node::Field { .. } => {}
+            Node::Union { nodes, .. } | Node::Intersect { nodes, .. } => nodes.iter().for_each(|n| n.visit(measured, f)),
             Node::Cut { from, tools, .. } => {
-                from.visit(f);
-                tools.iter().for_each(|n| n.visit(f));
+                from.visit(measured, f);
+                tools.iter().for_each(|n| n.visit(measured, f));
             }
-            Node::Shell { node, .. } => node.visit(f),
+            Node::Shell { node, .. } | Node::Move { node, .. } | Node::Pattern { node, .. } => node.visit(measured, f),
+            Node::Grow { node, .. } => node.visit(true, f),
+            Node::Swell { node, near, .. } => {
+                node.visit(measured, f);
+                match near {
+                    Near::Body(name) | Near::Face { body: name, .. } => f(name, true),
+                    Near::Node(node) => node.visit(true, f),
+                }
+            }
         }
     }
 }
@@ -199,7 +267,7 @@ impl Document {
     /// worked out. None without a scene. An error says where in the tree
     /// it is: `scene: Cut > from: Union > node 2: Field Sphere: radius ...`.
     pub fn scene_tree<S: Clone>(&self, bodies: &[Body<S>]) -> Option<Result<Tree<S>, String>> {
-        let build = Build { doc: self, bodies, values: self.scene_values() };
+        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new() };
         Some(build.tree(&self.scene.as_ref()?.root).map_err(|e| format!("scene: {e}")))
     }
 }
@@ -214,7 +282,12 @@ struct Build<'a, S> {
     doc: &'a Document,
     bodies: &'a [Body<S>],
     values: Values,
+    /// The timeline's sketches, solved if a node asks for one.
+    sketches: OnceCell<Vec<Option<SketchOutput>>>,
 }
+
+/// The most copies a pattern makes: past this, a mistyped count.
+const MOST_COPIES: f64 = 1000.0;
 
 impl<S: Clone> Build<'_, S> {
     /// `node`'s tree. An error starts with the node's name, or the way down
@@ -224,7 +297,7 @@ impl<S: Clone> Build<'_, S> {
         let here = |e: String| format!("{}: {e}", node.label());
         match node {
             Node::Body(name) => self.body(name).map(Tree::Solid),
-            Node::Field { shape, .. } => shape.resolve(v).map(Tree::Shape).map_err(here),
+            Node::Field { shape, .. } => shape.resolve(v, &|name| self.sketch(name)).map(Tree::Shape).map_err(here),
             Node::Union { nodes, blend } => self.group(node, BooleanOp::Union, numbered("node", nodes), blend),
             Node::Intersect { nodes, blend } => self.group(node, BooleanOp::Intersect, numbered("node", nodes), blend),
             Node::Cut { from, tools, blend } => {
@@ -238,7 +311,84 @@ impl<S: Clone> Build<'_, S> {
                 }
                 Ok(Tree::Shell { node: Box::new(self.within(node, "node", inner)?), thickness })
             }
+            Node::Move { node: inner, by, axis, degrees, about } => {
+                let by = self.placement(by, axis, degrees, about).map_err(here)?;
+                Ok(Tree::Moved { node: Box::new(self.within(node, "node", inner)?), by })
+            }
+            Node::Pattern { node: inner, copies, blend } => {
+                let blend = blend_radius(blend, v).map_err(here)?;
+                let places = self.places(copies).map_err(here)?;
+                let one = self.within(node, "node", inner)?;
+                let copy = |by: &Isometry| (if *by == Isometry::NONE { one.clone() } else { Tree::Moved { node: Box::new(one.clone()), by: *by } }, blend);
+                Ok(Tree::Combine { op: BooleanOp::Union, nodes: places.iter().map(copy).collect() })
+            }
+            Node::Grow { node: inner, by, .. } => {
+                let by = by.length(v, "by").map_err(here)?;
+                Ok(Tree::Grow { node: Box::new(self.within(node, "node", inner)?), by })
+            }
+            Node::Swell { node: inner, near, by, reach, .. } => {
+                let (by, reach) = (by.length(v, "by").map_err(here)?, reach.length(v, "reach").map_err(here)?);
+                if !(reach > 0.0) {
+                    return Err(here(format!("reach must be more than zero, not {reach}")));
+                }
+                let near = match near {
+                    Near::Body(name) => fission_kernel::Near::Node(Tree::Solid(self.body(name).map_err(|e| here(format!("near: {e}")))?)),
+                    Near::Node(near) => fission_kernel::Near::Node(self.within(node, "near", near)?),
+                    Near::Face { body, normal, at } => {
+                        let face = || -> Result<_, String> {
+                            let at = at.as_ref().map(|at| point(at, v, "at")).transpose()?;
+                            Ok(fission_kernel::Near::Face { solid: self.body(body)?, normal: point(normal, v, "normal")?, at })
+                        };
+                        face().map_err(|e| here(format!("near: {e}")))?
+                    }
+                };
+                Ok(Tree::Swell { node: Box::new(self.within(node, "node", inner)?), near: Box::new(near), by, reach })
+            }
         }
+    }
+
+    fn placement(&self, by: &Num3, axis: &Num3, degrees: &Num, about: &Num3) -> Result<Isometry, String> {
+        let v = &self.values;
+        let turn = Isometry::rotation(point(about, v, "about")?, point(axis, v, "axis")?, degrees.get(v, "degrees", Quantity::Angle)?);
+        Ok(turn.ok_or("axis has no direction")?.then(&Isometry::shift(point(by, v, "by")?)))
+    }
+
+    /// Where a pattern's copies go, the first being where the node is.
+    fn places(&self, copies: &Copies) -> Result<Vec<Isometry>, String> {
+        let v = &self.values;
+        let whole = |count: &Num| match count.get(v, "count", Quantity::Count)? {
+            n if (1.0..=MOST_COPIES).contains(&n) && n.fract() == 0.0 => Ok(n as usize),
+            n => Err(format!("count must be a whole number from 1 to {MOST_COPIES}, not {n}")),
+        };
+        match copies {
+            Copies::Linear { count, step } => {
+                let step = point(step, v, "step")?;
+                Ok((0..whole(count)?).map(|i| Isometry::shift(step.map(|s| s * i as f64))).collect())
+            }
+            Copies::Circular { count, axis, about, degrees } => {
+                let (count, axis, about) = (whole(count)?, point(axis, v, "axis")?, point(about, v, "about")?);
+                let degrees = degrees.get(v, "degrees", Quantity::Angle)?;
+                // All the way round, the last copy would land on the first.
+                let gaps = if degrees.abs() >= 360.0 - 1e-9 { count } else { (count - 1).max(1) };
+                (0..count)
+                    .map(|i| if i == 0 { Ok(Isometry::NONE) } else { Isometry::rotation(about, axis, degrees * i as f64 / gaps as f64).ok_or_else(|| "axis has no direction".to_string()) })
+                    .collect()
+            }
+            Copies::Mirror { origin, normal } => {
+                let across = Isometry::mirror(point(origin, v, "origin")?, point(normal, v, "normal")?).ok_or("normal has no direction")?;
+                Ok(vec![Isometry::NONE, across])
+            }
+        }
+    }
+
+    /// A timeline sketch, by its feature's name.
+    fn sketch(&self, name: &str) -> Result<SketchOutput, String> {
+        let sketches = self.sketches.get_or_init(|| self.doc.sketch_outputs());
+        let named = self.doc.features.iter().zip(sketches).filter_map(|(f, s)| Some((f.name.as_str(), s.as_ref()?)));
+        named.clone().find(|(n, _)| *n == name).map(|(_, s)| s.clone()).ok_or_else(|| {
+            let names: Vec<&str> = named.map(|(n, _)| n).collect();
+            format!("the timeline has no sketch \"{name}\" (sketches: {})", names.join(", "))
+        })
     }
 
     fn body(&self, name: &str) -> Result<S, String> {

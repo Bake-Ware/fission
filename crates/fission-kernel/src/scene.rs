@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BooleanOp, Vec3};
+use crate::{BooleanOp, Profile, Vec3};
 
 /// A field primitive, placed in world coordinates (mm).
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +31,86 @@ pub enum Shape {
         size: Vec3,
         round: f64,
     },
+    /// A ball stretched along the axes: `radii` along x, y and z.
+    Ellipsoid { center: Vec3, radii: Vec3 },
+    /// A rod along a curve given as points close together, each with the
+    /// radius there; between two points it is a [`Shape::Capsule`]. A closed
+    /// curve ends on its first point.
+    Tube { points: Vec<(Vec3, f64)> },
+    /// A flat profile pushed along its plane's normal, its ends' rims and the
+    /// corners between its straight lines rounded by `round`. Its loops
+    /// are taken as even-odd, so the holes may hold islands.
+    Extrude { profile: Profile, distance: f64, round: f64 },
+    /// A flat profile turned about an axis in its plane, its straight
+    /// corners rounded by `round`.
+    Revolve { profile: Profile, origin: Vec3, axis: Vec3, degrees: f64, round: f64 },
+}
+
+/// A move that keeps every distance: turns, shifts and mirrors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Isometry {
+    /// Rows of the turning (or mirroring) part, applied first.
+    pub turn: [Vec3; 3],
+    pub shift: Vec3,
+}
+
+impl Isometry {
+    pub const NONE: Isometry = Isometry { turn: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], shift: [0.0; 3] };
+
+    pub fn shift(by: Vec3) -> Isometry {
+        Isometry { shift: by, ..Isometry::NONE }
+    }
+
+    /// Turned `degrees` about the line through `origin` along `axis` (right-
+    /// handed). None if the axis has no direction.
+    pub fn rotation(origin: Vec3, axis: Vec3, degrees: f64) -> Option<Isometry> {
+        let k = unit(axis)?;
+        let (s, c) = degrees.to_radians().sin_cos();
+        // Rodrigues' rotation, as a matrix.
+        let turn = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let skew = [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]][i][j];
+                (if i == j { c } else { 0.0 }) + s * skew + (1.0 - c) * k[i] * k[j]
+            })
+        });
+        Some(Isometry::about(origin, turn))
+    }
+
+    /// Reflected across the plane through `origin` with `normal`.
+    pub fn mirror(origin: Vec3, normal: Vec3) -> Option<Isometry> {
+        let n = unit(normal)?;
+        let turn = std::array::from_fn(|i| std::array::from_fn(|j| (if i == j { 1.0 } else { 0.0 }) - 2.0 * n[i] * n[j]));
+        Some(Isometry::about(origin, turn))
+    }
+
+    /// `turn`, keeping `origin` where it is.
+    fn about(origin: Vec3, turn: [Vec3; 3]) -> Isometry {
+        let moved = Isometry { turn, shift: [0.0; 3] }.apply(origin);
+        Isometry { turn, shift: std::array::from_fn(|k| origin[k] - moved[k]) }
+    }
+
+    /// This, then `next`.
+    pub fn then(&self, next: &Isometry) -> Isometry {
+        Isometry {
+            turn: std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| next.turn[i][k] * self.turn[k][j]).sum())),
+            shift: next.apply(self.shift),
+        }
+    }
+
+    pub fn inverse(&self) -> Isometry {
+        let turn: [Vec3; 3] = std::array::from_fn(|i| std::array::from_fn(|j| self.turn[j][i]));
+        let back = Isometry { turn, shift: [0.0; 3] }.apply(self.shift);
+        Isometry { turn, shift: back.map(|x| -x) }
+    }
+
+    pub fn apply(&self, p: Vec3) -> Vec3 {
+        std::array::from_fn(|i| self.turn[i][0] * p[0] + self.turn[i][1] * p[1] + self.turn[i][2] * p[2] + self.shift[i])
+    }
+}
+
+fn unit(v: Vec3) -> Option<Vec3> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (len > 1e-12 && len.is_finite()).then(|| v.map(|x| x / len))
 }
 
 impl Shape {
@@ -64,6 +144,42 @@ impl Shape {
                 }
                 Ok(())
             }
+            Shape::Ellipsoid { center, radii } => {
+                if !(finite(&center) && radii.iter().all(|r| *r > 0.0 && r.is_finite())) {
+                    return Err("an ellipsoid needs three positive radii".into());
+                }
+                Ok(())
+            }
+            Shape::Tube { ref points } => {
+                if points.is_empty() {
+                    return Err("a tube needs a curve to follow".into());
+                }
+                if !points.iter().all(|(p, r)| finite(p) && *r > 0.0 && r.is_finite()) {
+                    return Err("a tube needs a positive radius all along".into());
+                }
+                Ok(())
+            }
+            Shape::Extrude { distance, round, .. } => {
+                if !(distance != 0.0 && distance.is_finite()) {
+                    return Err("an extrusion needs a distance".into());
+                }
+                if !(round >= 0.0 && 2.0 * round <= distance.abs()) {
+                    return Err("an extrusion's rounding can't be negative or more than half its distance".into());
+                }
+                Ok(())
+            }
+            Shape::Revolve { origin, axis, degrees, round, .. } => {
+                if !(finite(&origin) && unit(axis).is_some()) {
+                    return Err("a revolve needs an axis with a direction".into());
+                }
+                if !(degrees != 0.0 && degrees.is_finite()) {
+                    return Err("a revolve needs an angle".into());
+                }
+                if !(round >= 0.0 && round.is_finite()) {
+                    return Err("a revolve's rounding can't be negative".into());
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -81,6 +197,24 @@ pub enum Tree<S> {
     Combine { op: BooleanOp, nodes: Vec<(Tree<S>, f64)> },
     /// Hollowed inward to a closed wall `thickness` thick.
     Shell { node: Box<Tree<S>>, thickness: f64 },
+    /// Turned, shifted or mirrored.
+    Moved { node: Box<Tree<S>>, by: Isometry },
+    /// Everything within `by` mm of the node (shrunk, when negative).
+    /// Always a field: a B-rep solid is taken as its recipe, or measured
+    /// from its mesh.
+    Grow { node: Box<Tree<S>>, by: f64 },
+    /// Grown by `by` where it touches `near`, easing off to nothing `reach`
+    /// mm away from it.
+    Swell { node: Box<Tree<S>>, near: Box<Near<S>>, by: f64, reach: f64 },
+}
+
+/// What a [`Tree::Swell`] keeps its distance by.
+#[derive(Clone, Debug)]
+pub enum Near<S> {
+    Node(Tree<S>),
+    /// The face of a solid that points along `normal`: of several, the one
+    /// nearest `at`, or furthest out along `normal` if that isn't given.
+    Face { solid: S, normal: Vec3, at: Option<Vec3> },
 }
 
 /// How finely to mesh a scene, and whether to go on with it.

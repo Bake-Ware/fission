@@ -266,7 +266,7 @@ impl Worker {
     fn scene_mesh(&mut self, doc: &Document, bodies: &[fission_model::Body<Solid>], want: Want) -> Option<SceneMesh> {
         let failed = |reason: String| Some(Err(KernelError::Io(io::Error::other(reason))));
         let scene = doc.scene.as_ref()?;
-        let names = scene.root.bodies();
+        let names = scene.root.all_bodies();
         let solids: Vec<Solid> = names.iter().filter_map(|n| doc.find_body(bodies, n)).map(|i| bodies[i].solid.clone()).collect();
         let key = scene_key(doc, &solids);
         let body = |mesh| MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh };
@@ -704,6 +704,22 @@ mod tests {
         let wall = 4.0 / 3.0 * std::f64::consts::PI * (21f64.powi(3) - 19.4f64.powi(3));
         let volume = quick.unwrap().mesh.volume;
         assert!((volume / wall - 1.0).abs() < 0.06, "{volume} vs {wall}");
+    }
+
+    #[test]
+    fn a_body_that_is_only_measured_still_refreshes_the_scene() {
+        // The bore isn't cut out: the ball keeps 2 mm away from it.
+        let doc = |radius: f64| scene(20.0, 1.0).replace("tools: [Body(\"Bore\")]", "tools: [Grow(node: Body(\"Bore\"), by: 2)]").replace("radius: 3)", &format!("radius: {radius})"));
+        let mut worker = Worker::new(Default::default());
+        let volume = |s: Option<MeshBody>| s.unwrap().mesh.volume;
+        let first = volume(regen(&mut worker, &doc(3.0), false, 1).0);
+        let wider = volume(regen(&mut worker, &doc(6.0), false, 2).0);
+        assert!(wider < 0.9 * first, "{first} then {wider}");
+        // And it stays on show beside the scene.
+        let design = Document::from_ron(&doc(3.0)).unwrap();
+        let body = |name: &str, created_by| MeshBody { name: name.into(), created_by, mesh: Mesh::default() };
+        let shown = scene_display(&design, vec![body("Body1", 0)], body("Scene", SCENE_BODY));
+        assert_eq!(shown.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Scene", "Body1"]);
     }
 
     #[test]

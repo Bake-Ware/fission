@@ -6,7 +6,8 @@
 
 use std::rc::Rc;
 
-use fission_kernel::{BooleanOp, Mesh, Vec3};
+use fission_kernel::{BooleanOp, Isometry, Mesh, Vec3};
+use manifold_rust::linalg::{Mat3x4, Vec3 as V3};
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType};
 
@@ -73,6 +74,13 @@ impl MeshSolid {
             Error::NoError => Ok(MeshSolid(Rc::new(out))),
             e => Err(format!("mesh boolean failed ({e:?})")),
         }
+    }
+
+    pub fn placed(&self, by: &Isometry) -> MeshSolid {
+        // Columns: where x, y and z go, then the shift.
+        let column = |k: usize| V3::new(by.turn[0][k], by.turn[1][k], by.turn[2][k]);
+        let m = Mat3x4::from_cols(column(0), column(1), column(2), V3::new(by.shift[0], by.shift[1], by.shift[2]));
+        MeshSolid(Rc::new(self.0.transform(&m)))
     }
 
     pub fn volume(&self) -> f64 {

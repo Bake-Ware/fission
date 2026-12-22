@@ -8,7 +8,7 @@
 //! operations are the field's, and B-rep bodies that meet it are converted
 //! the same way.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -29,6 +29,10 @@ pub struct Body<S> {
     field: Option<FieldSolid>,
     /// The B-rep solid's own mesh for scenes, by tolerance, made once.
     exact: RefCell<Vec<(f64, MeshSolid)>>,
+    /// Its mesh to [`SAMPLED_TOLERANCE`], and as a field measured from that,
+    /// made once if a scene or a blend asks.
+    mesh: OnceCell<Rc<Mesh>>,
+    measured: OnceCell<Field>,
 }
 
 /// A B-rep solid of the wrapped kernel, or a field body.
@@ -36,7 +40,7 @@ pub type Solid<S> = Rc<Body<S>>;
 
 impl<S> Body<S> {
     fn new(brep: Option<S>, field: Option<FieldSolid>) -> Rc<Body<S>> {
-        Rc::new(Body { brep, field, exact: Default::default() })
+        Rc::new(Body { brep, field, exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new() })
     }
 
     /// Whether this is a field body (no B-rep faces or edges).
@@ -59,18 +63,29 @@ fn field<S>(solid: FieldSolid) -> Solid<S> {
     Body::new(None, Some(solid))
 }
 
-/// Chord error of the mesh a B-rep body with no recipe is measured from.
-const SAMPLED_TOLERANCE: f64 = 0.02;
+/// Chord error of the mesh a B-rep body with no recipe is measured from: how
+/// far off a clearance grown from an imported part can be.
+pub const SAMPLED_TOLERANCE: f64 = 0.02;
 
 impl<K: Kernel> Hybrid<K> {
     /// `solid` as a field: its recipe, else its mesh's distance.
-    fn as_field(&self, solid: &Solid<K::Solid>, op: &'static str) -> Result<FieldSolid> {
+    pub(crate) fn as_field(&self, solid: &Solid<K::Solid>, op: &'static str) -> Result<FieldSolid> {
         if let Some(field) = &solid.field {
             return Ok(field.clone());
         }
-        let brep = solid.brep.as_ref().expect("a body is B-rep or field");
-        let mesh = self.0.tessellate(brep, SAMPLED_TOLERANCE)?;
-        Ok(FieldSolid::new(Field::sampled(&mesh).map_err(|reason| KernelError::Operation { op, reason })?, 0.0))
+        if solid.measured.get().is_none() {
+            let field = Field::sampled(&*self.fine_mesh(solid)?, SAMPLED_TOLERANCE).map_err(|reason| KernelError::Operation { op, reason })?;
+            let _ = solid.measured.set(field);
+        }
+        Ok(FieldSolid::new(solid.measured.get().unwrap().clone(), 0.0))
+    }
+
+    /// A body's mesh, fine enough to measure from.
+    pub(crate) fn fine_mesh(&self, solid: &Solid<K::Solid>) -> Result<Rc<Mesh>> {
+        if solid.mesh.get().is_none() {
+            let _ = solid.mesh.set(Rc::new(self.tessellate(solid, SAMPLED_TOLERANCE)?));
+        }
+        Ok(solid.mesh.get().unwrap().clone())
     }
 
     /// A body's B-rep solid as a closed mesh to `tolerance`, for scenes.

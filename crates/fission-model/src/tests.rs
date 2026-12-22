@@ -1431,3 +1431,59 @@ fn a_bad_scene_expression_names_its_node_and_value() {
     let e = bad(|d| d.parameters[0].expression = "wrist + 1".into());
     assert!(e.contains("radius \"wrist / 2\"") && e.contains("refer to each other"), "{e}");
 }
+
+#[test]
+fn a_scene_moves_patterns_grows_and_swells() {
+    let text = r#"(name: "T", marker: 3, parameters: [(name: "n", expression: "4", quantity: Count), (name: "gap", expression: "1.5")],
+        features: [
+            (name: "Board", kind: Extrude(sketch: Rect(plane: XY, offset: 0, center: (0, 0), size: (10, 10)), distance: 4, symmetric: false, operation: NewBody)),
+            (name: "Bore", kind: Extrude(sketch: Circle(plane: XY, offset: 0, center: (0, 0), radius: 1), distance: 9, symmetric: false, operation: NewBody)),
+            (name: "Outline", kind: Sketch(plane: XY, offset: 5, sketch: (points: [(0, 0), (4, 0), (4, 3)], curves: [Line(a: 0, b: 1), Line(a: 1, b: 2), Line(a: 2, b: 0)], constraints: []))),
+        ],
+        scene: Some((cell: 1, root: Cut(
+            from: Union(blend: 1, nodes: [
+                Pattern(copies: Circular(count: "n"), blend: 2, node: Field(blend: 3, shape: Tube(points: [(9, 0, 0), (9, 0, 5)], radius: 2, end_radius: 1))),
+                Pattern(copies: Mirror(normal: (1, 0, 0)), node: Field(shape: Ellipsoid(center: (5, 0, 0), radii: (3, 2, 1)))),
+                Move(by: (0, 0, "gap"), node: Field(shape: Extrude(profile: Sketch(name: "Outline"), distance: 2, symmetric: true))),
+                Swell(near: Face(body: "Board", normal: (0, 0, 1)), by: 1, reach: 5, node: Field(shape: Revolve(profile: Rect(center: (5, 0), size: (2, 2)), axis: (0, 1, 0)))),
+            ]),
+            tools: [Body("Bore"), Grow(node: Body("Board"), by: "gap", blend: 0.5)],
+        ))))"#;
+    let doc = Document::from_ron(text).unwrap();
+    let doc = Document::from_ron(&doc.to_ron().unwrap()).unwrap();
+    let regen = doc.regenerate(&Fake);
+    let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
+    let Tree::Combine { nodes, .. } = tree else { panic!() };
+    // The board is only measured, so it stays a body of its own.
+    let root = &doc.scene.as_ref().unwrap().root;
+    assert_eq!(root.bodies(), ["Bore"]);
+    assert_eq!(root.all_bodies(), ["Board", "Bore", "Board"]);
+    let (Tree::Grow { node, by }, blend) = &nodes[2] else { panic!() };
+    assert!(matches!(&**node, Tree::Solid(s) if s == "extrude(4@0)") && *by == 1.5 && *blend == 0.5);
+    let Tree::Combine { nodes, .. } = &nodes[0].0 else { panic!() };
+    // The pattern meets the rest with its node's own blend, 3.
+    assert_eq!(nodes.iter().map(|n| n.1).collect::<Vec<_>>(), [3.0, 1.0, 1.0, 1.0]);
+    let Tree::Combine { nodes: copies, .. } = &nodes[0].0 else { panic!() };
+    assert_eq!(copies.iter().map(|n| n.1).collect::<Vec<_>>(), [2.0; 4]);
+    let Tree::Moved { by, .. } = &copies[1].0 else { panic!() };
+    assert!(fission_kernel::dist(by.apply([9.0, 0.0, 0.0]), [0.0, 9.0, 0.0]) < 1e-12);
+    let Tree::Combine { nodes: halves, .. } = &nodes[1].0 else { panic!() };
+    let Tree::Moved { by, .. } = &halves[1].0 else { panic!() };
+    assert_eq!(by.apply([5.0, 1.0, 0.0]), [-5.0, 1.0, 0.0]);
+    // Half the extrusion each side of the sketch's plane, then moved.
+    let Tree::Moved { node, by } = &nodes[2].0 else { panic!() };
+    let Tree::Shape(fission_kernel::Shape::Extrude { profile, .. }) = &**node else { panic!() };
+    assert_eq!((profile.plane().origin, by.shift), ([0.0, 0.0, 4.0], [0.0, 0.0, 1.5]));
+
+    let fails = |from: &str, to: &str| {
+        assert!(text.contains(from));
+        let doc = Document::from_ron(&text.replace(from, to)).unwrap();
+        doc.scene_tree(&doc.regenerate(&Fake).bodies).unwrap().unwrap_err()
+    };
+    assert!(fails("name: \"Outline\")", "name: \"Outlnie\")").contains("no sketch \"Outlnie\" (sketches: Outline)"));
+    assert!(fails("expression: \"4\"", "expression: \"4.5\"").contains("Pattern: count must be a whole number from 1 to 1000, not 4.5"));
+    assert!(fails("body: \"Board\"", "body: \"Bord\"").contains("Swell: near: it names a body \"Bord\""));
+    assert!(fails("normal: (1, 0, 0)", "normal: (0, 0, 0)").contains("Pattern: normal has no direction"));
+    assert!(fails("reach: 5", "reach: 0").contains("reach must be more than zero"));
+    assert!(fails("radius: 2, end_radius: 1", "radii: [2, 1, 1]").contains("goes through 2 points but has 3 radii"));
+}
