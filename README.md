@@ -10,7 +10,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/100%25-Rust-f74c00?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-OpenCascade%207.8-1d6cff?style=for-the-badge">
   <img alt="GPU" src="https://img.shields.io/badge/render-wgpu-7c8cff?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-207%20passing-2ea043?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-243%20passing-2ea043?style=for-the-badge">
   <img alt="f3d" src="https://img.shields.io/badge/opens-.f3d%20timelines-ff5ecd?style=for-the-badge">
 </p>
 
@@ -242,6 +242,13 @@ scene: Some((cell: 0.5, root: Cut(
 fission-app export docs/examples/claybox-gauntlet.fission out/gauntlet.3mf
 ```
 
+Scene values take expressions over the design's parameters, and any parameter can be a **knob**: a name, a range and a step, turned with a slider in the app (the scene follows the drag) or from the command line. Shapes can **follow a body**: grow a board by a clearance and cut with it, and the pocket stays right when the board moves.
+
+```sh
+fission-app knobs docs/examples/claybox-deck.fission            # wrist width, shell, deck height...
+fission-app export docs/examples/claybox-deck.fission out/deck.3mf --set wrist=70 --set deck=12
+```
+
 How the tree works and what each seam is done as: [docs/scenes.md](docs/scenes.md).
 
 ---
@@ -312,7 +319,7 @@ Fission contains **no Autodesk code, icons, assets or text**. The UI was rebuilt
 cargo test --release --workspace --exclude opencascade
 ```
 
-There are 207 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, watertight STL and 3MF), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
+There are 243 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, a board carrier built at both ends of its knobs, measured clearances round an imported STEP file, watertight STL and 3MF), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
 
 `tools/stl/check_stl.py` checks that an exported mesh is printable: closed, consistently oriented, with its volume and bounding box. `tools/stl/flatten_orca.py` resolves OrcaSlicer preset inheritance so the slicer CLI can run in CI.
 
@@ -326,8 +333,8 @@ Fission is young and moving fast. What's next:
 - **Sketch:** splines; projected edges that follow the model.
 - **Modeling:** loft and sweep rails and twist, flat spiral coils (a tapered coil needs some pitch), dragging a spline's points in the viewport, pattern on a surface, a woven (over and under) braid, rib / web, thicken, split face, cosmetic threads, materials, components and joint chains (joints that move other joints), contact sets, drawings.
 - **Kernel:** a pure-Rust backend behind the same `Kernel` trait.
-- **Field bodies:** exact slopes instead of measured ones (faster blends), loft and sweep as fields, thinning the mesh on flat faces, a per-edge fillet by picking the crease.
-- **Scenes:** fields that read B-rep faces live (distance from a face, keep-out zones), named knobs as sliders and handles, a sculpting brush whose strokes land in the tree, editing the tree in the UI.
+- **Field bodies:** loft and sweep as fields, thinning the mesh on flat faces, a per-edge fillet by picking the crease.
+- **Scenes:** knobs as handles in the viewport, a sculpting brush whose strokes land in the tree, editing the tree in the UI.
 - **Agents:** an MCP / JSON-RPC surface over the timeline, so an agent can add features, query faces and measure without the UI at all.
 
 Known limits: OCCT 7.8.1 still crashes on some inputs. The app survives, but that feature is skipped (put threads last). System OCCT 7.9 doesn't work with these bindings, so the bundled 7.8.1 is used.

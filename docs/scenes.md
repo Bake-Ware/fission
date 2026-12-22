@@ -96,9 +96,14 @@ longest side over 256.
 
 | Seam | Done as | So |
 |---|---|---|
-| Blended (`blend` > 0) | A field blend. A B-rep body is taken as its field recipe, exact while every feature that built it has one (extrude, revolve, booleans, moves); otherwise measured from its mesh. | A true fillet between flat faces, close to one between curved faces. |
+| Blended (`blend` > 0) | A field blend. A B-rep body is taken as its field recipe, exact while every feature that built it has one (extrude, revolve, booleans, moves); otherwise measured from its mesh. | What a ball of that radius would leave: a true fillet, at any angle between the faces and in corners where several parts meet. |
 | Sharp, fields on both sides | A field boolean. | Exact distances, meshed once at the end. |
 | Sharp, a B-rep body on either side | An exact boolean on meshes, after the field side is meshed. | The B-rep part is its own tessellation (0.01 mm on export): bores, slots and pockets stay crisp. |
+
+Neighbours in one list that blend by the same radius are rounded by one ball
+against all of them, so their order doesn't matter, and a narrow gap (between
+two ribs, say) fills to where the ball rests. A part's own inner corners stay
+as they are, except where another part's fillet runs into them.
 
 Put the precise cuts last, sharp, as B-rep bodies. In the gauntlet example
 the bores are vertices exactly on their 1.6 mm cylinder with facets within
@@ -226,7 +231,8 @@ that built. One turn is one undo step.
 A change to a design with a scene is shown twice: at once as a quick look with
 larger field cells, then with the design's own cells when nothing has changed
 for 0.2 s. The quick look's cells adapt to the machine and the scene, aiming at
-about 70 ms a picture. If they tear a thin wall open (the picture has holes or
+about 70 ms a picture (on a busy 12-thread desktop: 80 ms for the gauntlet example, 160 ms for
+the deck example, whose thin tray won't hold with cells that large). If they tear a thin wall open (the picture has holes or
 loose pieces the finished scene didn't), smaller ones are used instead. Work
 on a value you have already moved past is stopped, and the window never waits
 for any of it.
@@ -234,6 +240,20 @@ for any of it.
 The quick look is only ever for the window. Exports and command-line renders
 always use the design's cells, and an export also checks its meshes for places
 they pass through themselves.
+
+## An example with all of it
+
+[claybox-deck.fission](examples/claybox-deck.fission) is a wrist-worn board
+carrier with five knobs: wrist width, shell thickness, deck height, room round
+the board and rib thickness. Its deck is the board itself, grown, blended with
+a mound and four ribs into the skin; its pocket is the board, its underside
+parts and its plug grown by the clearance. Captive M2.5 nuts drop into hex
+shafts from the arm side; there are no heat-set inserts. It comes out closed
+and in one piece at both ends of every knob, which a test checks.
+
+```sh
+fission-app export docs/examples/claybox-deck.fission deck.3mf --set wrist=70 --set deck=12
+```
 
 ## Not yet
 
