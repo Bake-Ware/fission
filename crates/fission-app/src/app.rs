@@ -9,7 +9,7 @@ use fission_kernel::{EdgeHint, Kernel, Mesh, EDGE_MATCH_TOLERANCE};
 use fission_model::{
     interior_point, Axis, Curve3, Document, EdgeRef, FaceRef, FeatureKind, FeatureStatus, HoleKind, History, Operation, OriginPlane, PatternKind, Sketch,
 };
-use fission_occt::{Occt, Solid};
+use fission_occt::Occt;
 
 use crate::worker;
 
@@ -17,7 +17,13 @@ use crate::ui;
 use crate::viewport::{DisplayBody, Highlights, Pick, Viewport};
 
 /// Finer deflection for STL export.
-const EXPORT_TOLERANCE: f64 = 0.01;
+/// Linear deflection for exported meshes, in mm.
+pub const EXPORT_TOLERANCE: f64 = 0.01;
+
+/// The geometry kernel: OpenCascade, with field bodies beside its B-rep solids.
+pub type Geometry = fission_field::Hybrid<Occt>;
+/// A body of [`Geometry`]: a B-rep solid or a field.
+pub type Solid = fission_field::Solid<fission_occt::Solid>;
 
 /// A dialog open on one feature. `before` restores the document on Cancel.
 pub struct Edit {
@@ -36,16 +42,29 @@ pub struct Toast {
 pub(crate) struct RegenJob {
     /// The document it's building (expressions applied).
     doc: Document,
-    base_marker: Option<usize>,
+    want: worker::Want,
+    /// Told to stop: the document has moved on.
+    stopped: bool,
     started: Instant,
     result: mpsc::Receiver<Result<worker::RegenResult, String>>,
 }
+
+/// How long the document must hold still before its scene is meshed finely.
+const REFINE_AFTER: Duration = Duration::from_millis(200);
 
 pub struct FissionApp {
     /// The geometry kernel, in a crash-isolated worker process. Shared with
     /// the regeneration thread.
     kernel: Arc<Mutex<worker::Kernel>>,
     pub(crate) regen_job: Option<RegenJob>,
+    /// Stops a rebuild the document has moved on from.
+    stopper: worker::Stopper,
+    /// Rebuilds started, to number them by.
+    regen_count: u64,
+    /// The scene on screen is a quick look: a fine one follows once nothing
+    /// has changed for [`REFINE_AFTER`].
+    coarse: bool,
+    last_change: Instant,
     pub doc: Document,
     pub history: History,
     pub path: Option<PathBuf>,
@@ -58,6 +77,9 @@ pub struct FissionApp {
     pub bodies: Vec<DisplayBody>,
     /// Bodies hidden in the browser, by creating feature.
     pub hidden: HashSet<usize>,
+    /// Bodies the design's scene takes in, by creating feature: hidden
+    /// while the scene (`worker::SCENE_BODY`) is shown.
+    pub scene_takes: Vec<usize>,
     /// While editing: bodies that exist before the edited feature (name, creating feature).
     pub edit_base: Vec<(String, usize)>,
     /// Show the edited fillet/chamfer's result instead of the pickable base.
@@ -79,6 +101,10 @@ pub struct FissionApp {
     /// INSPECT ▸ Measure, while open.
     pub measure: Option<ui::measure::Measure>,
     pub params_dialog: Option<ui::params::ParamsDialog>,
+    /// The sliders for the design's knobs.
+    pub knobs: ui::knobs::KnobPanel,
+    /// Why the design's scene couldn't be built, if it couldn't.
+    pub scene_error: Option<String>,
     pub section: Option<ui::section::Section>,
     pub appearance: Option<ui::appearance::AppearanceDialog>,
     pub import_part_faces: Vec<Vec<(usize, usize)>>,
@@ -106,9 +132,14 @@ impl FissionApp {
         ui::theme::init(&cc.egui_ctx);
         let render_state = cc.wgpu_render_state.clone().expect("fission needs the wgpu renderer");
 
+        let kernel = worker::Kernel::new();
         let mut app = FissionApp {
-            kernel: Arc::new(Mutex::new(worker::Kernel::new())),
+            stopper: kernel.stopper(),
+            kernel: Arc::new(Mutex::new(kernel)),
             regen_job: None,
+            regen_count: 0,
+            coarse: false,
+            last_change: Instant::now(),
             doc: Document::sample(),
             history: History::default(),
             path: None,
@@ -116,6 +147,7 @@ impl FissionApp {
             model_bodies: Vec::new(),
             bodies: Vec::new(),
             hidden: HashSet::new(),
+            scene_takes: Vec::new(),
             edit_base: Vec::new(),
             edit_preview: false,
             regen_sketches: Vec::new(),
@@ -131,6 +163,8 @@ impl FissionApp {
             import_parts: Vec::new(),
             measure: None,
             params_dialog: None,
+            knobs: Default::default(),
+            scene_error: None,
             section: None,
             appearance: None,
             import_part_faces: Vec::new(),
@@ -334,6 +368,12 @@ impl FissionApp {
                         Err(e) => log::warn!("{e}"),
                     }
                 }
+                // Turn a knob: `knob:wrist=62`.
+                ("knob", _) => {
+                    if let Some((knob, Ok(value))) = arg.split_once('=').map(|(k, v)| (k, v.trim().parse())) {
+                        self.turn_knob(knob, value);
+                    }
+                }
                 // Insert a reference image: `canvas:<path>`.
                 ("canvas", _) => self.insert_canvas(Path::new(arg)),
                 ("view", _) => {
@@ -361,10 +401,12 @@ impl FissionApp {
     /// Call after any change to `doc`; regeneration happens before the next draw.
     pub fn changed(&mut self) {
         self.needs_regen = true;
+        self.last_change = Instant::now();
     }
 
     /// Apply a change as one undoable step.
     pub fn commit(&mut self, change: impl FnOnce(&mut Document)) {
+        self.settle_knobs();
         let before = self.doc.clone();
         change(&mut self.doc);
         if self.doc != before {
@@ -390,7 +432,7 @@ impl FissionApp {
     /// Changes are waiting to be rebuilt, or being rebuilt: what's on screen
     /// may not be the document yet.
     pub fn regen_busy(&self) -> bool {
-        self.needs_regen || self.regen_job.is_some()
+        self.needs_regen || self.regen_job.is_some() || self.coarse
     }
 
     /// How long the background rebuild has been running, if one is.
@@ -403,7 +445,7 @@ impl FissionApp {
         if let Some(job) = self.regen_job.take() {
             let _ = job.result.recv();
         }
-        self.start_regen(None);
+        self.start_regen(None, false);
         if let Some(job) = self.regen_job.take() {
             let result = job.result.recv().unwrap_or_else(|_| Err("the rebuild thread stopped".into()));
             self.finish_regen(job, result);
@@ -413,7 +455,13 @@ impl FissionApp {
     /// Once a frame: take a finished rebuild, and start one if the document
     /// changed. Nothing rebuilds while a sketch is open: only finishing it does.
     fn poll_regen(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &self.regen_job {
+        if let Some(job) = &mut self.regen_job {
+            // A fine scene of what the document no longer says isn't worth
+            // waiting for; a quick one is, or a long drag would show nothing.
+            if self.needs_regen && !job.want.quick && !job.stopped {
+                job.stopped = true;
+                self.stopper.stop(job.want.id);
+            }
             match job.result.try_recv() {
                 Ok(result) => {
                     let job = self.regen_job.take().unwrap();
@@ -426,12 +474,22 @@ impl FissionApp {
                 }
             }
         }
-        if self.needs_regen && self.sketch.is_none() {
-            self.start_regen(Some(ctx.clone()));
+        if self.sketch.is_some() {
+            return;
+        }
+        if self.needs_regen {
+            // The first look at a design may as well be the fine one.
+            let quick = self.doc.scene.is_some() && !self.first_regen;
+            self.start_regen(Some(ctx.clone()), quick);
+        } else if self.coarse {
+            match REFINE_AFTER.checked_sub(self.last_change.elapsed()) {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => self.start_regen(Some(ctx.clone()), false),
+            }
         }
     }
 
-    fn start_regen(&mut self, ctx: Option<egui::Context>) {
+    fn start_regen(&mut self, ctx: Option<egui::Context>, quick: bool) {
         // While editing, also build the model as it was just before the
         // feature: its bodies are the dialog's targets, and pick features
         // pick on it.
@@ -451,16 +509,18 @@ impl FissionApp {
             let shown = if self.editing_pick_feature() && !self.edit_preview { i } else { i + 1 };
             job_doc.marker = job_doc.marker.min(shown);
         }
+        self.regen_count += 1;
+        let want = worker::Want { base_marker, quick, id: self.regen_count };
         let (send, result) = mpsc::channel();
         let kernel = self.kernel.clone();
         std::thread::spawn(move || {
-            let result = kernel.lock().unwrap_or_else(|e| e.into_inner()).regenerate(&job_doc, base_marker);
+            let result = kernel.lock().unwrap_or_else(|e| e.into_inner()).regenerate_for(&job_doc, want);
             let _ = send.send(result);
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
         });
-        self.regen_job = Some(RegenJob { doc, base_marker, started: Instant::now(), result });
+        self.regen_job = Some(RegenJob { doc, want, stopped: false, started: Instant::now(), result });
         self.needs_regen = false;
     }
 
@@ -468,10 +528,11 @@ impl FissionApp {
         // Changed again meanwhile: build again. A result for the same
         // features still shows, so a long drag shows progress; one for a
         // different timeline (or a newly opened design) is dropped.
-        let current = self.doc == job.doc && job.base_marker == self.editing.as_ref().map(|e| e.index);
+        let base_marker = job.want.base_marker;
+        let current = self.doc == job.doc && base_marker == self.editing.as_ref().map(|e| e.index);
         if !current {
             self.needs_regen = true;
-            if job.doc.features.len() != self.doc.features.len() || job.base_marker != self.editing.as_ref().map(|e| e.index) || self.first_regen {
+            if job.doc.features.len() != self.doc.features.len() || base_marker != self.editing.as_ref().map(|e| e.index) || self.first_regen {
                 return;
             }
         }
@@ -482,9 +543,19 @@ impl FissionApp {
                 return;
             }
         };
+        if result.stopped {
+            // There's something newer to build, or there was: look again.
+            self.coarse |= !self.needs_regen;
+            return;
+        }
+        self.coarse = result.coarse && current;
+        if !self.knobs_built(&job.doc, &result) {
+            return;
+        }
         for e in &result.errors {
             self.notify(e.clone(), true);
         }
+        self.scene_error = result.errors.first().filter(|_| job.doc.scene.is_some() && result.scene.is_empty()).cloned();
         self.status = result.status;
         self.import_parts = result.parts;
         self.import_part_faces = result.part_faces;
@@ -492,18 +563,25 @@ impl FissionApp {
         self.model_bodies = result.bodies.iter().map(|b| (b.name.clone(), b.created_by)).collect();
         self.edit_base = result.base.iter().flatten().map(|b| (b.name.clone(), b.created_by)).collect();
 
-        let shown = match result.base {
-            Some(base) if self.editing_pick_feature() && !self.edit_preview => base,
-            _ => result.bodies,
+        // A dialog picking on the model shows the bodies, not the scene.
+        let (shown, scene) = match result.base {
+            Some(base) if self.editing_pick_feature() && !self.edit_preview => (base, vec![]),
+            _ => (result.bodies, result.scene),
         };
-        self.bodies = shown
+        let named = job.doc.scene.as_ref().map(|s| s.bodies()).unwrap_or_default();
+        self.scene_takes = match &scene[..] {
+            [_, ..] => named
+                .iter()
+                .filter_map(|n| job.doc.find_named(shown.iter().map(|b| (b.name.as_str(), b.created_by)), n))
+                .filter(|&i| shown[i].part.is_none())
+                .map(|i| shown[i].created_by)
+                .collect(),
+            [] => Vec::new(),
+        };
+        self.bodies = scene
             .into_iter()
-            .map(|b| DisplayBody {
-                visible: !self.hidden.contains(&b.created_by),
-                name: b.name,
-                mesh: b.mesh,
-                created_by: b.created_by,
-            })
+            .chain(shown)
+            .map(|b| DisplayBody { visible: self.body_shown(b.created_by), name: b.name, mesh: b.mesh, created_by: b.created_by, part: b.part })
             .collect();
         self.regen_ms = job.started.elapsed().as_secs_f32() * 1000.0;
         // New meshes replace any joint preview's.
@@ -518,14 +596,23 @@ impl FissionApp {
         }
     }
 
+    /// Whether a body is shown: not hidden, and not taken into a shown scene.
+    pub fn body_shown(&self, created_by: usize) -> bool {
+        let pieces = self.doc.scene.as_ref().map_or(0, |s| s.piece_names().len());
+        let on_show = |i: usize| !self.hidden.contains(&(crate::worker::SCENE_BODY - i));
+        let in_scene = self.scene_takes.contains(&created_by) && (0..pieces).any(on_show);
+        !self.hidden.contains(&created_by) && !in_scene
+    }
+
     pub fn set_body_visible(&mut self, created_by: usize, visible: bool) {
         if visible {
             self.hidden.remove(&created_by);
         } else {
             self.hidden.insert(created_by);
         }
-        for body in self.bodies.iter_mut().filter(|b| b.created_by == created_by) {
-            body.visible = visible;
+        // Showing or hiding the scene hides or shows the bodies it takes in.
+        for i in 0..self.bodies.len() {
+            self.bodies[i].visible = self.body_shown(self.bodies[i].created_by);
         }
         self.viewport.bodies_changed(&self.bodies);
         self.refresh_canvases();
@@ -610,6 +697,8 @@ impl FissionApp {
                     | FeatureKind::DeleteFace { .. }
                     | FeatureKind::Thread { .. }
                     | FeatureKind::Combine { .. }
+                    | FeatureKind::Blend { .. }
+                    | FeatureKind::Field { .. }
                     | FeatureKind::Move { .. }
                     | FeatureKind::Joint { .. }
                     | FeatureKind::Mirror { .. }
@@ -657,7 +746,9 @@ impl FissionApp {
                     }
                 }
             }
-            FeatureKind::Combine { tools, .. } => h.bodies = tools.iter().filter_map(|&t| self.display_body(t)).collect(),
+            FeatureKind::Combine { tools, .. } | FeatureKind::Blend { tools, .. } => {
+                h.bodies = tools.iter().filter_map(|&t| self.display_body(t)).collect()
+            }
             FeatureKind::Split { body: Some(b), .. } => h.bodies = self.display_body(*b).into_iter().collect(),
             FeatureKind::Thread { face, .. } => {
                 if let Some(bi) = self.display_body(face.body) {
@@ -671,7 +762,8 @@ impl FissionApp {
             | FeatureKind::Joint { bodies, .. }
             | FeatureKind::Mirror { bodies, .. }
             | FeatureKind::Pattern { bodies, .. }
-            | FeatureKind::Scale { bodies, .. } => {
+            | FeatureKind::Scale { bodies, .. }
+            | FeatureKind::Field { bodies, .. } => {
                 h.bodies = bodies.iter().filter_map(|&b| self.display_body(b)).collect()
             }
             _ => {}
@@ -833,7 +925,7 @@ impl FissionApp {
                 }
                 true
             }
-            Some(FeatureKind::Combine { target, tools, .. }) => {
+            Some(FeatureKind::Combine { target, tools, .. } | FeatureKind::Blend { target, tools, .. }) => {
                 let Some(owner) = body_owner else { return false };
                 if owner != *target {
                     toggle(tools, owner);
@@ -849,7 +941,8 @@ impl FissionApp {
             Some(
                 FeatureKind::Mirror { bodies, .. }
                 | FeatureKind::Pattern { bodies, .. }
-                | FeatureKind::Scale { bodies, .. },
+                | FeatureKind::Scale { bodies, .. }
+                | FeatureKind::Field { bodies, .. },
             ) => {
                 let Some(owner) = body_owner else { return false };
                 toggle(bodies, owner);
@@ -996,6 +1089,28 @@ impl FissionApp {
         self.create(FeatureKind::Combine { target, tools: picked[1..].to_vec(), operation: Operation::Join, keep_tools: false });
     }
 
+    /// MODIFY ▸ Blend: like Combine, with the seam rounded. The first
+    /// selected body is the target; by default the last body joins the one
+    /// before it.
+    pub fn new_blend(&mut self) {
+        let mut picked = self.selected_bodies();
+        if picked.len() < 2 {
+            picked = self.model_bodies.iter().rev().take(2).map(|(_, o)| *o).rev().collect();
+        }
+        if picked.len() < 2 {
+            self.notify("Blend needs two bodies", true);
+            return;
+        }
+        let target = picked[0];
+        self.create(FeatureKind::Blend { target, tools: picked[1..].to_vec(), operation: Operation::Join, radius: 3.0, keep_tools: false });
+    }
+
+    /// MODIFY ▸ Convert to Field: the selected bodies (or the last).
+    pub fn new_field(&mut self) {
+        let bodies = self.selected_bodies();
+        self.create(FeatureKind::Field { bodies, cell: 0.0 });
+    }
+
     pub fn new_move(&mut self) {
         let bodies = self.selected_bodies();
         // Starts in place: the gizmo moves it.
@@ -1099,6 +1214,7 @@ impl FissionApp {
         }
         if index < self.doc.features.len() {
             self.finish_edit(true);
+            self.settle_knobs();
             self.editing = Some(Edit { index, before: self.doc.clone(), is_new: false });
             self.selected_feature = Some(index);
             self.edit_preview = false;
@@ -1572,6 +1688,8 @@ impl FissionApp {
 
     pub fn new_document(&mut self) {
         self.finish_edit(true);
+        self.settle_knobs();
+        self.knobs = Default::default();
         let before = std::mem::take(&mut self.doc);
         self.history.record(before);
         self.saved = self.doc.clone();
@@ -1618,6 +1736,7 @@ impl FissionApp {
                     }
                     self.finish_edit(false);
                     self.history = History::default();
+                    self.knobs = Default::default();
                     self.doc = doc;
                     self.saved = self.doc.clone();
                     self.path = None;
@@ -1653,6 +1772,7 @@ impl FissionApp {
             Ok(doc) => {
                 self.finish_edit(false);
                 self.history = History::default();
+                self.knobs = Default::default();
                 self.saved = doc.clone();
                 self.doc = doc;
                 self.path = Some(path.to_path_buf());
@@ -1668,6 +1788,7 @@ impl FissionApp {
 
     pub fn save(&mut self, save_as: bool) {
         self.finish_edit(true);
+        self.settle_knobs();
         let path = match (&self.path, save_as) {
             (Some(path), false) => Some(path.clone()),
             _ => rfd::FileDialog::new()
@@ -1776,9 +1897,9 @@ impl FissionApp {
             .save_file();
         if let Some(path) = file {
             let hidden: Vec<usize> = self.hidden.iter().copied().collect();
-            let exported = self.kernel().export(&self.doc, &hidden, &path);
+            let exported = self.kernel().export(&self.doc, &hidden, &path, false, &Default::default());
             match exported {
-                Ok(()) => self.notify(format!("Exported {}", path.display()), false),
+                Ok(summary) => self.notify(summary, false),
                 Err(e) => self.notify(format!("Export failed: {e}"), true),
             }
         }
@@ -1797,12 +1918,14 @@ impl FissionApp {
             self.sketch_undo(false);
         } else if pressed(cmd_shift(Key::Z)) || pressed(cmd(Key::Y)) {
             self.finish_edit(true);
+            self.settle_knobs();
             let before = self.doc.clone();
             if self.history.redo(&mut self.doc) {
                 self.changed_from(&before);
             }
         } else if pressed(cmd(Key::Z)) {
             self.finish_edit(true);
+            self.settle_knobs();
             let before = self.doc.clone();
             if self.history.undo(&mut self.doc) {
                 self.changed_from(&before);
@@ -1962,10 +2085,17 @@ impl eframe::App for FissionApp {
                 }
                 None => (fission_kernel::Plane::XY, 10.0),
             };
-            self.viewport.body_colors = self
+            self.viewport.looks = self
                 .bodies
                 .iter()
-                .map(|b| crate::viewport::appearance(self.doc.features.get(b.created_by).and_then(|f| f.color)))
+                .map(|b| {
+                    let (color, material) = match (&self.doc.scene, self.doc.features.get(b.created_by)) {
+                        (Some(s), None) => crate::worker::scene_piece(b.created_by).map(|i| s.look(i)).unwrap_or_default(),
+                        (_, Some(f)) => (f.color, f.material.clone()),
+                        _ => (None, None),
+                    };
+                    crate::render::look::plain_look(color, material.as_ref(), &b.mesh)
+                })
                 .collect();
             let events = self.viewport.show(ui, &rs, &self.bodies, &extra);
 
@@ -2017,6 +2147,7 @@ impl eframe::App for FissionApp {
             ui::dialog::show(self, &ctx, rect);
             ui::measure::show(self, &ctx, rect);
             ui::params::show(self, &ctx);
+            ui::knobs::show(self, &ctx, rect);
             ui::section::show(self, &ctx, rect);
             ui::appearance::show(self, &ctx);
             ui::hud::show(self, &ctx);
@@ -2059,35 +2190,39 @@ fn demo_point(arg: &str) -> Option<[f64; 2]> {
 }
 
 /// Export visible bodies by file extension. Shared by the GUI and the CLI.
-pub fn export(kernel: &Occt, bodies: &[(String, Solid)], path: &Path) -> Result<(), String> {
+pub fn export(kernel: &Geometry, bodies: &[(String, Solid)], path: &Path) -> Result<(), String> {
     if bodies.is_empty() {
         return Err("nothing to export".into());
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let meshes = || -> Result<Vec<(String, Mesh)>, String> {
-        bodies
-            .iter()
-            .map(|(name, solid)| kernel.tessellate(solid, EXPORT_TOLERANCE).map(|m| (name.clone(), m)).map_err(|e| e.to_string()))
-            .collect()
-    };
+    if ext == "step" || ext == "stp" {
+        let chosen: Vec<Solid> = bodies.iter().map(|(_, s)| s.clone()).collect();
+        return kernel.export_step(&chosen, path).map_err(|e| e.to_string());
+    }
+    let meshes = bodies
+        .iter()
+        .map(|(name, solid)| kernel.tessellate(solid, EXPORT_TOLERANCE).map(|m| (name.clone(), m)).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    write_meshes(&meshes, path)
+}
+
+/// Write meshes by file extension: STL (all in one), 3MF or OBJ (one object each).
+pub fn write_meshes(meshes: &[(String, Mesh)], path: &Path) -> Result<(), String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "3mf" => crate::export::write_3mf(path, &meshes()?),
-        "obj" => crate::export::write_obj(path, &meshes()?),
+        "3mf" => crate::export::write_3mf(path, meshes),
+        "obj" => crate::export::write_obj(path, meshes),
         "stl" => {
             let mut combined = Mesh::default();
-            for (_, solid) in bodies {
-                let mesh = kernel.tessellate(solid, EXPORT_TOLERANCE).map_err(|e| e.to_string())?;
+            for (_, mesh) in meshes {
                 let base = combined.positions.len() as u32;
-                combined.positions.extend(mesh.positions);
+                combined.positions.extend(&mesh.positions);
                 combined.indices.extend(mesh.indices.iter().map(|i| base + i));
             }
             let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
             combined.write_stl(std::io::BufWriter::new(file)).map_err(|e| e.to_string())
         }
-        "step" | "stp" => {
-            let chosen: Vec<Solid> = bodies.iter().map(|(_, s)| s.clone()).collect();
-            kernel.export_step(&chosen, path).map_err(|e| e.to_string())
-        }
+        "step" | "stp" => Err("a scene is a mesh: export it as .stl, .3mf or .obj".into()),
         other => Err(format!("unsupported export format '.{other}' (use .stl, .3mf, .obj or .step)")),
     }
 }

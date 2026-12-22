@@ -24,6 +24,8 @@ pub enum Icon {
     ConConcentric,
     Shell,
     Combine,
+    Blend,
+    Field,
     Move,
     Joint,
     Interference,
@@ -175,6 +177,24 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_filled(Rect::from_min_max(p(0.12, 0.35), p(0.62, 0.85)), 2.0, fill);
             painter.rect_stroke(Rect::from_min_max(p(0.12, 0.35), p(0.62, 0.85)), 2.0, s, egui::StrokeKind::Middle);
             painter.rect_stroke(Rect::from_min_max(p(0.38, 0.15), p(0.88, 0.65)), 2.0, Stroke::new(s.width, theme::accent()), egui::StrokeKind::Middle);
+        }
+        Icon::Blend => {
+            // A post on a plate, with the corner between them filled in round.
+            painter.line_segment([p(0.10, 0.80), p(0.90, 0.80)], s);
+            painter.line_segment([p(0.38, 0.14), p(0.38, 0.80)], s);
+            let arc: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = std::f32::consts::FRAC_PI_2 * i as f32 / 8.0;
+                    p(0.72 - 0.34 * a.cos(), 0.46 + 0.34 * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, Stroke::new(s.width, theme::accent())));
+        }
+        Icon::Field => {
+            // Level lines round a shape: a solid as its distance.
+            for (r, stroke) in [(0.16, Stroke::new(s.width, theme::accent())), (0.28, s), (0.40, Stroke::new(s.width * 0.6, color))] {
+                painter.circle_stroke(p(0.5, 0.5), rect.width() * r, stroke);
+            }
         }
         Icon::Move => {
             let c = p(0.5, 0.5);

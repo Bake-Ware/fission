@@ -753,3 +753,18 @@ fn pattern_copies_bodies_along_a_helix() {
     assert!(lo[2] > 0.5 && lo[0] < -10.0, "{lo:?}");
     let _ = pattern;
 }
+
+/// Crashed: GCC 16 miscompiles the classifier OCCT ships
+/// (vendor/occt/FISSION.md).
+#[test]
+fn a_point_near_an_edge_is_classified_without_crashing() {
+    let k = Occt;
+    let block = |at: [f64; 3], size: [f64; 3]| k.translate(&k.extrude(&Profile::rect(Plane::XY, [0.0, 0.0], [size[0], size[1]]), size[2]).unwrap(), at);
+    let path = std::env::temp_dir().join(format!("fission-classify-{}.step", std::process::id()));
+    // Two solids that touch, inside a third.
+    k.export_step(&[block([0.0, 0.0, 4.0], [20.0, 10.0, 1.0]), block([8.0, 3.0, 5.0], [4.0, 4.0, 2.0])], &path).unwrap();
+    let pair = k.import_step(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let cut = k.boolean(&block([-30.0, -30.0, 0.0], [60.0, 60.0, 10.0]), &pair, BooleanOp::Subtract).unwrap();
+    assert!((k.volume(&cut) - (36_000.0 - 232.0)).abs() < 1e-3, "{}", k.volume(&cut));
+}

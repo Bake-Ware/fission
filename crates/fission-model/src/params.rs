@@ -21,6 +21,10 @@ pub struct Parameter {
     pub quantity: Quantity,
     #[serde(default)]
     pub comment: String,
+    /// Set on a parameter meant to be turned: its label, range and step
+    /// (see [`crate::knobs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knob: Option<crate::Knob>,
 }
 
 fn length() -> Quantity {
@@ -190,6 +194,8 @@ impl FeatureKind {
             }
             FeatureKind::Split { offset, .. } => v.push(number("offset", "Plane offset", Length, offset)),
             FeatureKind::Scale { factor, .. } => v.push(number("factor", "Scale factor", Count, factor)),
+            FeatureKind::Blend { radius, .. } => v.push(number("radius", "Radius", Length, radius)),
+            FeatureKind::Field { cell, .. } => v.push(number("cell", "Mesh cell (0 = auto)", Length, cell)),
             FeatureKind::Move { translate, degrees, .. } => {
                 let [x, y, z] = translate;
                 v.extend([
@@ -228,6 +234,18 @@ impl FeatureKind {
                 v.push(("count", "Quantity", Count, Field::Count(count)));
                 v.push(number("distance", "Distance along path", Length, distance));
             }
+            FeatureKind::Part { at, turn, .. } => {
+                let ([x, y, z], [rx, ry, rz]) = (at, turn);
+                v.extend([
+                    number("x", "X", Length, x),
+                    number("y", "Y", Length, y),
+                    number("z", "Z", Length, z),
+                    number("turn_x", "Turn about X", Angle, rx),
+                    number("turn_y", "Turn about Y", Angle, ry),
+                    number("turn_z", "Turn about Z", Angle, rz),
+                ]);
+            }
+            FeatureKind::Pocket { clearance, .. } => v.push(number("clearance", "Clearance", Length, clearance)),
             FeatureKind::ImportStep { .. }
             | FeatureKind::Axis { .. }
             | FeatureKind::Unsupported { .. }

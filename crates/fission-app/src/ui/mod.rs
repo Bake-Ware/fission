@@ -6,6 +6,7 @@ pub mod construct;
 pub mod dialog;
 pub mod hud;
 pub mod icons;
+pub mod knobs;
 pub mod loft;
 pub mod measure;
 pub mod params;

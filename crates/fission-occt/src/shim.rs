@@ -165,5 +165,25 @@ pub mod ffi {
         /// Solids inside a shape (an assembly's parts), counted and fetched.
         fn solid_count(shape: &TopoDS_Shape) -> usize;
         fn solid_at(shape: &TopoDS_Shape, index: usize) -> Result<UniquePtr<TopoDS_Shape>>;
+
+        /// Read a STEP file, healed, in mm. `colors` gets sRGB per face (r, g,
+        /// b; -1 for a face without one), in explorer order; nothing if the
+        /// file has no colours.
+        fn read_step(path: &str, colors: &mut Vec<f32>) -> Result<UniquePtr<TopoDS_Shape>>;
+
+        /// Write a shape in OCCT's own binary format, and read it back.
+        fn save_shape(shape: &TopoDS_Shape, path: &str) -> Result<()>;
+        fn load_shape(path: &str) -> Result<UniquePtr<TopoDS_Shape>>;
+
+        /// The same shape somewhere else, by location alone: 3 rows of a
+        /// rotation and a shift. Instant however many faces it has.
+        fn place_shape(shape: &TopoDS_Shape, rows: &[f64; 12]) -> UniquePtr<TopoDS_Shape>;
+
+        /// Per face, in explorer order, which solid it is in; -1 for none.
+        fn face_solids(shape: &TopoDS_Shape) -> Vec<i32>;
+
+        /// The exact axis-aligned box: min x, y, z, max x, y, z (empty for an
+        /// empty shape).
+        fn bounds(shape: &TopoDS_Shape) -> Result<Vec<f64>>;
     }
 }

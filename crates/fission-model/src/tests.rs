@@ -1,4 +1,5 @@
 use super::*;
+use fission_kernel::Tree;
 use fission_kernel::{KernelError, Mesh, Result, Vec3};
 use std::path::Path;
 
@@ -80,6 +81,12 @@ impl Kernel for Fake {
     }
     fn compound(&self, solids: &[String]) -> String {
         format!("C({})", solids.join(","))
+    }
+    fn blend(&self, a: &String, b: &String, op: BooleanOp, radius: f64) -> Result<String> {
+        Ok(format!("blend{radius}/{op:?}({a},{b})"))
+    }
+    fn to_field(&self, s: &String, cell: f64) -> Result<String> {
+        Ok(format!("field{cell}({s})"))
     }
     fn volume(&self, _: &String) -> f64 {
         1.0
@@ -374,6 +381,53 @@ fn combine_cuts_and_consumes_tools() {
 }
 
 #[test]
+fn blend_rounds_the_seam_and_consumes_tools() {
+    let mut doc = two_boxes();
+    doc.push(FeatureKind::Blend { target: 0, tools: vec![1], operation: Operation::Join, radius: 3.0, keep_tools: false });
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies.len(), 1);
+    assert_eq!(regen.bodies[0].solid, "blend3/Union(extrude(1@0),extrude(1@5))");
+    // The radius is a value like any other: typed, or an expression.
+    assert_eq!(doc.features[2].kind.values_mut().iter().map(|v| v.0).collect::<Vec<_>>(), ["radius"]);
+
+    // Like Combine: it needs an operation, tools, and a tool that isn't the target.
+    let blend = |target, tools, operation, radius| FeatureKind::Blend { target, tools, operation, radius, keep_tools: true };
+    for bad in [blend(0, vec![1], Operation::NewBody, 1.0), blend(0, vec![], Operation::Join, 1.0), blend(0, vec![0], Operation::Join, 1.0), blend(0, vec![1], Operation::Cut, -1.0)] {
+        doc.features[2].kind = bad;
+        assert!(matches!(doc.regenerate(&Fake).status[2], FeatureStatus::Error(_)));
+    }
+    doc.features[2].kind = blend(0, vec![1], Operation::Cut, 0.5);
+    let kept = doc.regenerate(&Fake);
+    assert_eq!(kept.bodies.len(), 2, "keep_tools leaves the tool");
+    assert_eq!(kept.bodies[0].solid, "blend0.5/Subtract(extrude(1@0),extrude(1@5))");
+
+    // Deleting the tool's feature leaves the blend pointing at nothing.
+    doc.remove(1);
+    assert!(matches!(doc.regenerate(&Fake).status[1], FeatureStatus::Error(_)));
+}
+
+#[test]
+fn field_converts_the_last_body_or_the_listed_ones() {
+    let mut doc = two_boxes();
+    doc.push(FeatureKind::Field { bodies: vec![], cell: 0.0 });
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[0].solid, "extrude(1@0)");
+    assert_eq!(regen.bodies[1].solid, "field0(extrude(1@5))");
+    doc.features[2].kind = FeatureKind::Field { bodies: vec![0, 1], cell: 0.25 };
+    let regen = doc.regenerate(&Fake);
+    assert_eq!(regen.bodies[0].solid, "field0.25(extrude(1@0))");
+    assert_eq!(regen.bodies[1].solid, "field0.25(extrude(1@5))");
+    // Both read back from text with their defaults.
+    let text = "(name: \"t\", marker: 2, features: [
+        (name: \"Field1\", kind: Field()),
+        (name: \"Blend1\", kind: Blend(target: 0, tools: [1], operation: Join, radius: 2.0)),
+    ])";
+    let read = Document::from_ron(text).unwrap();
+    assert_eq!(read.features[0].kind, FeatureKind::Field { bodies: vec![], cell: 0.0 });
+    assert_eq!(read.features[1].kind, FeatureKind::Blend { target: 0, tools: vec![1], operation: Operation::Join, radius: 2.0, keep_tools: false });
+}
+
+#[test]
 fn shell_mirror_move_pattern() {
     let mut doc = two_boxes();
     doc.push(FeatureKind::Shell { thickness: 0.2, faces: vec![] });
@@ -468,7 +522,7 @@ fn construction_planes_follow_the_marker_and_suppression() {
 }
 
 fn param(name: &str, expression: &str) -> Parameter {
-    Parameter { name: name.into(), expression: expression.into(), quantity: crate::Quantity::Length, comment: String::new() }
+    Parameter { name: name.into(), expression: expression.into(), quantity: crate::Quantity::Length, comment: String::new(), knob: None }
 }
 
 #[test]
@@ -702,7 +756,7 @@ fn joint_turns_its_bodies_within_limits() {
 fn joint_value_set_through_its_parameter() {
     let mut doc = two_boxes();
     let j = hinge(&mut doc, 0.0);
-    doc.parameters.push(Parameter { name: "fold".into(), expression: "-30 deg".into(), quantity: Quantity::Angle, comment: String::new() });
+    doc.parameters.push(Parameter { name: "fold".into(), expression: "-30 deg".into(), quantity: Quantity::Angle, comment: String::new(), knob: None });
     doc.features[j].exprs.insert("value".into(), "fold".into());
     assert!(doc.apply_expressions().is_empty());
     assert_eq!(doc.joint("").unwrap().value, -30.0);
@@ -1256,4 +1310,225 @@ fn pattern_follows_a_path() {
     assert!(matches!(&doc.features[pattern].kind, FeatureKind::Pattern { bodies, pattern: PatternKind::Path { path: Some(PathRef { sketch: 0, .. }), .. }, .. } if bodies == &[ball]));
     assert_eq!(regen.bodies.len(), 1, "joined into the ball");
     assert!(regen.bodies[0].solid.contains("T[30.0, 0.0, 0.0]"), "{}", regen.bodies[0].solid);
+}
+
+/// A design with two bodies, one named by its feature and one by `body_name`.
+fn scene_doc(root: Node) -> Document {
+    let mut doc = Document::default();
+    doc.push(FeatureKind::Extrude {
+        sketch: Sketch::Rect { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], size: [10.0, 10.0] },
+        distance: 4.0,
+        symmetric: false,
+        operation: Operation::NewBody,
+    });
+    doc.push(FeatureKind::Extrude {
+        sketch: Sketch::Circle { plane: OriginPlane::XY, offset: 0.0, center: [0.0, 0.0], radius: 1.0 },
+        distance: 9.0,
+        symmetric: false,
+        operation: Operation::NewBody,
+    });
+    doc.features[0].name = "Plate".into();
+    doc.features[1].body_name = Some("Bore".into());
+    doc.scene = Some(Scene { root, ..Scene::default() });
+    doc
+}
+
+#[test]
+fn a_scene_names_bodies_and_carries_blends() {
+    let ball = |blend| Node::Field { shape: scene::Shape::Sphere { center: [Num::ZERO; 3], radius: 3.0.into() }, blend: Num::Value(blend) };
+    let root = Node::Cut {
+        from: Box::new(Node::Union { nodes: vec![Node::Body("Plate".into()), ball(2.0), ball(0.0)], blend: 0.5.into() }),
+        tools: vec![Node::Body("Bore".into())],
+        blend: Num::ZERO,
+    };
+    let doc = scene_doc(root.clone());
+    // The file format carries it.
+    let back = Document::from_ron(&doc.to_ron().unwrap()).unwrap();
+    assert_eq!(back.scene, doc.scene);
+    let regen = doc.regenerate(&Fake);
+    let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
+    let Tree::Combine { op: BooleanOp::Subtract, nodes } = &tree else { panic!("{tree:?}") };
+    assert!(matches!(&nodes[1], (Tree::Solid(s), r) if s == "extrude(9@0)" && *r == 0.0));
+    let Tree::Combine { op: BooleanOp::Union, nodes: joined } = &nodes[0].0 else { panic!() };
+    // The plate by its feature's name; each node meets the rest with the
+    // larger of the group's blend and its own.
+    assert!(matches!(&joined[0].0, Tree::Solid(s) if s == "extrude(4@0)"));
+    assert_eq!(joined.iter().map(|n| n.1).collect::<Vec<_>>(), [0.5, 2.0, 0.5]);
+    assert_eq!(doc.scene.as_ref().unwrap().bodies(), ["Plate", "Bore"]);
+}
+
+#[test]
+fn a_scene_explains_what_it_cannot_build() {
+    let doc = scene_doc(Node::Union { nodes: vec![Node::Body("Plate".into()), Node::Body("Lid".into())], blend: Num::ZERO });
+    let regen = doc.regenerate(&Fake);
+    let e = doc.scene_tree(&regen.bodies).unwrap().unwrap_err();
+    assert!(e.contains("\"Lid\"") && e.contains("Body1") && e.contains("Bore"), "{e}");
+    let doc = scene_doc(Node::Field { shape: scene::Shape::Sphere { center: [Num::ZERO; 3], radius: (-1.0).into() }, blend: Num::ZERO });
+    assert!(doc.scene_tree(&regen.bodies).unwrap().is_err());
+    let doc = scene_doc(Node::Intersect { nodes: vec![], blend: Num::ZERO });
+    assert!(doc.scene_tree(&regen.bodies).unwrap().unwrap_err().contains("Intersect: there is nothing in it"));
+    // No scene, no tree; old files load without one.
+    assert!(Document::default().scene_tree::<String>(&[]).is_none());
+}
+
+#[test]
+fn scene_values_follow_parameters() {
+    let sphere = |x: Num, r: Num| Node::Field { shape: scene::Shape::Sphere { center: [x, Num::ZERO, Num::ZERO], radius: r }, blend: "fillet / 2".into() };
+    let mut doc = scene_doc(Node::Shell {
+        node: Box::new(Node::Union { nodes: vec![sphere(Num::ZERO, "wrist / 2".into()), sphere("wrist + 1 in".into(), 4.0.into())], blend: Num::ZERO }),
+        thickness: "wall".into(),
+    });
+    doc.scene.as_mut().unwrap().cell = "wall / 4".into();
+    doc.parameters = vec![param("wrist", "60 mm"), param("wall", "2"), param("fillet", "wall * 3")];
+    // Through the file and back, then built.
+    let doc = Document::from_ron(&doc.to_ron().unwrap()).unwrap();
+    let build = |doc: &Document| doc.scene_tree::<String>(&[]).unwrap().unwrap();
+    let Tree::Shell { node, thickness } = build(&doc) else { panic!() };
+    assert_eq!((thickness, doc.scene_cell()), (2.0, Some(Ok(0.5))));
+    let Tree::Combine { nodes, .. } = *node else { panic!() };
+    use fission_kernel::Shape::Sphere;
+    assert!(matches!(nodes[0], (Tree::Shape(Sphere { radius: 30.0, .. }), 3.0)), "{nodes:?}");
+    assert!(matches!(nodes[1], (Tree::Shape(Sphere { center: [85.4, 0.0, 0.0], radius: 4.0 }), 3.0)), "{nodes:?}");
+    // It follows the parameter.
+    let mut wider = doc.clone();
+    wider.parameters[0].expression = "70".into();
+    let Tree::Shell { node, .. } = build(&wider) else { panic!() };
+    let Tree::Combine { nodes, .. } = *node else { panic!() };
+    assert!(matches!(nodes[0].0, Tree::Shape(Sphere { radius: 35.0, .. })), "{nodes:?}");
+}
+
+#[test]
+fn a_bad_scene_expression_names_its_node_and_value() {
+    let bad = |edit: fn(&mut Document)| {
+        let text = r#"(name: "T", features: [], marker: 0, parameters: [(name: "wrist", expression: "60")], scene: Some((
+            cell: 1,
+            root: Cut(from: Union(nodes: [
+                Field(shape: Sphere(center: (0, 0, 0), radius: "wrist / 2")),
+                Field(shape: Box(center: (0, "wrist", 0), size: (10, 10, 10.5)), blend: "wrist / 20"),
+            ]), tools: [Shell(node: Field(shape: Sphere(center: (0, 0, 0), radius: 5)), thickness: 1)]),
+        )))"#;
+        let mut doc = Document::from_ron(text).unwrap();
+        assert!(doc.scene_tree::<String>(&[]).unwrap().is_ok());
+        edit(&mut doc);
+        doc.scene_tree::<String>(&[]).unwrap().unwrap_err()
+    };
+    fn swap(doc: &mut Document, from: &str, to: &str) {
+        let text = doc.to_ron().unwrap();
+        assert!(text.contains(from), "{from} in {text}");
+        // The last one: a parameter's own name comes earlier.
+        let at = text.rfind(from).unwrap();
+        *doc = Document::from_ron(&format!("{}{to}{}", &text[..at], &text[at + from.len()..])).unwrap();
+    }
+    let e = bad(|d| swap(d, "\"wrist / 2\"", "\"wrst / 2\""));
+    assert_eq!(e, "scene: Cut > from: Union > node 1: Field Sphere: radius \"wrst / 2\": no parameter named 'wrst'");
+    let e = bad(|d| swap(d, ", \"wrist\"", ", \"wrist *\""));
+    assert!(e.starts_with("scene: Cut > from: Union > node 2: Field Box: center y \"wrist *\": "), "{e}");
+    let e = bad(|d| swap(d, "\"wrist / 20\"", "\"-wrist\""));
+    assert!(e.contains("node 2: Field Box: a blend radius can't be negative (-60)"), "{e}");
+    let e = bad(|d| swap(d, "thickness: 1.0", "thickness: \"wrist - 60\""));
+    assert!(e.starts_with("scene: Cut > tool 1: Shell: thickness must be more than zero"), "{e}");
+    // Parameters that go round in circles are only the scene's problem where it uses them.
+    let e = bad(|d| d.parameters[0].expression = "wrist + 1".into());
+    assert!(e.contains("radius \"wrist / 2\"") && e.contains("refer to each other"), "{e}");
+}
+
+#[test]
+fn a_scene_moves_patterns_grows_and_swells() {
+    let text = r#"(name: "T", marker: 3, parameters: [(name: "n", expression: "4", quantity: Count), (name: "gap", expression: "1.5")],
+        features: [
+            (name: "Board", kind: Extrude(sketch: Rect(plane: XY, offset: 0, center: (0, 0), size: (10, 10)), distance: 4, symmetric: false, operation: NewBody)),
+            (name: "Bore", kind: Extrude(sketch: Circle(plane: XY, offset: 0, center: (0, 0), radius: 1), distance: 9, symmetric: false, operation: NewBody)),
+            (name: "Outline", kind: Sketch(plane: XY, offset: 5, sketch: (points: [(0, 0), (4, 0), (4, 3)], curves: [Line(a: 0, b: 1), Line(a: 1, b: 2), Line(a: 2, b: 0)], constraints: []))),
+        ],
+        scene: Some((cell: 1, root: Cut(
+            from: Union(blend: 1, nodes: [
+                Pattern(copies: Circular(count: "n"), blend: 2, node: Field(blend: 3, shape: Tube(points: [(9, 0, 0), (9, 0, 5)], radius: 2, end_radius: 1))),
+                Pattern(copies: Mirror(normal: (1, 0, 0)), node: Field(shape: Ellipsoid(center: (5, 0, 0), radii: (3, 2, 1)))),
+                Move(by: (0, 0, "gap"), node: Field(shape: Extrude(profile: Sketch(name: "Outline"), distance: 2, symmetric: true))),
+                Swell(near: Face(body: "Board", normal: (0, 0, 1)), by: 1, reach: 5, node: Field(shape: Revolve(profile: Rect(center: (5, 0), size: (2, 2)), axis: (0, 1, 0)))),
+            ]),
+            tools: [Body("Bore"), Grow(node: Body("Board"), by: "gap", blend: 0.5)],
+        ))))"#;
+    let doc = Document::from_ron(text).unwrap();
+    let doc = Document::from_ron(&doc.to_ron().unwrap()).unwrap();
+    let regen = doc.regenerate(&Fake);
+    let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
+    let Tree::Combine { nodes, .. } = tree else { panic!() };
+    // The board is only measured, so it stays a body of its own.
+    let root = doc.scene.as_ref().unwrap();
+    assert_eq!(root.bodies(), ["Bore"]);
+    assert_eq!(root.all_bodies(), ["Board", "Bore"]);
+    let (Tree::Grow { node, by }, blend) = &nodes[2] else { panic!() };
+    assert!(matches!(&**node, Tree::Solid(s) if s == "extrude(4@0)") && *by == 1.5 && *blend == 0.5);
+    let Tree::Combine { nodes, .. } = &nodes[0].0 else { panic!() };
+    // The pattern meets the rest with its node's own blend, 3.
+    assert_eq!(nodes.iter().map(|n| n.1).collect::<Vec<_>>(), [3.0, 1.0, 1.0, 1.0]);
+    let Tree::Combine { nodes: copies, .. } = &nodes[0].0 else { panic!() };
+    assert_eq!(copies.iter().map(|n| n.1).collect::<Vec<_>>(), [2.0; 4]);
+    let Tree::Moved { by, .. } = &copies[1].0 else { panic!() };
+    assert!(fission_kernel::dist(by.apply([9.0, 0.0, 0.0]), [0.0, 9.0, 0.0]) < 1e-12);
+    let Tree::Combine { nodes: halves, .. } = &nodes[1].0 else { panic!() };
+    let Tree::Moved { by, .. } = &halves[1].0 else { panic!() };
+    assert_eq!(by.apply([5.0, 1.0, 0.0]), [-5.0, 1.0, 0.0]);
+    // Half the extrusion each side of the sketch's plane, then moved.
+    let Tree::Moved { node, by } = &nodes[2].0 else { panic!() };
+    let Tree::Shape(fission_kernel::Shape::Extrude { profile, .. }) = &**node else { panic!() };
+    assert_eq!((profile.plane().origin, by.shift), ([0.0, 0.0, 4.0], [0.0, 0.0, 1.5]));
+
+    let fails = |from: &str, to: &str| {
+        assert!(text.contains(from));
+        let doc = Document::from_ron(&text.replace(from, to)).unwrap();
+        doc.scene_tree(&doc.regenerate(&Fake).bodies).unwrap().unwrap_err()
+    };
+    assert!(fails("name: \"Outline\")", "name: \"Outlnie\")").contains("no sketch \"Outlnie\" (sketches: Outline)"));
+    assert!(fails("expression: \"4\"", "expression: \"4.5\"").contains("Pattern: count must be a whole number from 1 to 1000, not 4.5"));
+    assert!(fails("body: \"Board\"", "body: \"Bord\"").contains("Swell: near: it names a body \"Bord\""));
+    assert!(fails("normal: (1, 0, 0)", "normal: (0, 0, 0)").contains("Pattern: normal has no direction"));
+    assert!(fails("reach: 5", "reach: 0").contains("reach must be more than zero"));
+    assert!(fails("radius: 2, end_radius: 1", "radii: [2, 1, 1]").contains("goes through 2 points but has 3 radii"));
+}
+
+#[test]
+fn a_scene_can_define_nodes_and_print_several_pieces() {
+    let text = |define: &str, rest: &str| format!(r#"(name: "T", features: [], marker: 0, parameters: [(name: "split", expression: "4")], scene: Some((define: [{define}], {rest})))"#);
+    let box_ = r#"(name: "Skin", node: Field(shape: Box(center: (0, 0, 5), size: (20, 10, 10))))"#;
+    let half = |up: &str| format!(r#"Cut(from: Shell(node: Use("Skin"), thickness: 2), tools: [
+        Place(node: Exact(Extrude(profile: Rect(center: (0, 0), size: (99, 99)), distance: 99)), on: Box(of: Use("Skin"), side: (0, 0, "{up}")), at: (0, 0, "split * 1"), z: (0, 0, "{up} * -1"))])"#);
+    let doc = Document::from_ron(&text(box_, &format!(r#"pieces: [(name: "Base", node: {}), (name: "Lid", node: {}, up: Some((0, 0, -1)), color: Some((1, 0, 0)))]"#, half("-1"), half("1")))).unwrap();
+    let pieces = doc.scene_pieces::<String>(&[]).unwrap().unwrap();
+    assert_eq!(pieces.iter().map(|p| (p.name.as_str(), p.up)).collect::<Vec<_>>(), [("Base", None), ("Lid", Some([0.0, 0.0, -1.0]))]);
+    let Tree::Combine { nodes, .. } = &pieces[0].tree else { panic!() };
+    let Tree::Beside { side, frame, .. } = &nodes[1].0 else { panic!("{:?}", nodes[1].0) };
+    assert_eq!((side[2], frame.shift[2], frame.turn[2][2]), (-1.0, 4.0, 1.0));
+    // It survives saving, and one that isn't several pieces says so.
+    assert_eq!(Document::from_ron(&doc.to_ron().unwrap()).unwrap().scene, doc.scene);
+    assert!(doc.scene_tree::<String>(&[]).unwrap().unwrap_err().contains("2 pieces"));
+    let scene = doc.scene.as_ref().unwrap();
+    assert_eq!((scene.piece_names(), scene.look(1).0, scene.look(0).0), (vec!["Base", "Lid"], Some([1.0, 0.0, 0.0]), None));
+
+    let error = |define: &str, rest: &str| Document::from_ron(&text(define, rest)).unwrap().scene_pieces::<String>(&[]).unwrap().map(|_| ()).unwrap_err();
+    assert_eq!(error(box_, r#"root: Use("Skim")"#), "scene: Use \"Skim\" > the scene doesn't define \"Skim\" (it defines: Skin)");
+    assert!(error(r#"(name: "A", node: Grow(node: Use("B"), by: 1)), (name: "B", node: Use("A"))"#, r#"root: Use("A")"#).contains("\"A\" is made from itself"));
+    assert!(error(box_, r#"root: Use("Skin"), pieces: [(name: "A", node: Use("Skin"))]"#).contains("both a root and pieces"));
+    assert!(error(box_, r#"pieces: [(name: "A", node: Use("Skin")), (name: "A", node: Use("Skin"))]"#).contains("piece 2 needs a name of its own"));
+    assert!(error("", "root: Exact(Sphere(center: (0, 0, 0), radius: 1))").contains("Exact Sphere: only a Box"));
+    assert!(error("", "root: Exact(Box(center: (0, 0, 0), size: (3, 3, 3), round: 1))").contains("Exact Box: only a Box"));
+}
+
+#[test]
+fn columns_only_measure_what_they_go_round() {
+    let text = r#"(name: "T", features: [], marker: 0, scene: Some((
+        define: [(name: "Things", node: Union(nodes: [Body("Board"), Body("Cell")]))],
+        root: Cut(
+            from: Column(node: Use("Things"), from: Bottom(-2), to: TopOf(Body("Lamp"), 1), through: Some(At(9)), grow: 2, outline: Box, round: 3),
+            tools: [Body("Bore"), Place(node: Exact(Extrude(profile: Hexagon(center: (0, 0), across: 5), distance: 3)), on: Part("Board"), at: (1, 2, 3))],
+        ))))"#;
+    let doc = Document::from_ron(text).unwrap();
+    let scene = doc.scene.as_ref().unwrap();
+    assert_eq!(scene.bodies(), ["Bore"]);
+    assert_eq!(scene.all_bodies(), ["Board", "Cell", "Lamp", "Bore"]);
+    assert_eq!(Document::from_ron(&doc.to_ron().unwrap()).unwrap().scene, doc.scene);
+    let bodies: Vec<Body<String>> = ["Board", "Cell", "Lamp", "Bore"].iter().enumerate().map(|(i, n)| Body { solid: n.to_string(), created_by: i, name: n.to_string(), part: None }).collect();
+    let e = doc.scene_tree(&bodies).unwrap().unwrap_err();
+    assert_eq!(e, "scene: Cut > tool 2: Place: \"Board\" isn't a library part, so it has no coordinates of its own");
 }

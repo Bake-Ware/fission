@@ -46,6 +46,7 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context) {
                         expression: "10 mm".into(),
                         quantity: Quantity::Length,
                         comment: String::new(),
+                        knob: None,
                     });
                     commit = true;
                 }

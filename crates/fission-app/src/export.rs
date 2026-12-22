@@ -4,13 +4,15 @@
 use std::io::Write;
 use std::path::Path;
 
-use fission_kernel::Mesh;
+use fission_kernel::{Isometry, Mesh};
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// The 3MF model document: one mesh object per body, all placed in the build.
+/// Vertices at the same position are written once: 3MF meshes are closed by
+/// their indices, and meshers split vertices where normals crease.
 fn model_xml(bodies: &[(String, Mesh)]) -> String {
     let mut x = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -19,11 +21,12 @@ fn model_xml(bodies: &[(String, Mesh)]) -> String {
     );
     for (i, (name, mesh)) in bodies.iter().enumerate() {
         x += &format!("<object id=\"{}\" type=\"model\" name=\"{}\"><mesh><vertices>\n", i + 1, xml_escape(name));
-        for p in &mesh.positions {
+        let (positions, triangles) = fission_field::meshbool::welded(mesh);
+        for p in positions.iter().map(|p| p.map(|c| c as f32)) {
             x += &format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", p[0], p[1], p[2]);
         }
         x += "</vertices><triangles>\n";
-        for t in mesh.indices.chunks_exact(3) {
+        for t in &triangles {
             x += &format!("<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", t[0], t[1], t[2]);
         }
         x += "</triangles></mesh></object>\n";
@@ -94,6 +97,47 @@ pub fn write_obj(path: &Path, bodies: &[(String, Mesh)]) -> Result<(), String> {
     out().map_err(|e| e.to_string())
 }
 
+/// Set each piece on the bed the way up it is printed, in a row with a gap
+/// between them.
+pub fn lay_out(pieces: &mut [crate::worker::Printed]) {
+    const GAP: f64 = 5.0;
+    let mut x = 0.0;
+    for piece in pieces {
+        // The turn that takes `up` to straight up: a frame's inverse. One
+        // that is up already isn't turned at all.
+        let up = piece.up.unwrap_or([0.0, 0.0, 1.0]);
+        let turn = Isometry::frame([0.0; 3], up, None).unwrap_or(Isometry::NONE).inverse();
+        piece.mesh = std::mem::take(&mut piece.mesh).placed(&turn);
+        let Some((lo, hi)) = fission_kernel::mesh_bounds(&piece.mesh.positions) else { continue };
+        piece.mesh = std::mem::take(&mut piece.mesh).placed(&Isometry::shift([x - lo[0], -lo[1], -lo[2]]));
+        x += hi[0] - lo[0] + GAP;
+    }
+}
+
+/// Write pieces: 3MF and OBJ keep them apart in one file, an STL can't, so
+/// each gets its own (`case-base.stl`). The files written.
+pub fn write_pieces(pieces: &[(String, Mesh)], path: &Path) -> Result<Vec<String>, String> {
+    let stl = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    if !stl || pieces.len() < 2 {
+        crate::app::write_meshes(pieces, path)?;
+        return Ok(vec![path.display().to_string()]);
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("piece");
+    let mut out: Vec<String> = Vec::new();
+    for piece in pieces {
+        let name: String = piece.0.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        let mut file = path.with_file_name(format!("{stem}-{name}.stl"));
+        let mut n = 2;
+        while out.contains(&file.display().to_string()) {
+            file = path.with_file_name(format!("{stem}-{name}-{n}.stl"));
+            n += 1;
+        }
+        crate::app::write_meshes(std::slice::from_ref(piece), &file)?;
+        out.push(file.display().to_string());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +165,17 @@ mod tests {
         assert!(model.contains("name=\"A &amp; B\""));
         assert!(model.contains("<triangle v1=\"0\" v2=\"1\" v3=\"2\"/>"));
         assert!(zip.by_name("[Content_Types].xml").is_ok() && zip.by_name("_rels/.rels").is_ok());
+    }
+
+    #[test]
+    fn three_mf_shares_vertices_at_the_same_place() {
+        // Two triangles of a square, each with its own copy of the diagonal.
+        let mut square = triangle();
+        square.positions.extend([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]]);
+        square.indices.extend([3, 4, 5]);
+        let model = model_xml(&[("Square".into(), square)]);
+        assert_eq!(model.matches("<vertex ").count(), 4);
+        assert!(model.contains("<triangle v1=\"1\" v2=\"3\" v3=\"2\"/>"), "{model}");
     }
 
     #[test]
