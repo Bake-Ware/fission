@@ -50,6 +50,17 @@ Shapes, in world mm:
 | `Capsule` | `a`, `b`, `radius` (at `a`), `end_radius` (at `b`; 0 or left out: the same). A tapered rod with round ends. |
 | `Box` | `center`, `size`, `round` (edge and corner radius) |
 
+Every number can be an **expression** over the document's user parameters,
+in quotes: `radius: "wrist / 2 + clearance"`, `center: (0, "deck_y", 0)`,
+`cell: "wall / 5"`. The rules are the ones of every other value box: units
+(`1 in`), arithmetic, `sin cos tan sqrt min max round`..., and parameters
+that build on each other. A value that can't be worked out is reported with
+where it is:
+
+```
+scene: Cut > from: Union > node 1: Field Sphere: radius "wrst / 2": no parameter named 'wrst'
+```
+
 A group's seams are rounded by the larger of its own `blend` and each
 node's. `cell` is the mesh cell size for field parts in mm; 0 picks their
 longest side over 256.
@@ -92,7 +103,7 @@ bodies. STEP is refused for a scene: it is a mesh.
 - Fields that read B-rep geometry live: distance from a body's face, keep-out
   zones taken from a body instead of a shape.
 - Named knobs (an agent's "wrist width", "rib depth") shown as sliders and
-  handles; scene values don't take parameters or expressions yet.
+  handles.
 - A sculpting brush whose strokes land in the tree as field nodes.
 - Editing the scene in the UI: today it is edited in the design file.
 - Moving and patterning field nodes; more shapes (ellipsoids, sketch

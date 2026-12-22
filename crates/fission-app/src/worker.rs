@@ -138,7 +138,8 @@ struct Worker {
 fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ron::to_string(&doc.scene).unwrap_or_default().hash(&mut h);
+    // Its expressions' values too: the parameters behind them.
+    ron::to_string(&(&doc.scene, &doc.parameters)).unwrap_or_default().hash(&mut h);
     for s in solids {
         (std::rc::Rc::as_ptr(s) as usize).hash(&mut h);
     }
@@ -209,11 +210,11 @@ impl Worker {
         let mesh = match &self.scene {
             Some((k, _, mesh)) if *k == key => mesh.clone(),
             _ => {
-                let tree = match doc.scene_tree(bodies)? {
-                    Ok(tree) => tree,
-                    Err(e) => return Some(Err(e)),
+                let (tree, cell) = match (doc.scene_tree(bodies)?, doc.scene_cell()?) {
+                    (Ok(tree), Ok(cell)) => (tree, cell),
+                    (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
                 };
-                match self.kernel.mesh_scene(&tree, DISPLAY_TOLERANCE, scene.cell) {
+                match self.kernel.mesh_scene(&tree, DISPLAY_TOLERANCE, cell) {
                     Ok((mesh, _)) => {
                         self.scene = Some((key, solids, mesh.clone()));
                         mesh
@@ -266,7 +267,7 @@ impl Worker {
         let doc = parse(doc)?;
         let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
         if let Some(tree) = doc.scene_tree(&regen.bodies) {
-            let cell = doc.scene.as_ref().map_or(0.0, |s| s.cell);
+            let cell = doc.scene_cell().unwrap_or(Ok(0.0))?;
             let (mesh, report) = self.kernel.mesh_scene(&tree?, crate::app::EXPORT_TOLERANCE, cell).map_err(|e| format!("scene: {e}"))?;
             let summary = scene_summary(&mesh, &report);
             crate::app::write_meshes(&[(doc.name.clone(), mesh)], path)?;

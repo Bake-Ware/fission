@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{BooleanOp, Vec3};
 
 /// A field primitive, placed in world coordinates (mm).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Sphere { center: Vec3, radius: f64 },
     /// A rod from `a` to `b` with round ends, `radius` thick at `a` and
@@ -23,14 +23,12 @@ pub enum Shape {
         a: Vec3,
         b: Vec3,
         radius: f64,
-        #[serde(default)]
         end_radius: f64,
     },
     /// An axis-aligned box, its edges and corners rounded by `round`.
     Box {
         center: Vec3,
         size: Vec3,
-        #[serde(default)]
         round: f64,
     },
 }

@@ -1329,17 +1329,17 @@ fn scene_doc(root: Node) -> Document {
     });
     doc.features[0].name = "Plate".into();
     doc.features[1].body_name = Some("Bore".into());
-    doc.scene = Some(Scene { cell: 0.0, root });
+    doc.scene = Some(Scene { cell: Num::ZERO, root });
     doc
 }
 
 #[test]
 fn a_scene_names_bodies_and_carries_blends() {
-    let ball = |blend| Node::Field { shape: fission_kernel::Shape::Sphere { center: [0.0; 3], radius: 3.0 }, blend };
+    let ball = |blend| Node::Field { shape: scene::Shape::Sphere { center: [Num::ZERO; 3], radius: 3.0.into() }, blend: Num::Value(blend) };
     let root = Node::Cut {
-        from: Box::new(Node::Union { nodes: vec![Node::Body("Plate".into()), ball(2.0), ball(0.0)], blend: 0.5 }),
+        from: Box::new(Node::Union { nodes: vec![Node::Body("Plate".into()), ball(2.0), ball(0.0)], blend: 0.5.into() }),
         tools: vec![Node::Body("Bore".into())],
-        blend: 0.0,
+        blend: Num::ZERO,
     };
     let doc = scene_doc(root.clone());
     // The file format carries it.
@@ -1359,14 +1359,75 @@ fn a_scene_names_bodies_and_carries_blends() {
 
 #[test]
 fn a_scene_explains_what_it_cannot_build() {
-    let doc = scene_doc(Node::Union { nodes: vec![Node::Body("Plate".into()), Node::Body("Lid".into())], blend: 0.0 });
+    let doc = scene_doc(Node::Union { nodes: vec![Node::Body("Plate".into()), Node::Body("Lid".into())], blend: Num::ZERO });
     let regen = doc.regenerate(&Fake);
     let e = doc.scene_tree(&regen.bodies).unwrap().unwrap_err();
     assert!(e.contains("\"Lid\"") && e.contains("Body1") && e.contains("Bore"), "{e}");
-    let doc = scene_doc(Node::Field { shape: fission_kernel::Shape::Sphere { center: [0.0; 3], radius: -1.0 }, blend: 0.0 });
+    let doc = scene_doc(Node::Field { shape: scene::Shape::Sphere { center: [Num::ZERO; 3], radius: (-1.0).into() }, blend: Num::ZERO });
     assert!(doc.scene_tree(&regen.bodies).unwrap().is_err());
-    let doc = scene_doc(Node::Intersect { nodes: vec![], blend: 0.0 });
-    assert!(doc.scene_tree(&regen.bodies).unwrap().unwrap_err().contains("empty Intersect"));
+    let doc = scene_doc(Node::Intersect { nodes: vec![], blend: Num::ZERO });
+    assert!(doc.scene_tree(&regen.bodies).unwrap().unwrap_err().contains("Intersect: there is nothing in it"));
     // No scene, no tree; old files load without one.
     assert!(Document::default().scene_tree::<String>(&[]).is_none());
+}
+
+#[test]
+fn scene_values_follow_parameters() {
+    let sphere = |x: Num, r: Num| Node::Field { shape: scene::Shape::Sphere { center: [x, Num::ZERO, Num::ZERO], radius: r }, blend: "fillet / 2".into() };
+    let mut doc = scene_doc(Node::Shell {
+        node: Box::new(Node::Union { nodes: vec![sphere(Num::ZERO, "wrist / 2".into()), sphere("wrist + 1 in".into(), 4.0.into())], blend: Num::ZERO }),
+        thickness: "wall".into(),
+    });
+    doc.scene.as_mut().unwrap().cell = "wall / 4".into();
+    doc.parameters = vec![param("wrist", "60 mm"), param("wall", "2"), param("fillet", "wall * 3")];
+    // Through the file and back, then built.
+    let doc = Document::from_ron(&doc.to_ron().unwrap()).unwrap();
+    let build = |doc: &Document| doc.scene_tree::<String>(&[]).unwrap().unwrap();
+    let Tree::Shell { node, thickness } = build(&doc) else { panic!() };
+    assert_eq!((thickness, doc.scene_cell()), (2.0, Some(Ok(0.5))));
+    let Tree::Combine { nodes, .. } = *node else { panic!() };
+    use fission_kernel::Shape::Sphere;
+    assert!(matches!(nodes[0], (Tree::Shape(Sphere { radius: 30.0, .. }), 3.0)), "{nodes:?}");
+    assert!(matches!(nodes[1], (Tree::Shape(Sphere { center: [85.4, 0.0, 0.0], radius: 4.0 }), 3.0)), "{nodes:?}");
+    // It follows the parameter.
+    let mut wider = doc.clone();
+    wider.parameters[0].expression = "70".into();
+    let Tree::Shell { node, .. } = build(&wider) else { panic!() };
+    let Tree::Combine { nodes, .. } = *node else { panic!() };
+    assert!(matches!(nodes[0].0, Tree::Shape(Sphere { radius: 35.0, .. })), "{nodes:?}");
+}
+
+#[test]
+fn a_bad_scene_expression_names_its_node_and_value() {
+    let bad = |edit: fn(&mut Document)| {
+        let text = r#"(name: "T", features: [], marker: 0, parameters: [(name: "wrist", expression: "60")], scene: Some((
+            cell: 1,
+            root: Cut(from: Union(nodes: [
+                Field(shape: Sphere(center: (0, 0, 0), radius: "wrist / 2")),
+                Field(shape: Box(center: (0, "wrist", 0), size: (10, 10, 10.5)), blend: "wrist / 20"),
+            ]), tools: [Shell(node: Field(shape: Sphere(center: (0, 0, 0), radius: 5)), thickness: 1)]),
+        )))"#;
+        let mut doc = Document::from_ron(text).unwrap();
+        assert!(doc.scene_tree::<String>(&[]).unwrap().is_ok());
+        edit(&mut doc);
+        doc.scene_tree::<String>(&[]).unwrap().unwrap_err()
+    };
+    fn swap(doc: &mut Document, from: &str, to: &str) {
+        let text = doc.to_ron().unwrap();
+        assert!(text.contains(from), "{from} in {text}");
+        // The last one: a parameter's own name comes earlier.
+        let at = text.rfind(from).unwrap();
+        *doc = Document::from_ron(&format!("{}{to}{}", &text[..at], &text[at + from.len()..])).unwrap();
+    }
+    let e = bad(|d| swap(d, "\"wrist / 2\"", "\"wrst / 2\""));
+    assert_eq!(e, "scene: Cut > from: Union > node 1: Field Sphere: radius \"wrst / 2\": no parameter named 'wrst'");
+    let e = bad(|d| swap(d, ", \"wrist\"", ", \"wrist *\""));
+    assert!(e.starts_with("scene: Cut > from: Union > node 2: Field Box: center y \"wrist *\": "), "{e}");
+    let e = bad(|d| swap(d, "\"wrist / 20\"", "\"-wrist\""));
+    assert!(e.contains("node 2: Field Box: a blend radius can't be negative (-60)"), "{e}");
+    let e = bad(|d| swap(d, "thickness: 1.0", "thickness: \"wrist - 60\""));
+    assert!(e.starts_with("scene: Cut > tool 1: Shell: thickness must be more than zero"), "{e}");
+    // Parameters that go round in circles are only the scene's problem where it uses them.
+    let e = bad(|d| d.parameters[0].expression = "wrist + 1".into());
+    assert!(e.contains("radius \"wrist / 2\"") && e.contains("refer to each other"), "{e}");
 }
