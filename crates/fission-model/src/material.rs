@@ -178,4 +178,13 @@ mod tests {
             assert!(doc.same_except_appearance(&Document::sample()));
         }
     }
+
+    #[test]
+    fn the_example_shows_every_material_and_opens() {
+        let doc = Document::from_ron(include_str!("../../../docs/examples/pocket-sensor.fission")).unwrap();
+        let used: std::collections::BTreeSet<&str> = doc.features.iter().filter_map(|f| f.material.as_ref()).map(Material::name).collect();
+        assert_eq!(used.into_iter().collect::<Vec<_>>(), ["brushed", "circuit", "clear", "image", "metal", "printed", "rubber"]);
+        let hinge = doc.joint("Hinge").unwrap();
+        assert_eq!((hinge.bodies.len(), hinge.min, hinge.max), (4, 0.0, 120.0));
+    }
 }
