@@ -192,6 +192,11 @@ fn tree(app: &mut FissionApp, ui: &mut egui::Ui) {
                             let response = ui
                                 .selectable_label(selected, &app.bodies[i].name)
                                 .on_hover_text(format!("{faces} faces, {} triangles", app.bodies[i].mesh.triangle_count()));
+                            if let Some(trust) = app.bodies[i].part {
+                                let color = if trust.verified() { theme::muted() } else { theme::warning() };
+                                ui.label(RichText::new(trust.label()).small().color(color))
+                                    .on_hover_text("A library part: for reference, and left out of exports");
+                            }
                             let created_by = app.bodies[i].created_by;
                             response.context_menu(|ui| {
                                 if ui.button("Appearance…").clicked() {

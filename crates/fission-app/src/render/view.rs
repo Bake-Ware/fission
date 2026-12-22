@@ -1,14 +1,8 @@
-//! `fission-app render`: one still image of a design, headless, through
-//! the same renderer the viewport uses (no window).
+//! Where the camera is, and what it frames.
 
-use std::path::PathBuf;
-
-use eframe::wgpu;
-use fission_model::Document;
 use glam::Vec3;
 
-use crate::viewport::{Camera, Frame, StandardView, ViewportRenderer};
-use crate::worker;
+use crate::viewport::{Camera, StandardView};
 
 /// Where the camera looks from and what it frames.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,79 +59,6 @@ impl View {
         camera.distance /= self.zoom.max(1e-3);
         camera
     }
-}
-
-pub struct Options {
-    pub view: View,
-    pub size: [u32; 2],
-    pub dark: bool,
-    pub grid: bool,
-    pub out: PathBuf,
-}
-
-/// A GPU device with no window.
-pub fn gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .map_err(|e| format!("no GPU adapter for headless rendering: {e}"))?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("can't open the GPU: {e}"))
-}
-
-/// Each body's appearance, in display order.
-pub fn body_colors(doc: &Document, bodies: &[worker::MeshBody]) -> Vec<[f32; 4]> {
-    bodies.iter().map(|b| crate::viewport::appearance(doc.features.get(b.created_by).and_then(|f| f.color))).collect()
-}
-
-/// Render the design as built; the summary line, and whether any feature failed.
-pub fn run(doc: &Document, kernel: &mut worker::Kernel, opts: &Options) -> Result<(String, bool), String> {
-    let mut regen = kernel.regenerate(doc, None)?;
-    let failed = crate::report_problems(doc, &regen.status);
-    for e in &regen.errors {
-        eprintln!("fission: {e}");
-    }
-    // A scene shows as itself, beside the bodies it doesn't take in.
-    if let Some(scene) = regen.scene.take() {
-        regen.bodies = crate::worker::scene_display(doc, regen.bodies, scene);
-    }
-    if regen.bodies.is_empty() && opts.view.frame.is_none() {
-        return Err("the design has no bodies to render".into());
-    }
-    let points: Vec<Vec3> = regen.bodies.iter().flat_map(|b| box_corners(&b.mesh.positions)).map(Vec3::from).collect();
-    let camera = opts.view.camera(&points, opts.size[0] as f32 / opts.size[1] as f32);
-
-    crate::ui::theme::use_dark(opts.dark);
-    let (device, queue) = gpu()?;
-    let limit = device.limits().max_texture_dimension_2d;
-    if opts.size.iter().any(|&s| s > limit) {
-        return Err(format!("--size: this GPU renders at most {limit} pixels a side"));
-    }
-    let mut renderer = ViewportRenderer::new(&device);
-    if !opts.grid {
-        renderer.hide_grid();
-    }
-    renderer.set_meshes(&device, &queue, regen.bodies.iter().enumerate().map(|(k, b)| (k, &b.mesh)));
-    let frame = Frame {
-        view_proj: camera.view_proj(glam::Vec2::new(opts.size[0] as f32, opts.size[1] as f32)),
-        eye: camera.eye(),
-        hovered: 0,
-        selected: Vec::new(),
-        selected_bodies: Vec::new(),
-        clip: None,
-        colors: body_colors(doc, &regen.bodies),
-    };
-    let rgba = renderer.render_pixels(&device, &queue, opts.size, &frame);
-    if rgba.is_empty() {
-        return Err("the GPU returned no image".into());
-    }
-    if let Some(dir) = opts.out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(&opts.out, crate::png::encode_rgba(opts.size[0], opts.size[1], &rgba)).map_err(|e| format!("{}: {e}", opts.out.display()))?;
-    let summary = format!("rendered {} bodies to {} ({}x{})", regen.bodies.len(), opts.out.display(), opts.size[0], opts.size[1]);
-    Ok((summary, failed))
 }
 
 /// The 8 corners of a box.

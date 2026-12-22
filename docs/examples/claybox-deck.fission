@@ -1,0 +1,128 @@
+// A wrist-worn board carrier that hugs its arm and its board: turn the knobs
+// and all of it follows. No heat-set inserts: four M2.5 nuts drop into hex
+// shafts from the arm side, and the screws pull them up against 4 mm of plastic.
+//
+//   fission-app knobs docs/examples/claybox-deck.fission
+//   fission-app export docs/examples/claybox-deck.fission out/deck.3mf --set wrist=70
+//
+// The board and its plug are timeline bodies that are only measured: they
+// stay on show beside the print, and moving them moves the pocket.
+(
+    name: "Claybox deck",
+    parameters: [
+        (name: "wrist", expression: "62 mm", knob: Some((label: "Wrist width", min: 52, max: 78, step: 1, group: "Fit"))),
+        (name: "wall", expression: "2.4 mm", knob: Some((label: "Shell thickness", min: 1.6, max: 4, step: 0.2, group: "Fit"))),
+        (name: "deck", expression: "8 mm", knob: Some((label: "Deck height", min: 5, max: 16, step: 0.5, group: "Deck"))),
+        (name: "clearance", expression: "0.6 mm", knob: Some((label: "Room round the board", min: 0.5, max: 1.5, step: 0.1, group: "Deck"))),
+        (name: "rib", expression: "2.4 mm", knob: Some((label: "Rib thickness", min: 1.6, max: 3.6, step: 0.2, group: "Ribs"))),
+        // The arm's radius at the elbow end, and the skin's half way along.
+        (name: "elbow", expression: "wrist / 2 + 6"),
+        (name: "skin", expression: "wrist / 2 + 3 + wall"),
+        // The board's underside, and the board's half size with its rim.
+        (name: "board_z", expression: "skin + deck"),
+        (name: "nut_seat", expression: "board_z - 4"),
+        // Where the ribs lie on the skin, a little sunk in.
+        (name: "on", expression: "skin + rib * 0.3"),
+    ],
+    features: [
+        (
+            name: "Board",
+            exprs: {"profile_offset": "board_z"},
+            kind: Extrude(sketch: Rect(plane: XY, offset: 44.4, center: (0, 55), size: (30, 50)), distance: 1.6, symmetric: false, operation: NewBody),
+        ),
+        (
+            name: "Underside parts",
+            exprs: {"profile_offset": "board_z"},
+            kind: Extrude(sketch: Rect(plane: XY, offset: 44.4, center: (0, 55), size: (14, 36)), distance: -2, symmetric: false, operation: NewBody),
+        ),
+        (
+            name: "Plug",
+            exprs: {"profile_offset": "board_z + 1.6"},
+            kind: Extrude(sketch: Rect(plane: XY, offset: 46, center: (0, 85), size: (10, 24)), distance: 4, symmetric: false, operation: NewBody),
+        ),
+        (
+            name: "Nut shaft outline",
+            // An M2.5 nut is 5.0 across flats; 5.3 lets it drop in.
+            kind: Sketch(plane: XY, offset: 0, sketch: (
+                points: [(15.06, 76), (13.53, 78.65), (10.47, 78.65), (8.94, 76), (10.47, 73.35), (13.53, 73.35)],
+                curves: [Line(a: 0, b: 1), Line(a: 1, b: 2), Line(a: 2, b: 3), Line(a: 3, b: 4), Line(a: 4, b: 5), Line(a: 5, b: 0)],
+                constraints: [],
+            )),
+        ),
+        (
+            name: "Nut shaft",
+            exprs: {"distance": "nut_seat"},
+            kind: Extrude(sketch: Profiles(sketch: 3, points: [(12, 76)]), distance: 40.4, symmetric: false, operation: NewBody),
+        ),
+        (
+            name: "Screw",
+            exprs: {"profile_offset": "nut_seat - 1"},
+            kind: Extrude(sketch: Circle(plane: XY, offset: 39.4, center: (12, 76), radius: 1.4), distance: 30, symmetric: false, operation: NewBody),
+        ),
+        (
+            name: "Slot A",
+            kind: Extrude(sketch: Rect(plane: YZ, offset: -60, center: (18, 2), size: (20, 4)), distance: 120, symmetric: false, operation: NewBody),
+        ),
+        (
+            name: "Slot B",
+            kind: Extrude(sketch: Rect(plane: YZ, offset: -60, center: (92, 2), size: (20, 4)), distance: 120, symmetric: false, operation: NewBody),
+        ),
+    ],
+    marker: 8,
+    scene: Some((
+        cell: 0.5,
+        root: Cut(
+            from: Union(blend: 0.4, nodes: [
+                // The pocket: a clearance round the board, its parts and its
+                // plug, and straight up out of the top.
+                Cut(
+                    from: Intersect(nodes: [
+                        Union(blend: 9, nodes: [
+                            // The skin, a wall thicker than the arm, and
+                            // thicker again round the strap slots.
+                            Swell(near: Node(Union(nodes: [Body("Slot A"), Body("Slot B")])), by: 1.2, reach: 9, node:
+                                Grow(by: "wall", node: Field(shape: Capsule(a: (0, -5, 0), b: (0, 115, 0), radius: "elbow", end_radius: "wrist / 2")))),
+                            // A mound that carries the tray on up from it.
+                            Field(shape: Ellipsoid(center: (0, 55, "wrist / 2"), radii: (27, 46, "wall + deck + 1"))),
+                            // The tray: the board, grown.
+                            Grow(node: Body("Board"), by: "clearance + 2.6"),
+                            // Ribs the length of the arm, like tendons, that
+                            // the mound rises between.
+                            Pattern(copies: Mirror(normal: (1, 0, 0)), node:
+                                Union(blend: 3, nodes: [
+                                    Field(blend: 4, shape: Tube(radii: ["rib * 0.7", "rib", "rib * 1.2", "rib", "rib * 0.7"], points: [
+                                        ("(on + 3) * sin(16)", -3, "(on + 3) * cos(16)"), ("(on + 1.5) * sin(24)", 25, "(on + 1.5) * cos(24)"),
+                                        ("on * sin(42)", 55, "on * cos(42)"),
+                                        ("(on - 1.5) * sin(24)", 85, "(on - 1.5) * cos(24)"), ("(on - 3) * sin(16)", 113, "(on - 3) * cos(16)")])),
+                                    Field(blend: 4, shape: Tube(radii: ["rib * 0.6", "rib * 0.9", "rib", "rib * 0.9", "rib * 0.6"], points: [
+                                        ("(on + 3) * sin(44)", -3, "(on + 3) * cos(44)"), ("(on + 1.5) * sin(50)", 25, "(on + 1.5) * cos(50)"),
+                                        ("on * sin(62)", 55, "on * cos(62)"),
+                                        ("(on - 1.5) * sin(50)", 85, "(on - 1.5) * cos(50)"), ("(on - 3) * sin(44)", 113, "(on - 3) * cos(44)")])),
+                                ])),
+                        ]),
+                        // Trimmed open below and at both ends.
+                        Field(shape: Box(center: (0, 55, 46), size: (200, 100, 108))),
+                    ]),
+                    tools: [
+                        Grow(by: "clearance", node: Union(nodes: [Body("Board"), Body("Underside parts"), Body("Plug")])),
+                        Field(shape: Extrude(profile: Rect(offset: "board_z", center: (0, 55), size: ("30 + 2 * clearance", "50 + 2 * clearance")), distance: 40)),
+                    ],
+                ),
+                // Four feet the board rests on, their fillets small enough
+                // to stay out of the gap to the pocket wall.
+                Pattern(copies: Mirror(normal: (1, 0, 0)), node:
+                    Pattern(copies: Mirror(origin: (0, 55, 0), normal: (0, 1, 0)), node:
+                        Field(shape: Extrude(profile: Circle(offset: "board_z - 3", center: (12, 76), radius: 2.6), distance: 3)))),
+            ]),
+            tools: [
+                // The arm itself, then the exact cuts.
+                Field(shape: Capsule(a: (0, -5, 0), b: (0, 115, 0), radius: "elbow", end_radius: "wrist / 2")),
+                Pattern(copies: Mirror(normal: (1, 0, 0)), node:
+                    Pattern(copies: Mirror(origin: (0, 55, 0), normal: (0, 1, 0)), node:
+                        Union(nodes: [Body("Nut shaft"), Body("Screw")]))),
+                Body("Slot A"),
+                Body("Slot B"),
+            ],
+        ),
+    )),
+)

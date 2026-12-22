@@ -8,12 +8,14 @@
 //! operations are the field's, and B-rep bodies that meet it are converted
 //! the same way.
 
+use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
-use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
+use fission_kernel::{BooleanOp, EdgeHint, EdgeSelection, FaceHint, Isometry, Kernel, KernelError, Mesh, Meshing, Plane, Profile, Result, SceneReport, Seg3, SweepFrame, Tree, Vec3};
 
 use crate::fields::{Fields, FieldSolid};
+use crate::meshbool::MeshSolid;
 use crate::Field;
 
 /// A wrapped kernel `K` with field bodies added.
@@ -25,12 +27,24 @@ pub struct Body<S> {
     /// The body as a field: all a field body is, and a B-rep body's recipe
     /// while it has one.
     field: Option<FieldSolid>,
+    /// The B-rep solid's own mesh for scenes, by tolerance, made once.
+    exact: RefCell<Vec<(f64, MeshSolid)>>,
+    /// Its mesh to [`SAMPLED_TOLERANCE`], and as a field measured from that,
+    /// made once if a scene or a blend asks.
+    mesh: OnceCell<Rc<Mesh>>,
+    measured: OnceCell<Field>,
+    /// Its outlines on the planes through the origin along these two axes.
+    pub(crate) outlines: RefCell<Vec<([Vec3; 2], crate::outline::Loops)>>,
 }
 
 /// A B-rep solid of the wrapped kernel, or a field body.
 pub type Solid<S> = Rc<Body<S>>;
 
 impl<S> Body<S> {
+    fn new(brep: Option<S>, field: Option<FieldSolid>) -> Rc<Body<S>> {
+        Rc::new(Body { brep, field, exact: Default::default(), mesh: OnceCell::new(), measured: OnceCell::new(), outlines: Default::default() })
+    }
+
     /// Whether this is a field body (no B-rep faces or edges).
     pub fn is_field(&self) -> bool {
         self.brep.is_none()
@@ -44,25 +58,48 @@ impl<S> Body<S> {
 }
 
 fn brep<S>(solid: S, recipe: Option<Field>) -> Solid<S> {
-    Rc::new(Body { brep: Some(solid), field: recipe.map(|f| FieldSolid::new(f, 0.0)) })
+    Body::new(Some(solid), recipe.map(|f| FieldSolid::new(f, 0.0)))
 }
 
 fn field<S>(solid: FieldSolid) -> Solid<S> {
-    Rc::new(Body { brep: None, field: Some(solid) })
+    Body::new(None, Some(solid))
 }
 
-/// Chord error of the mesh a B-rep body with no recipe is measured from.
-const SAMPLED_TOLERANCE: f64 = 0.02;
+/// Chord error of the mesh a B-rep body with no recipe is measured from: how
+/// far off a clearance grown from an imported part can be.
+pub const SAMPLED_TOLERANCE: f64 = 0.02;
 
 impl<K: Kernel> Hybrid<K> {
     /// `solid` as a field: its recipe, else its mesh's distance.
-    fn as_field(&self, solid: &Solid<K::Solid>, op: &'static str) -> Result<FieldSolid> {
+    pub(crate) fn as_field(&self, solid: &Solid<K::Solid>, op: &'static str) -> Result<FieldSolid> {
         if let Some(field) = &solid.field {
             return Ok(field.clone());
         }
-        let brep = solid.brep.as_ref().expect("a body is B-rep or field");
-        let mesh = self.0.tessellate(brep, SAMPLED_TOLERANCE)?;
-        Ok(FieldSolid::new(Field::sampled(&mesh).map_err(|reason| KernelError::Operation { op, reason })?, 0.0))
+        if solid.measured.get().is_none() {
+            let field = Field::sampled(&*self.fine_mesh(solid)?, SAMPLED_TOLERANCE).map_err(|reason| KernelError::Operation { op, reason })?;
+            let _ = solid.measured.set(field);
+        }
+        Ok(FieldSolid::new(solid.measured.get().unwrap().clone(), 0.0))
+    }
+
+    /// A body's mesh, fine enough to measure from.
+    pub(crate) fn fine_mesh(&self, solid: &Solid<K::Solid>) -> Result<Rc<Mesh>> {
+        if solid.mesh.get().is_none() {
+            let _ = solid.mesh.set(Rc::new(self.tessellate(solid, SAMPLED_TOLERANCE)?));
+        }
+        Ok(solid.mesh.get().unwrap().clone())
+    }
+
+    /// A body's B-rep solid as a closed mesh to `tolerance`, for scenes.
+    /// None for a field body.
+    pub(crate) fn exact_mesh(&self, solid: &Solid<K::Solid>, tolerance: f64) -> Result<Option<MeshSolid>> {
+        let Some(brep) = &solid.brep else { return Ok(None) };
+        if let Some((_, mesh)) = solid.exact.borrow().iter().find(|(t, _)| *t == tolerance) {
+            return Ok(Some(mesh.clone()));
+        }
+        let mesh = MeshSolid::new(&self.0.tessellate(brep, tolerance)?).map_err(|reason| KernelError::Operation { op: "scene", reason })?;
+        solid.exact.borrow_mut().push((tolerance, mesh.clone()));
+        Ok(Some(mesh))
     }
 
     /// A B-rep-only operation: refused on a field body, and the result has no recipe.
@@ -73,9 +110,18 @@ impl<K: Kernel> Hybrid<K> {
         }
     }
 
+    /// A move that keeps the solid's shape: its mesh goes along, if it has
+    /// one, since making another can take seconds.
+    fn carried(&self, from: &Solid<K::Solid>, to: Solid<K::Solid>, by: Option<Isometry>) -> Solid<K::Solid> {
+        if let (Some(mesh), Some(by)) = (from.mesh.get(), by) {
+            let _ = to.mesh.set(Rc::new((**mesh).clone().placed(&by)));
+        }
+        to
+    }
+
     /// A move: applied to the solid and to its recipe alike.
     fn moved(&self, solid: &Solid<K::Solid>, brep_move: impl FnOnce(&K::Solid) -> K::Solid, field_move: impl FnOnce(&FieldSolid) -> FieldSolid) -> Solid<K::Solid> {
-        Rc::new(Body { brep: solid.brep.as_ref().map(brep_move), field: solid.field.as_ref().map(field_move) })
+        Body::new(solid.brep.as_ref().map(brep_move), solid.field.as_ref().map(field_move))
     }
 }
 
@@ -119,8 +165,22 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         Ok(field(Fields.to_field(&self.as_field(solid, "field")?, cell)?))
     }
 
-    fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
-        crate::scene::mesh_scene(self, tree, tolerance, cell)
+    fn mesh_scene_with(&self, tree: &Tree<Self::Solid>, how: Meshing) -> Result<(Mesh, SceneReport)> {
+        crate::scene::mesh_scene(self, tree, how)
+    }
+
+    fn scene_reach(&self, tree: &Tree<Self::Solid>, dir: Vec3) -> Result<(f64, f64)> {
+        self.reach(tree, dir)
+    }
+
+    fn scene_distance(&self, tree: &Tree<Self::Solid>, points: &[Vec3]) -> Result<Vec<f64>> {
+        let field = self.node_field(tree)?;
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let share = points.len().div_ceil(threads).max(1);
+        Ok(std::thread::scope(|s| {
+            let work: Vec<_> = points.chunks(share).map(|part| s.spawn(|| part.iter().map(|p| field.eval(*p)).collect::<Vec<_>>())).collect();
+            work.into_iter().flat_map(|w| w.join().expect("measuring a distance doesn't fail")).collect()
+        }))
     }
 
     fn fillet(&self, solid: &Self::Solid, edges: EdgeSelection, radius: f64) -> Result<Self::Solid> {
@@ -176,7 +236,7 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn translate(&self, solid: &Self::Solid, by: Vec3) -> Self::Solid {
-        self.moved(solid, |b| self.0.translate(b, by), |f| Fields.translate(f, by))
+        self.carried(solid, self.moved(solid, |b| self.0.translate(b, by), |f| Fields.translate(f, by)), Some(Isometry::shift(by)))
     }
 
     fn scale(&self, solid: &Self::Solid, center: Vec3, factor: f64) -> Self::Solid {
@@ -184,7 +244,7 @@ impl<K: Kernel> Kernel for Hybrid<K> {
     }
 
     fn rotate(&self, solid: &Self::Solid, origin: Vec3, axis: Vec3, degrees: f64) -> Self::Solid {
-        self.moved(solid, |b| self.0.rotate(b, origin, axis, degrees), |f| Fields.rotate(f, origin, axis, degrees))
+        self.carried(solid, self.moved(solid, |b| self.0.rotate(b, origin, axis, degrees), |f| Fields.rotate(f, origin, axis, degrees)), Isometry::rotation(origin, axis, degrees))
     }
 
     fn mirror(&self, solid: &Self::Solid, origin: Vec3, normal: Vec3) -> Self::Solid {
@@ -196,7 +256,13 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         match breps {
             Some(breps) => {
                 let recipes: Option<Vec<FieldSolid>> = solids.iter().map(|s| s.field.clone()).collect();
-                Rc::new(Body { brep: Some(self.0.compound(&breps)), field: recipes.map(|r| Fields.compound(&r)) })
+                let whole = Body::new(Some(self.0.compound(&breps)), recipes.map(|r| Fields.compound(&r)));
+                if let Some(meshes) = solids.iter().map(|s| s.mesh.get()).collect::<Option<Vec<_>>>() {
+                    let mut all = Mesh::default();
+                    meshes.into_iter().for_each(|m| all.append((**m).clone()));
+                    let _ = whole.mesh.set(Rc::new(all));
+                }
+                whole
             }
             // With a field body among them, they group as fields. One that
             // can't be measured is left out; grouping can't report it.
@@ -244,6 +310,53 @@ impl<K: Kernel> Kernel for Hybrid<K> {
         Ok(brep(self.0.import_step(path)?, None))
     }
 
+    fn import_colored(&self, path: &Path) -> Result<(Self::Solid, Vec<Option<[f32; 3]>>)> {
+        let (solid, colors) = self.0.import_colored(path)?;
+        Ok((brep(solid, None), colors))
+    }
+
+    fn save_solid(&self, solid: &Self::Solid, path: &Path) -> Result<()> {
+        match &solid.brep {
+            Some(b) => self.0.save_solid(b, path),
+            None => Err(KernelError::Operation { op: "save", reason: "a field body isn't kept as a B-rep".into() }),
+        }
+    }
+
+    fn load_solid(&self, path: &Path) -> Result<Self::Solid> {
+        Ok(brep(self.0.load_solid(path)?, None))
+    }
+
+    fn keep_mesh(&self, solid: &Self::Solid, mesh: &Mesh) {
+        let _ = solid.mesh.set(Rc::new(mesh.clone()));
+    }
+
+    fn place(&self, solid: &Self::Solid, turn: [[f64; 3]; 3], by: Vec3) -> Self::Solid {
+        self.carried(solid, self.moved(solid, |b| self.0.place(b, turn, by), |f| Fields.place(f, turn, by)), Some(Isometry { turn, shift: by }))
+    }
+
+    fn face_solids(&self, solid: &Self::Solid) -> Vec<Option<u32>> {
+        match &solid.brep {
+            Some(b) => self.0.face_solids(b),
+            None => vec![Some(0); self.face_count(solid)],
+        }
+    }
+
+    fn mesh_overlap(&self, a: &Mesh, b: &Mesh) -> Result<f64> {
+        let shared = || Ok(MeshSolid::new(a)?.boolean(&MeshSolid::new(b)?, BooleanOp::Intersect, true)?.volume().abs());
+        shared().map_err(|reason: String| KernelError::Operation { op: "overlap", reason })
+    }
+
+    fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
+        match &solid.brep {
+            Some(b) => self.0.bounds(b),
+            None => Ok(fission_kernel::mesh_bounds(&self.tessellate(solid, SAMPLED_TOLERANCE)?.positions)),
+        }
+    }
+
+    fn outline(&self, mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]>>> {
+        crate::outline::outline(mesh, plane, grow).map_err(|reason| KernelError::Operation { op: "outline", reason })
+    }
+
     fn import_parts(&self, path: &Path) -> Result<Vec<Self::Solid>> {
         Ok(self.0.import_parts(path)?.into_iter().map(|part| brep(part, None)).collect())
     }
@@ -252,7 +365,6 @@ impl<K: Kernel> Kernel for Hybrid<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fission_kernel::Plane;
 
     /// A stand-in B-rep kernel: it only names what was done, and "meshes" a
     /// solid as a 10 mm cube, so a body with no recipe can still be measured.

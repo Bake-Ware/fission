@@ -64,7 +64,7 @@ pub fn document_with(t: &Timeline, name: &str, rebuild: &mut Rebuild<'_>) -> Imp
     // User parameters, and the model parameters their expressions or
     // features name.
     for p in t.parameters.iter().filter(|p| p.is_user()) {
-        doc.parameters.push(Parameter { name: p.name.clone(), expression: p.expression.clone(), quantity: quantity(&p.unit), comment: String::new() });
+        doc.parameters.push(Parameter { name: p.name.clone(), expression: p.expression.clone(), quantity: quantity(&p.unit), comment: String::new(), knob: None });
     }
 
     // Fusion feature id -> our feature index; sketch data id -> (feature
@@ -168,7 +168,7 @@ pub fn document_with(t: &Timeline, name: &str, rebuild: &mut Rebuild<'_>) -> Imp
             continue;
         }
         if let Some(p) = t.parameter(&n) {
-            doc.parameters.push(Parameter { name: p.name.clone(), expression: p.expression.clone(), quantity: quantity(&p.unit), comment: p.role.clone() });
+            doc.parameters.push(Parameter { name: p.name.clone(), expression: p.expression.clone(), quantity: quantity(&p.unit), comment: p.role.clone(), knob: None });
         }
     }
     doc.marker = doc.features.len();

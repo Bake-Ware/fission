@@ -189,6 +189,13 @@ pub type Solid = Rc<Shape>;
 #[derive(Default)]
 pub struct Occt;
 
+/// OCCT's STEP reader and writer share state across the whole process:
+/// two threads in them at once crash it.
+fn one_step_file() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Occt {
     /// The solid's faces matching `faces`, as one compound for the shim.
     fn picked_faces(&self, op: &'static str, solid: &Solid, faces: &[FaceHint]) -> Result<Shape> {
@@ -426,6 +433,7 @@ impl Kernel for Occt {
     }
 
     fn export_step(&self, solids: &[Solid], path: &Path) -> Result<()> {
+        let _one = one_step_file();
         Shape::write_all_step(solids.iter().map(|s| s.as_ref()), path)
             .map_err(|e| op_err("export_step", format!("{e:?}")))
     }
@@ -435,7 +443,40 @@ impl Kernel for Occt {
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("f3d")) {
             return import_f3d(path);
         }
-        Shape::read_step(path).map(Rc::new).map_err(|e| op_err("import_step", format!("{e:?}")))
+        Ok(self.import_colored(path)?.0)
+    }
+
+    fn import_colored(&self, path: &Path) -> Result<(Solid, Vec<Option<[f32; 3]>>)> {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("f3d")) {
+            return Ok((import_f3d(path)?, Vec::new()));
+        }
+        let mut colors = Vec::new();
+        let _one = one_step_file();
+        let shape = shim::ffi::read_step(&path.to_string_lossy(), &mut colors).map_err(|e| op_err("import_step", e.what().to_string()))?;
+        let colors = colors.chunks_exact(3).map(|c| (c[0] >= 0.0).then_some([c[0], c[1], c[2]])).collect();
+        Ok((Rc::new(Shape::from_ffi(shape)), colors))
+    }
+
+    fn bounds(&self, solid: &Solid) -> Result<Option<(Vec3, Vec3)>> {
+        let b = shim::ffi::bounds(solid.ffi()).map_err(|e| op_err("bounds", e.what().to_string()))?;
+        Ok((b.len() == 6).then(|| ([b[0], b[1], b[2]], [b[3], b[4], b[5]])))
+    }
+
+    fn save_solid(&self, solid: &Solid, path: &Path) -> Result<()> {
+        shim::ffi::save_shape(solid.ffi(), &path.to_string_lossy()).map_err(|e| op_err("save", e.what().to_string()))
+    }
+
+    fn load_solid(&self, path: &Path) -> Result<Solid> {
+        shim::ffi::load_shape(&path.to_string_lossy()).map(|s| Rc::new(Shape::from_ffi(s))).map_err(|e| op_err("load", e.what().to_string()))
+    }
+
+    fn place(&self, solid: &Solid, turn: [[f64; 3]; 3], by: Vec3) -> Solid {
+        let rows: [f64; 12] = std::array::from_fn(|i| if i % 4 == 3 { by[i / 4] } else { turn[i / 4][i % 4] });
+        Rc::new(Shape::from_ffi(shim::ffi::place_shape(solid.ffi(), &rows)))
+    }
+
+    fn face_solids(&self, solid: &Solid) -> Vec<Option<u32>> {
+        shim::ffi::face_solids(solid.ffi()).into_iter().map(|i| u32::try_from(i).ok()).collect()
     }
 
     fn loft(&self, sections: &[Profile]) -> Result<Solid> {
@@ -485,16 +526,27 @@ impl Kernel for Occt {
 /// Each B-rep edge once, with its display polyline. OCCT's explorer visits a
 /// shared edge once per adjacent face, so dedupe by midpoint.
 fn unique_edges(solid: &Shape) -> Vec<(Edge, Vec<[f32; 3]>)> {
-    let mut out: Vec<(Edge, Vec<[f32; 3]>, EdgeHint)> = Vec::new();
+    const SAME: f64 = 1e-6;
+    // Midpoints by cell: a module's STEP has tens of thousands of edges, too
+    // many to compare each with all.
+    let cell = |p: Vec3| p.map(|c| (c / (4.0 * SAME)).floor() as i64);
+    let mut seen: std::collections::HashMap<[i64; 3], Vec<Vec3>> = Default::default();
+    let mut out: Vec<(Edge, Vec<[f32; 3]>)> = Vec::new();
     for edge in solid.edges() {
         let polyline: Vec<[f32; 3]> = edge.approximation_segments().map(|p| p.as_vec3().to_array()).collect();
         let Some(hint) = EdgeHint::from_polyline(&polyline) else { continue };
-        if out.iter().any(|(_, _, h)| fission_kernel::dist(h.mid, hint.mid) < 1e-6) {
+        let at = cell(hint.mid);
+        let near = (0..27).any(|i| {
+            let key = [at[0] + i % 3 - 1, at[1] + i / 3 % 3 - 1, at[2] + i / 9 - 1];
+            seen.get(&key).is_some_and(|mids| mids.iter().any(|&m| fission_kernel::dist(m, hint.mid) < SAME))
+        });
+        if near {
             continue;
         }
-        out.push((edge, polyline, hint));
+        seen.entry(at).or_default().push(hint.mid);
+        out.push((edge, polyline));
     }
-    out.into_iter().map(|(e, p, _)| (e, p)).collect()
+    out
 }
 
 fn select_edges(op: &'static str, solid: &Shape, selection: &EdgeSelection) -> Result<Vec<Edge>> {

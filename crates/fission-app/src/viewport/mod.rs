@@ -10,7 +10,7 @@ use eframe::egui_wgpu::RenderState;
 use fission_kernel::Mesh;
 use glam::{Vec2, Vec3, Vec4Swizzles};
 
-pub use renderer::{CanvasImage, Frame, ViewportRenderer};
+pub use renderer::{read_pixels, BodyLook, CanvasImage, Frame, Hatch, Style, Surface, ViewportRenderer, WideLine};
 use crate::ui::theme;
 
 /// A body's appearance as the renderer takes it (alpha 0: the default gray).
@@ -34,6 +34,8 @@ pub struct DisplayBody {
     pub visible: bool,
     /// Index of the feature that created the body (its stable identity).
     pub created_by: usize,
+    /// Set for a library part: how far its geometry can be trusted.
+    pub part: Option<fission_parts::Trust>,
 }
 
 /// A reference image to draw, with its corners already placed.
@@ -89,8 +91,8 @@ pub struct Viewport {
     pub grid: (fission_kernel::Plane, f64),
     /// INSPECT ▸ Section Analysis: cut away where normal·p > d.
     pub section: Option<glam::Vec4>,
-    /// Appearance per display body (alpha 0 = default).
-    pub body_colors: Vec<[f32; 4]>,
+    /// Appearance per display body.
+    pub looks: Vec<BodyLook>,
     grid_built: Option<(fission_kernel::Plane, f64)>,
     canvases: Vec<CanvasEntry>,
     canvases_dirty: bool,
@@ -111,7 +113,7 @@ impl Viewport {
             grid: (fission_kernel::Plane::XY, 10.0),
             grid_built: None,
             section: None,
-            body_colors: Vec::new(),
+            looks: Vec::new(),
             canvases: Vec::new(),
             canvases_dirty: false,
         }
@@ -241,7 +243,8 @@ impl Viewport {
                 .collect(),
             selected_bodies: extra.bodies.iter().map(|&b| b as u32).collect(),
             clip: self.section,
-            colors: self.body_colors.clone(),
+            looks: self.looks.clone(),
+            ..Default::default()
         };
         let texture = self.renderer.render(rs, size_px, &frame);
         ui.painter().image(

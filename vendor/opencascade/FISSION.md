@@ -14,6 +14,8 @@ depends on `opencascade-sys` from that same rev, with the `builtin` feature
   `std::terminate`, so without these a too-large fillet aborts the whole app.
 - `try_hollow` (shell) with the same IsDone check, and `volume()`.
 - `lib.rs`: `Error::OperationFailed`, and re-export `opencascade_sys`; `Shape::ffi`/`from_ffi` for our C++ shim.
+- `mesh.rs`: normals are turned with the face's location. They came out as if
+  a shape placed by location were still at the origin.
 - `Cargo.toml`: sys and kicad-parser deps point at the pinned git rev.
 
 Worth upstreaming. A complete fix would make the bridge functions return

@@ -72,6 +72,7 @@ pub fn show(app: &mut FissionApp, ctx: &egui::Context, viewport: Rect) {
                     | FeatureKind::Sphere { operation, .. }
                     | FeatureKind::Torus { operation, .. }
                     | FeatureKind::Coil { operation, .. }
+                    | FeatureKind::Pocket { operation, .. }
                     | FeatureKind::ImportStep { operation, .. } if operation != Operation::NewBody
                 ) {
                     changed |= target_field(ui, &mut feature.target, &app.edit_base);
@@ -1035,6 +1036,30 @@ fn fields(
                     }
                 }
             });
+            ui.end_row();
+            changed |= operation_field(ui, operation);
+        }
+        FeatureKind::Part { id, at, turn, .. } => {
+            ui.label("Part");
+            ui.label(id.as_str());
+            ui.end_row();
+            for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                ui.label(axis);
+                changed |= length(ui, &mut at[k], None);
+                ui.end_row();
+            }
+            for (k, axis) in ["Turn X", "Turn Y", "Turn Z"].into_iter().enumerate() {
+                ui.label(axis);
+                changed |= ui.add(egui::DragValue::new(&mut turn[k]).speed(1.0).range(-360.0..=360.0).suffix(" deg")).changed();
+                ui.end_row();
+            }
+        }
+        FeatureKind::Pocket { clearance, open, operation, .. } => {
+            ui.label("Clearance");
+            changed |= length(ui, clearance, Some(0.0));
+            ui.end_row();
+            ui.label("Open above");
+            changed |= ui.checkbox(open, "").changed();
             ui.end_row();
             changed |= operation_field(ui, operation);
         }

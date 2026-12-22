@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub mod scene;
-pub use scene::{SceneReport, Shape, Tree};
+pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, Shape, Shared, Tree};
 
 pub type Vec3 = [f64; 3];
 
@@ -131,6 +131,35 @@ impl Profile {
         let points = vec![min, [max[0], min[1]], max, [min[0], max[1]]];
         Profile::Polygon { plane, points }
     }
+}
+
+/// The outline of the rectangle between two corners, counter-clockwise, its
+/// own corners arcs of radius `round` (as much as fits).
+pub fn rounded_rect([lo, hi]: [[f64; 2]; 2], round: f64) -> Vec<Seg2> {
+    let r = round.min((hi[0] - lo[0]) / 2.0).min((hi[1] - lo[1]) / 2.0);
+    let corners = [[hi[0], lo[1]], hi, [lo[0], hi[1]], lo];
+    if r < 1e-6 {
+        return (0..4).map(|i| Seg2::Line(corners[(i + 3) % 4], corners[i])).collect();
+    }
+    let mut ring = Vec::with_capacity(8);
+    let arc = |i: usize| {
+        // Each corner turns from one side's direction to the next's.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let c: [f64; 2] = std::array::from_fn(|k| if corners[i][k] == hi[k] { hi[k] - r } else { lo[k] + r });
+        let on = |t: f64| [c[0] + r * t.cos(), c[1] + r * t.sin()];
+        let from = (i as f64 - 1.0) * quarter;
+        (on(from), on(from + quarter / 2.0), on(from + quarter))
+    };
+    for i in 0..4 {
+        let (start, mid, end) = arc(i);
+        let next = arc((i + 1) % 4).0;
+        ring.push(Seg2::Arc { start, mid, end });
+        // A side as long as its two corners' roundings has no line left.
+        if dist([end[0], end[1], 0.0], [next[0], next[1], 0.0]) > 1e-6 {
+            ring.push(Seg2::Line(end, next));
+        }
+    }
+    ring
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,11 +330,47 @@ pub struct Mesh {
     /// The body's exact volume in mm³ (0 for sheets or if unknown).
     #[serde(default)]
     pub volume: f64,
+    /// Per face id: the colour (sRGB) its file gave it; empty when the body
+    /// has none of its own.
+    #[serde(default)]
+    pub face_colors: Vec<Option<[f32; 3]>>,
 }
 
 impl Mesh {
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    /// The mesh somewhere else: every corner, normal, edge and face hint.
+    pub fn placed(mut self, by: &Isometry) -> Mesh {
+        let point = |p: [f64; 3]| by.apply(p);
+        let turn = Isometry { shift: [0.0; 3], ..*by };
+        let single = |p: [f64; 3]| p.map(|c| c as f32);
+        self.positions.iter_mut().chain(self.edges.iter_mut().flatten()).for_each(|p| *p = single(point(p.map(f64::from))));
+        self.normals.iter_mut().for_each(|n| *n = single(turn.apply(n.map(f64::from))));
+        self.face_hints.iter_mut().for_each(|h| *h = FaceHint { center: point(h.center), normal: turn.apply(h.normal) });
+        let t = by.turn;
+        let volume: f64 = (0..3).map(|k| t[0][k] * (t[1][(k + 1) % 3] * t[2][(k + 2) % 3] - t[1][(k + 2) % 3] * t[2][(k + 1) % 3])).sum();
+        if volume < 0.0 {
+            // A mirror image's triangles would face inwards.
+            self.indices.chunks_exact_mut(3).for_each(|t| t.swap(1, 2));
+        }
+        self
+    }
+
+    /// Another mesh's faces after this one's.
+    pub fn append(&mut self, other: Mesh) {
+        let (vertices, faces) = (self.positions.len() as u32, self.face_hints.len() as u32);
+        self.positions.extend(other.positions);
+        self.normals.extend(other.normals);
+        self.indices.extend(other.indices.iter().map(|i| i + vertices));
+        self.face_ids.extend(other.face_ids.iter().map(|f| f + faces));
+        self.edges.extend(other.edges);
+        self.face_hints.extend(other.face_hints);
+        self.face_areas.extend(other.face_areas);
+        self.face_colors.extend(other.face_colors);
+        self.skipped_faces += other.skipped_faces;
+        self.volume += other.volume;
     }
 
     /// Binary STL. Lives here rather than in a backend so every kernel gets it.
@@ -332,6 +397,9 @@ pub enum KernelError {
     Operation { op: &'static str, reason: String },
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The caller didn't want the result any more.
+    #[error("stopped")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;
@@ -382,7 +450,25 @@ pub trait Kernel {
     /// B-rep part on either side done exactly on the meshes, so a B-rep cut
     /// stays as true as its tessellation.
     fn mesh_scene(&self, tree: &Tree<Self::Solid>, tolerance: f64, cell: f64) -> Result<(Mesh, SceneReport)> {
-        let _ = (tree, tolerance, cell);
+        self.mesh_scene_with(tree, Meshing { tolerance, cell, coarser: 1.0, careful: true, stop: &|| false })
+    }
+    /// [`Kernel::mesh_scene`], coarser if asked and given up on when asked.
+    fn mesh_scene_with(&self, tree: &Tree<Self::Solid>, how: Meshing) -> Result<(Mesh, SceneReport)> {
+        let _ = (tree, how);
+        Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
+    }
+
+    /// The signed distance of a scene's tree at each of `points`: negative
+    /// inside. It can read short near where parts of it meet, never long.
+    fn scene_distance(&self, tree: &Tree<Self::Solid>, points: &[Vec3]) -> Result<Vec<f64>> {
+        let _ = (tree, points);
+        Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
+    }
+
+    /// How far a scene's tree reaches along `dir` (a unit vector): from and
+    /// to, counted from the origin.
+    fn scene_reach(&self, tree: &Tree<Self::Solid>, dir: Vec3) -> Result<(f64, f64)> {
+        let _ = (tree, dir);
         Err(KernelError::Operation { op: "scene", reason: "not supported by this kernel".into() })
     }
 
@@ -435,12 +521,100 @@ pub trait Kernel {
     fn export_step(&self, solids: &[Self::Solid], path: &Path) -> Result<()>;
     fn import_step(&self, path: &Path) -> Result<Self::Solid>;
 
+    /// The file's body and the colour (sRGB) it gives each face, in the
+    /// order faces are numbered in meshes; no colours if it has none.
+    fn import_colored(&self, path: &Path) -> Result<(Self::Solid, Vec<Option<[f32; 3]>>)> {
+        Ok((self.import_step(path)?, Vec::new()))
+    }
+
+    /// Write a solid so that [`Kernel::load_solid`] reads it back fast (a
+    /// cache, not an exchange format).
+    fn save_solid(&self, solid: &Self::Solid, path: &Path) -> Result<()> {
+        let _ = (solid, path);
+        Err(KernelError::Operation { op: "save", reason: "not supported by this kernel".into() })
+    }
+    fn load_solid(&self, path: &Path) -> Result<Self::Solid> {
+        let _ = path;
+        Err(KernelError::Operation { op: "load", reason: "not supported by this kernel".into() })
+    }
+
+    /// A mesh of the solid within about 0.02 mm of it is at hand already:
+    /// a kernel that measures bodies by their mesh needn't make one.
+    fn keep_mesh(&self, solid: &Self::Solid, mesh: &Mesh) {
+        let _ = (solid, mesh);
+    }
+
+    /// The solid put somewhere else, its shape untouched: turned by the
+    /// rotation matrix `turn` (rows) about the origin, then moved by `by`.
+    fn place(&self, solid: &Self::Solid, turn: [[f64; 3]; 3], by: Vec3) -> Self::Solid {
+        let (axis, degrees) = axis_angle(turn);
+        let turned = if degrees == 0.0 { solid.clone() } else { self.rotate(solid, [0.0; 3], axis, degrees) };
+        if by == [0.0; 3] { turned } else { self.translate(&turned, by) }
+    }
+
+    /// For each face, in mesh face order, which of the body's solids it
+    /// belongs to; None for a loose face. By default it is all one solid.
+    fn face_solids(&self, solid: &Self::Solid) -> Vec<Option<u32>> {
+        vec![Some(0); self.face_count(solid)]
+    }
+
+    /// The volume two closed meshes share, decided on the meshes alone.
+    fn mesh_overlap(&self, a: &Mesh, b: &Mesh) -> Result<f64> {
+        let _ = (a, b);
+        Err(KernelError::Operation { op: "overlap", reason: "not supported by this kernel".into() })
+    }
+
+    /// The outline of a mesh seen along `plane`'s normal, grown outward by
+    /// `grow`: closed loops in plane coordinates, counter-clockwise, its
+    /// holes filled in.
+    fn outline(&self, mesh: &Mesh, plane: &Plane, grow: f64) -> Result<Vec<Vec<[f64; 2]>>> {
+        let _ = (mesh, plane, grow);
+        Err(KernelError::Operation { op: "outline", reason: "not supported by this kernel".into() })
+    }
+
+    /// The solid's axis-aligned box (min, max), None if it's empty. By
+    /// default from a mesh, which can fall short on curved faces.
+    fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
+        let mesh = self.tessellate(solid, 0.01)?;
+        Ok(mesh_bounds(&mesh.positions))
+    }
+
     /// The separate bodies in a file (an assembly's parts, a Fusion
     /// design's bodies), to show or hide one by one. Defaults to the
     /// whole file as one part.
     fn import_parts(&self, path: &Path) -> Result<Vec<Self::Solid>> {
         Ok(vec![self.import_step(path)?])
     }
+}
+
+/// The box around `points` (min, max), None without any.
+pub fn mesh_bounds(points: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in points {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k] as f64);
+            hi[k] = hi[k].max(p[k] as f64);
+        }
+    }
+    (!points.is_empty()).then_some((lo, hi))
+}
+
+/// A rotation matrix (rows) as a unit axis and degrees about it.
+fn axis_angle(m: [[f64; 3]; 3]) -> (Vec3, f64) {
+    let twist = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]];
+    let len = |v: Vec3| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let (sin, cos) = (len(twist) / 2.0, (m[0][0] + m[1][1] + m[2][2] - 1.0) / 2.0);
+    let degrees = sin.atan2(cos).to_degrees();
+    if degrees < 1e-9 {
+        return ([0.0, 0.0, 1.0], 0.0);
+    }
+    if sin > 1e-6 {
+        return (twist.map(|c| c / (2.0 * sin)), degrees);
+    }
+    // Half a turn: m + 1 is twice the axis times itself; take its longest row.
+    let rows: [Vec3; 3] = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] + f64::from(u8::from(r == c))));
+    let row = rows.into_iter().max_by(|a, b| len(*a).total_cmp(&len(*b))).unwrap();
+    (row.map(|c| c / len(row)), degrees)
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -459,6 +633,16 @@ fn cross<T: Copy + std::ops::Mul<Output = T> + std::ops::Sub<Output = T>>(a: [T;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotation_matrix_reads_back_as_axis_and_angle() {
+        let near = |a: (Vec3, f64), axis: Vec3, degrees: f64| {
+            assert!((a.1 - degrees).abs() < 1e-6 && dist(a.0, axis) < 1e-6, "{a:?}");
+        };
+        near(axis_angle([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), [0.0, 0.0, 1.0], 0.0);
+        near(axis_angle([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]), [1.0, 0.0, 0.0], 90.0);
+        near(axis_angle([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]), [0.0, 1.0, 0.0], 180.0);
+    }
 
     #[test]
     fn midpoint_is_by_arc_length() {

@@ -84,8 +84,15 @@ impl Mesher {
                 }
             }
 
-            // Add in the normals.
-            // TODO(bschwind) - Use `location` to transform the normals.
+            // Add in the normals, turned with the face's location (Fission:
+            // an assembly's parts share faces and place them by location).
+            let transform = ffi::top_loc::TopLoc_Location_Transformation(&location);
+            let turned = |x: f64, y: f64, z: f64| {
+                let mut p = ffi::gp::new_point(x, y, z);
+                p.pin_mut().Transform(&transform);
+                dvec3(p.X(), p.Y(), p.Z())
+            };
+            let origin = turned(0.0, 0.0, 0.0);
             let normal_array = ffi::t_col_gp::TColgp_Array1OfDir_new(0, face_point_count);
 
             ffi::b_rep_lib::BRepLib_ToolTriangulatedShape::ComputeNormals(
@@ -96,7 +103,7 @@ impl Mesher {
             // TODO(bschwind) - Why do we start at 1 here?
             for i in 1..(normal_array.Length() as usize) {
                 let normal = ffi::poly::Poly_Triangulation_Normal(triangulation, i as i32);
-                normals.push(dvec3(normal.X(), normal.Y(), normal.Z()));
+                normals.push(turned(normal.X(), normal.Y(), normal.Z()) - origin);
             }
 
             for i in 1..=triangulation.NbTriangles() {

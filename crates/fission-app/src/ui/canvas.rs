@@ -48,7 +48,7 @@ impl CanvasStore {
     }
 }
 
-fn load(path: &Path) -> Result<CanvasImage, String> {
+pub fn load(path: &Path) -> Result<CanvasImage, String> {
     let image = image::open(path).map_err(|e| format!("can't read the image {}: {e}", path.display()))?;
     let image = if image.width().max(image.height()) > MAX_SIDE {
         image.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle)
