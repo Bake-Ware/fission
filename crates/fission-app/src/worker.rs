@@ -138,7 +138,8 @@ struct Worker {
 fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ron::to_string(&doc.scene).unwrap_or_default().hash(&mut h);
+    // Not its appearance, which doesn't change the mesh.
+    ron::to_string(&doc.scene.as_ref().map(|s| (s.cell, &s.root))).unwrap_or_default().hash(&mut h);
     for s in solids {
         (std::rc::Rc::as_ptr(s) as usize).hash(&mut h);
     }
