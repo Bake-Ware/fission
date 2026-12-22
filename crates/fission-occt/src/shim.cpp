@@ -116,7 +116,11 @@ std::unique_ptr<TopoDS_Shape> shape_fix(const TopoDS_Shape &shape) {
   });
 }
 
+// In classifier.cpp: keeps the linker on our copy of OCCT's classifier.
+void fission_classifier();
+
 std::unique_ptr<TopoDS_Shape> boolean_op(const TopoDS_Shape &a, const TopoDS_Shape &b, int op, double fuzzy) {
+  fission_classifier();
   return guarded("boolean", [&] {
     auto run = [&](BRepAlgoAPI_BooleanOperation &algo) {
       algo.SetRunParallel(false);

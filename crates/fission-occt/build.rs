@@ -4,11 +4,16 @@ fn main() {
     let occt = occt_sys::occt_path();
     cxx_build::bridge("src/shim.rs")
         .file("src/shim.cpp")
+        .file("src/classifier.cpp")
         .include(occt.join("include"))
         .std("c++17")
         .flag_if_supported("-w")
+        // What makes src/classifier.cpp come out right.
+        .flag_if_supported("-fno-devirtualize")
         .compile("fission_occt_shim");
     println!("cargo:rerun-if-changed=src/shim.rs");
     println!("cargo:rerun-if-changed=src/shim.cpp");
     println!("cargo:rerun-if-changed=src/shim.hxx");
+    println!("cargo:rerun-if-changed=src/classifier.cpp");
+    println!("cargo:rerun-if-changed=../../vendor/occt/BRepClass3d_SClassifier.cxx");
 }
