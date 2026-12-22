@@ -76,12 +76,27 @@ impl<K: Kernel> Hybrid<K> {
             Tree::Moved { node, by } => self.node_field(node)?.placed(by),
             Tree::Beside { node, of, side, frame } => self.node_field(node)?.placed(&self.beside(of, *side, frame)?),
             Tree::Column(column) => self.column(column)?,
+            Tree::Shared(shared) => {
+                if let Some(field) = shared.made.get().and_then(|made| made.downcast_ref::<Field>()) {
+                    return Ok(field.clone());
+                }
+                let field = self.node_field(&shared.node)?.shared();
+                // Somebody else's may be there first; both are the same.
+                let _ = shared.made.set(Box::new(field.clone()));
+                field
+            }
             Tree::Combine { op, nodes } => self.node_group(*op, nodes)?,
             Tree::Shell { node, thickness } => {
                 if !(*thickness > 0.0 && thickness.is_finite()) {
                     return Err(failed("a shell needs a positive thickness".into()));
                 }
                 self.node_field(node)?.shell(*thickness, &[])
+            }
+            Tree::Measured { node, cell } => {
+                if !(*cell > 0.0 && cell.is_finite()) {
+                    return Err(failed("measuring a node takes cells of some size".into()));
+                }
+                self.node_field(node)?.measured(*cell).map_err(failed)?
             }
             Tree::Grow { node, by } => {
                 if !by.is_finite() {
@@ -103,6 +118,21 @@ impl<K: Kernel> Hybrid<K> {
                 self.node_field(node)?.swollen(&near, *by, *reach)
             }
         })
+    }
+
+    /// Whether nothing in a node has to be meshed before it is put together.
+    fn only_fields(&self, tree: &Tree<Solid<K::Solid>>) -> bool {
+        match tree {
+            Tree::Solid(body) => body.brep.is_none(),
+            Tree::Exact(_) => false,
+            Tree::Moved { node, .. } | Tree::Beside { node, .. } => self.only_fields(node),
+            Tree::Shared(shared) => self.only_fields(&shared.node),
+            Tree::Combine { nodes, .. } => {
+                let blended = nodes.iter().skip(1).rposition(|(_, blend)| *blend != 0.0).map_or(0, |i| i + 2);
+                nodes[blended..].iter().all(|(n, _)| self.only_fields(n))
+            }
+            Tree::Shape(_) | Tree::Column(_) | Tree::Measured { .. } | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => true,
+        }
     }
 
     fn node_group(&self, op: BooleanOp, nodes: &[(Tree<Solid<K::Solid>>, f64)]) -> Result<Field> {
@@ -146,8 +176,10 @@ impl<K: Kernel> Scene<'_, K> {
                 Some(mesh) => Part::Exact(MeshSolid::new(&mesh).map_err(failed)?),
                 None => return Err(failed("only an extrusion, a revolve or a box, with nothing rounded, can be cut exactly".into())),
             },
+            Tree::Shared(shared) if !self.kernel.only_fields(&shared.node) => self.eval(&shared.node)?,
+            Tree::Shared(_) => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
             // Only a field can be these, so everything under them is one.
-            Tree::Shape(_) | Tree::Column(_) | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
+            Tree::Shape(_) | Tree::Column(_) | Tree::Measured { .. } | Tree::Shell { .. } | Tree::Grow { .. } | Tree::Swell { .. } => Part::Field(FieldSolid::new(self.kernel.node_field(tree)?, cell)),
             Tree::Combine { op, nodes } => {
                 // Up to the last blended seam it can only be a field.
                 let blended = nodes.iter().skip(1).rposition(|(_, blend)| *blend != 0.0).map_or(0, |i| i + 2);
@@ -221,7 +253,8 @@ fn thinnest<S>(tree: &Tree<S>) -> f64 {
         Tree::Solid(_) | Tree::Shape(_) | Tree::Exact(_) | Tree::Column(_) => f64::INFINITY,
         Tree::Combine { nodes, .. } => nodes.iter().map(|(n, _)| thinnest(n)).fold(f64::INFINITY, f64::min),
         Tree::Shell { node, thickness } => thinnest(node).min(*thickness),
-        Tree::Moved { node, .. } | Tree::Beside { node, .. } => thinnest(node),
+        Tree::Moved { node, .. } | Tree::Beside { node, .. } | Tree::Measured { node, .. } => thinnest(node),
+        Tree::Shared(shared) => thinnest(&shared.node),
         // Shrinking a wall takes from both its sides.
         Tree::Grow { node, by } | Tree::Swell { node, by, .. } => match thinnest(node) + 2.0 * by.min(0.0) {
             left if left > 0.0 => left,

@@ -1,5 +1,7 @@
 //! A body's outline seen from one side: what a pocket for it is drawn from.
 
+use std::sync::Mutex;
+
 use fission_kernel::{Mesh, Plane};
 use manifold_rust::cross_section::CrossSection;
 use manifold_rust::linalg::Vec2;
@@ -31,6 +33,24 @@ pub type Loops = Vec<Vec<[f64; 2]>>;
 /// corners rounded to `round` at least. It goes round the outlines and
 /// their `grow` whatever `round` is.
 pub fn shaped(loops: &[Vec<[f64; 2]>], close: f64, grow: f64, round: f64) -> Result<Loops, String> {
+    /// One takes a quarter of a second, and a case asks for the same few
+    /// over and over as it is planned, measured and meshed.
+    static KEPT: Mutex<Vec<(Loops, [f64; 3], Loops)>> = Mutex::new(Vec::new());
+    const MOST: usize = 32;
+    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((.., out)) = kept().iter().find(|(l, how, _)| *how == [close, grow, round] && l == loops) {
+        return Ok(out.clone());
+    }
+    let out = shape(loops, close, grow, round)?;
+    let mut kept = kept();
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((loops.to_vec(), [close, grow, round], out.clone()));
+    Ok(out)
+}
+
+fn shape(loops: &[Vec<[f64; 2]>], close: f64, grow: f64, round: f64) -> Result<Loops, String> {
     let each: Vec<CrossSection> = loops.iter().map(|l| CrossSection::new(vec![l.iter().map(|p| Vec2::new(p[0], p[1])).collect()])).collect();
     let whole = CrossSection::batch_boolean(&each, OpType::Add);
     // Round joins, so a corner stands no further off than its sides; the

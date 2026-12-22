@@ -16,7 +16,10 @@
 //! Two directions matter. `up` is the way the lid comes off and the parts go
 //! in. The split is a plane, square to `up` unless told otherwise.
 
-use fission_kernel::{Isometry, Kernel as _, Mesh};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use fission_kernel::{Isometry, Kernel as _, Mesh, Tree};
 use fission_model::scene::{End, Named, Node, On, Outline, Piece, Profile, Shape};
 use fission_model::{Body, Document, Knob, Num, Parameter, Quantity, Scene};
 use fission_parts::{Library, Placement, Points};
@@ -283,9 +286,23 @@ pub(crate) struct Maker<'a> {
     pub base: Vec<Node>,
     pub lid: Vec<Node>,
     pub cuts: Vec<Node>,
+    /// The trees of the defined nodes that have been measured, while those
+    /// are as they were.
+    trees: RefCell<HashMap<String, Tree<Solid>>>,
 }
 
 impl Maker<'_> {
+    /// The tree of a node, to measure.
+    pub fn tree(&self, node: &Node) -> Result<Tree<Solid>, String> {
+        let Node::Use(name) = node else { return self.doc.measured_tree(self.bodies, node) };
+        if let Some(tree) = self.trees.borrow().get(name) {
+            return Ok(tree.clone());
+        }
+        let tree = self.doc.measured_tree(self.bodies, node)?;
+        self.trees.borrow_mut().insert(name.clone(), tree.clone());
+        Ok(tree)
+    }
+
     pub fn up(&self) -> Vec3 {
         std::array::from_fn(|r| self.frame.turn[r][2])
     }
@@ -304,7 +321,7 @@ impl Maker<'_> {
 
     /// The signed distance of a node at each point: negative inside.
     pub fn distance(&self, node: &Node, points: &[Vec3]) -> Result<Vec<f64>, String> {
-        measure(self.kernel, &self.doc, self.bodies, node, points)
+        self.kernel.scene_distance(&self.tree(node)?, points).map_err(|e| e.to_string())
     }
 
     pub fn value(&self, name: &str) -> f64 {
@@ -314,7 +331,11 @@ impl Maker<'_> {
     pub fn define(&mut self, name: &str, node: Node) {
         let define = &mut self.doc.scene.as_mut().expect("the case's scene is there from the start").define;
         match define.iter_mut().find(|d| d.name == name) {
-            Some(d) => d.node = node,
+            Some(d) => {
+                d.node = node;
+                self.trees.take();
+            }
+            // Nothing that was measured can have used it.
             None => define.push(Named { name: name.into(), node }),
         }
     }
@@ -354,6 +375,7 @@ impl Maker<'_> {
 
     /// Set a knob, or take over what it is at.
     fn knob(&mut self, name: &str, value: Option<f64>, default: f64, label: &str, (min, max, step): (f64, f64, f64)) {
+        self.trees.take();
         let place = self.doc.parameters.iter_mut().find(|p| p.name == name);
         let expression = |v: f64| format!("{} mm", tidy(v));
         // What was planned is noted, to tell it from what somebody chose.
@@ -382,11 +404,6 @@ impl Maker<'_> {
     fn forget_knob(&mut self, name: &str) {
         self.doc.parameters.retain(|p| p.name != name);
     }
-}
-
-pub(crate) fn measure(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], node: &Node, points: &[Vec3]) -> Result<Vec<f64>, String> {
-    let tree = doc.measured_tree(bodies, node)?;
-    kernel.scene_distance(&tree, points).map_err(|e| e.to_string())
 }
 
 /// A body's mesh, for measuring.
@@ -501,7 +518,7 @@ pub fn make(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], options: 
     doc.scene = Some(was.or(doc.scene.as_ref().filter(|s| !s.define.is_empty())).map_or_else(Scene::default, kept));
     doc.scene.as_mut().unwrap().cell = mm(options.cell);
 
-    let mut m = Maker { kernel, bodies, doc, options, things, frame, ends: (0.0, 0.0), report, base: vec![], lid: vec![], cuts: vec![] };
+    let mut m = Maker { kernel, bodies, doc, options, things, frame, ends: (0.0, 0.0), report, base: vec![], lid: vec![], cuts: vec![], trees: Default::default() };
     m.knob(WALL, options.wall, 2.0, "Wall", (0.8, 5.0, 0.1));
     m.knob(CLEARANCE, options.clearance, 0.5, "Clearance", (0.1, 2.0, 0.05));
     if !m.things.is_empty() {

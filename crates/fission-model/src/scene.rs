@@ -197,6 +197,15 @@ pub enum Node {
         #[serde(default)]
         blend: Num,
     },
+    /// A node as the one solid it looks like from outside, whatever it is
+    /// made of: its surface is meshed, with cells of this size, and how deep
+    /// a point is in it is measured from that. For hollowing or shrinking
+    /// joined pieces: on its own, a join is no deeper than the deepest piece
+    /// at each point, which leaves walls where pieces meet.
+    Measured {
+        node: Box<Node>,
+        cell: Num,
+    },
     /// Everything within `by` of a node (or, when negative, what is that
     /// deep in it). The node may be a body, or a Union of several: they are
     /// only measured, so they stay bodies beside the scene.
@@ -344,6 +353,7 @@ impl Node {
             Node::Shell { .. } => "Shell".into(),
             Node::Move { .. } => "Move".into(),
             Node::Pattern { .. } => "Pattern".into(),
+            Node::Measured { .. } => "Measured".into(),
             Node::Grow { .. } => "Grow".into(),
             Node::Swell { .. } => "Swell".into(),
             Node::Use(name) => format!("Use \"{name}\""),
@@ -385,7 +395,7 @@ impl Node {
                 from.visit(defined, deep, measured, f);
                 tools.iter().for_each(|n| n.visit(defined, deep, measured, f));
             }
-            Node::Shell { node, .. } | Node::Move { node, .. } | Node::Pattern { node, .. } => node.visit(defined, deep, measured, f),
+            Node::Shell { node, .. } | Node::Measured { node, .. } | Node::Move { node, .. } | Node::Pattern { node, .. } => node.visit(defined, deep, measured, f),
             Node::Grow { node, .. } => node.visit(defined, deep, true, f),
             Node::Swell { node, near, .. } => {
                 node.visit(defined, deep, measured, f);
@@ -468,8 +478,13 @@ impl Document {
     /// The tree of `node` on its own, only to be measured: it may be one of
     /// the scene's own definitions, and library parts count in it.
     pub fn measured_tree<S: Clone>(&self, bodies: &[Body<S>], node: &Node) -> Result<Tree<S>, String> {
+        Ok(self.measured_trees(bodies, &[node])?.remove(0))
+    }
+
+    /// The same for several, which share what they both use.
+    pub fn measured_trees<S: Clone>(&self, bodies: &[Body<S>], nodes: &[&Node]) -> Result<Vec<Tree<S>>, String> {
         let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default() };
-        build.tree(node, Role::Measured)?.ok_or_else(|| "there is nothing in it".into())
+        nodes.iter().map(|node| build.tree(node, Role::Measured)?.ok_or_else(|| "there is nothing in it".into())).collect()
     }
 }
 
@@ -567,6 +582,13 @@ impl<S: Clone> Build<'_, S> {
                 let copy = |by: &Isometry| (if *by == Isometry::NONE { one.clone() } else { Tree::Moved { node: Box::new(one.clone()), by: *by } }, blend);
                 Ok(Some(Tree::Combine { op: BooleanOp::Union, nodes: places.iter().map(copy).collect() }))
             }
+            Node::Measured { node: inner, cell } => {
+                let cell = cell.length(v, "cell").map_err(|e| format!("{}: {e}", node.label()))?;
+                if !(cell >= 0.02) {
+                    return Err(format!("{}: its cells need a size, 0.02 mm at least (got {cell})", node.label()));
+                }
+                Ok(self.within(node, "node", inner, role)?.map(|t| Tree::Measured { node: Box::new(t), cell }))
+            }
             Node::Grow { node: inner, by, .. } => {
                 let by = by.length(v, "by").map_err(here)?;
                 // Not grown, a part would be printed after all.
@@ -625,7 +647,7 @@ impl<S: Clone> Build<'_, S> {
         self.inside.borrow_mut().push(name.into());
         let tree = self.tree(&found.node, role);
         self.inside.borrow_mut().pop();
-        let tree = tree?;
+        let tree = tree?.map(Tree::shared);
         self.used.borrow_mut().push((name.into(), role, tree.clone()));
         Ok(tree)
     }

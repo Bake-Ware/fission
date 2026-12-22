@@ -55,6 +55,11 @@ pub fn make(m: &mut Maker) -> Result<Vec<Post>, String> {
     }
 }
 
+/// So that hollowing it follows its outside, whatever it is made of.
+fn whole(m: &Maker, node: Node) -> Node {
+    Node::Measured { node: Box::new(node), cell: mm(m.options.cell) }
+}
+
 fn given(m: &mut Maker, name: String) -> Result<(), String> {
     for unused in [CORNER, BLEND] {
         m.forget_knob(unused);
@@ -68,6 +73,7 @@ fn given(m: &mut Maker, name: String) -> Result<(), String> {
         }
         Node::Body(super::lasting_name(&m.doc, m.bodies, body))
     };
+    let node = whole(m, node);
     m.define(SKIN, node);
     m.report.made.push(format!("the outside is {name}, {} mm thick", say(m.value(WALL))));
     Ok(())
@@ -117,7 +123,7 @@ fn grown(m: &mut Maker) -> Result<Vec<Post>, String> {
     contents.extend(plugs.iter().flatten().cloned());
     contents.extend(posts.iter().map(|p| p.stub()));
     m.define(CONTENTS, union(contents));
-    let tree = m.doc.measured_tree(m.bodies, &uses(CONTENTS))?;
+    let tree = m.tree(&uses(CONTENTS))?;
     m.ends = fission_kernel::Kernel::scene_reach(m.kernel, &tree, m.up()).map_err(|e| e.to_string())?;
 
     let (up, across) = (m.up(), m.across());
@@ -167,7 +173,10 @@ fn grown(m: &mut Maker) -> Result<Vec<Post>, String> {
         round: Num::ZERO,
         blend: Num::ZERO,
     };
-    m.define(SKIN, standing(room, ground));
+    let node = standing(room, ground);
+    // One extrusion knows how deep it is; what several make is measured.
+    let node = if m.options.style == Style::Hug { whole(m, node) } else { node };
+    m.define(SKIN, node);
     let how = match m.options.style {
         Style::Box => "a box with round corners",
         Style::Soft => "one soft outline round everything",

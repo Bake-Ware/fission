@@ -113,6 +113,19 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
     let knob = |name: &str| doc.knob(name).ok().and_then(|k| k.value).ok_or_else(|| format!("the case's knob {name} is gone"));
     let (wall, clearance) = (knob(WALL)?, knob(CLEARANCE)?);
     let mut out = Check::default();
+    // The skin, the inside, and each piece's cutters.
+    let cutters = [BASE, LID].map(|piece| {
+        let own = if piece == LID { [OPENINGS, BELOW, LID_HOLES] } else { [OPENINGS, ABOVE, BASE_HOLES] };
+        let own: Vec<Node> = own.into_iter().filter(|n| scene.define.iter().any(|d| d.name == *n)).map(uses).collect();
+        if own.is_empty() { None } else { Some(union(own)) }
+    });
+    let nodes = [Some(uses(SKIN)), Some(uses(INSIDE))].into_iter().chain(cutters.iter().cloned());
+    let nodes: Vec<Option<Node>> = nodes.collect();
+    let mut trees = doc.measured_trees(bodies, &nodes.iter().flatten().collect::<Vec<_>>())?.into_iter();
+    let mut trees = nodes.iter().map(|n| n.as_ref().and_then(|_| trees.next())).collect::<Vec<_>>().into_iter();
+    let (skin, inside) = (trees.next().flatten().expect("a case has a skin"), trees.next().flatten().expect("and an inside"));
+    let cutters: Vec<_> = trees.collect();
+    let measure = |tree: &_, points: &[Vec3]| fission_kernel::Kernel::scene_distance(kernel, tree, points).map_err(|e| e.to_string());
 
     // Which way it opens: the lid is printed the other way up.
     let up = printed.iter().find(|p| p.name != LID).and_then(|p| p.up).unwrap_or([0.0, 0.0, 1.0]);
@@ -132,7 +145,7 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         let solid = Field::sampled(&p.mesh, 0.0).map_err(|e| format!("{}: {e}", p.name))?;
         let faces: Vec<(Vec3, Vec3)> = p.mesh.indices.chunks_exact(3).filter_map(|t| face(&p.mesh, t)).collect();
         let middles: Vec<Vec3> = faces.iter().map(|f| f.0).collect();
-        let on_skin = super::measure(kernel, doc, bodies, &uses(SKIN), &middles)?;
+        let on_skin = measure(&skin, &middles)?;
         let mut outside: Vec<(Vec3, Vec3)> = faces.into_iter().zip(on_skin).filter(|(_, d)| d.abs() < 0.03).map(|(f, _)| f).collect();
         let step = outside.len().div_ceil(20_000).max(1);
         outside = outside.into_iter().step_by(step).collect();
@@ -141,14 +154,13 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         let ways: std::collections::HashMap<[u64; 3], Vec3> = outside.iter().map(|(p, n)| (p.map(f64::to_bits), n.map(|x| -x))).collect();
         let thick = everywhere(&at, |p| thickness(&solid, p, ways[&p.map(f64::to_bits)], 4.0 * wall));
         // What is thin only as the rim of a hole is no thin wall.
-        let own = if p.name == LID { [OPENINGS, BELOW, LID_HOLES] } else { [OPENINGS, ABOVE, BASE_HOLES] };
-        let cutters: Vec<Node> = own.into_iter().filter(|n| scene.define.iter().any(|d| d.name == *n)).map(uses).collect();
+        let cutters = &cutters[usize::from(p.name == LID)];
         let thin: Vec<usize> = (0..at.len()).filter(|i| thick[*i] < wall - SLACK).collect();
-        let rims = if thin.is_empty() || cutters.is_empty() {
-            vec![false; thin.len()]
-        } else {
+        let rims = if let (false, Some(cutters)) = (thin.is_empty(), cutters) {
             let samples: Vec<Sample> = thin.iter().map(|&i| Sample { at: at[i], out: outside[i].1, thick: thick[i] }).collect();
-            rims(&samples, |points| super::measure(kernel, doc, bodies, &union(cutters.clone()), points), |points| super::measure(kernel, doc, bodies, &uses(SKIN), points))?
+            rims(&samples, |points| measure(cutters, points), |points| measure(&skin, points))?
+        } else {
+            vec![false; thin.len()]
         };
         let rims: std::collections::HashSet<usize> = thin.into_iter().zip(rims).filter(|(_, rim)| *rim).map(|(i, _)| i).collect();
         if let Some((i, least)) = thick.iter().copied().enumerate().filter(|(i, _)| !rims.contains(i)).min_by(|a, b| a.1.total_cmp(&b.1)) {
@@ -168,9 +180,8 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
     let part = |n: &&str| super::body_named(doc, bodies, n).and_then(|b| Ok((super::title(b, n), mesh_of(kernel, b)?)));
     let parts: Vec<(String, Mesh)> = names.iter().map(part).collect::<Result<_, _>>()?;
     if !parts.is_empty() {
-        let hollow = doc.measured_tree(bodies, &uses(INSIDE))?;
         let cell = doc.scene_cell().unwrap_or(Ok(0.0))?;
-        let (mesh, _) = fission_kernel::Kernel::mesh_scene(kernel, &hollow, crate::app::EXPORT_TOLERANCE, cell).map_err(|e| format!("the case has no inside: {e}"))?;
+        let (mesh, _) = fission_kernel::Kernel::mesh_scene(kernel, &inside, crate::app::EXPORT_TOLERANCE, cell).map_err(|e| format!("the case has no inside: {e}"))?;
         let hollow = Field::sampled(&mesh, 0.0)?;
         for (name, mesh) in &parts {
             let points = sample(mesh, 40_000);

@@ -87,6 +87,8 @@ impl<K: Kernel> Hybrid<K> {
                 }
                 all
             }
+            Tree::Shared(shared) => self.reach(&shared.node, dir)?,
+            Tree::Measured { node, .. } => self.reach(node, dir)?,
             Tree::Grow { node, by } if *by >= 0.0 => {
                 let (lo, hi) = self.reach(node, dir)?;
                 (lo - by, hi + by)
@@ -134,6 +136,8 @@ impl<K: Kernel> Hybrid<K> {
                 kept.push(([x, y], loops.clone()));
                 out.extend(loops);
             }
+            Tree::Shared(shared) => self.outlines(&shared.node, x, y, out)?,
+            Tree::Measured { node, .. } => self.outlines(node, x, y, out)?,
             Tree::Moved { node, by } => self.outlines_moved(node, by, x, y, out)?,
             Tree::Beside { node, of, side, frame } => self.outlines_moved(node, &self.beside(of, *side, frame)?, x, y, out)?,
             Tree::Combine { op: BooleanOp::Union, nodes } if nodes.iter().skip(1).all(|(_, blend)| *blend == 0.0) => {

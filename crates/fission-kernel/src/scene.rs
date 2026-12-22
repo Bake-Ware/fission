@@ -9,6 +9,9 @@
 //! a bore cut from a field skin is the B-rep bore, not the field mesher's
 //! guess at it.
 
+use std::any::Any;
+use std::sync::{Arc, OnceLock};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{BooleanOp, Profile, Vec3};
@@ -218,6 +221,11 @@ pub enum Tree<S> {
     /// Always a field: a B-rep solid is taken as its recipe, or measured
     /// from its mesh.
     Grow { node: Box<Tree<S>>, by: f64 },
+    /// The node as the one solid it looks like from outside: its surface is
+    /// meshed, with cells this size, and depths in it are measured from
+    /// that. Without it, a join is only as deep as the deepest of its
+    /// pieces, so hollowing one leaves walls where they meet.
+    Measured { node: Box<Tree<S>>, cell: f64 },
     /// A shape built as a B-rep solid, so its sharp seams are cut exactly:
     /// an extrusion, a full or partial revolve, or a box, none of them rounded.
     Exact(Shape),
@@ -231,6 +239,27 @@ pub enum Tree<S> {
     /// Grown by `by` where it touches `near`, easing off to nothing `reach`
     /// mm away from it.
     Swell { node: Box<Tree<S>>, near: Box<Near<S>>, by: f64, reach: f64 },
+    /// A node used in several places, so what it is made into is made once.
+    Shared(Arc<Shared<S>>),
+}
+
+/// See [`Tree::Shared`].
+#[derive(Debug)]
+pub struct Shared<S> {
+    pub node: Tree<S>,
+    /// What a kernel made of it, for the kernel to keep.
+    pub made: OnceLock<Box<dyn Any + Send + Sync>>,
+}
+
+impl<S> Tree<S> {
+    /// To use in several places, by cloning it.
+    pub fn shared(self) -> Tree<S> {
+        match self {
+            // There is nothing to save on these.
+            Tree::Shared(_) | Tree::Solid(_) | Tree::Shape(_) | Tree::Exact(_) => self,
+            node => Tree::Shared(Arc::new(Shared { node, made: OnceLock::new() })),
+        }
+    }
 }
 
 /// A node's outline as seen along a direction, made into a solid with

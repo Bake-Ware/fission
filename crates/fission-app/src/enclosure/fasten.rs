@@ -446,7 +446,7 @@ fn reach(m: &Maker, node: &Node, dir: Vec3) -> Result<(f64, f64), String> {
     if *node == uses(PARTS) {
         m.things.iter().for_each(|t| take(&t.mesh));
     } else {
-        let tree = m.doc.measured_tree(m.bodies, node)?;
+        let tree = m.tree(node)?;
         let (mesh, _) = fission_kernel::Kernel::mesh_scene(m.kernel, &tree, crate::worker::DISPLAY_TOLERANCE, 0.0).map_err(|e| format!("the skin: {e}"))?;
         take(&mesh);
     }
@@ -554,7 +554,7 @@ fn posts_inside(m: &mut Maker, split: &Split) -> Result<Vec<Post>, String> {
     let r = radius(m.options).expect("something is to hold it shut");
     let up = m.up();
     let (base, lid) = least_heights(m.options, m.value(WALL));
-    let tree = m.doc.measured_tree(m.bodies, &uses(SKIN))?;
+    let tree = m.tree(&uses(SKIN))?;
     let (mesh, _) = fission_kernel::Kernel::mesh_scene(m.kernel, &tree, crate::worker::DISPLAY_TOLERANCE, 0.0).map_err(|e| format!("the skin: {e}"))?;
     let (lo, hi) = m.bounds([&mesh]).ok_or("the skin is empty")?;
     const CELL: f64 = 1.0;

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub mod scene;
-pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, Shape, Tree};
+pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, Shape, Shared, Tree};
 
 pub type Vec3 = [f64; 3];
 

@@ -1,6 +1,8 @@
 //! The field tree: solids and operations as one distance function.
 
+use std::cell::RefCell;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use fission_kernel::{BooleanOp, FaceHint, Isometry, Mesh, Profile, Vec3};
@@ -101,6 +103,50 @@ enum Node {
     Cuboid { center: Vec3, half: Vec3, round: f64 },
     Ellipsoid { center: Vec3, radii: Vec3 },
     Tube(Arc<Tube>),
+    /// `a`, but how deep a point is in it is measured from a mesh of its
+    /// surface.
+    Measured { a: Field, mesh: Arc<MeshSdf> },
+    /// One used in several places of a tree, which looks at the same point
+    /// again and again: it is worked out once.
+    Shared { a: Field, id: usize },
+}
+
+/// What the shared fields last said, and where, on this thread.
+struct Seen {
+    id: usize,
+    p: Vec3,
+    value: Option<f64>,
+    look: Option<(f64, Vec3)>,
+    guard: Option<f64>,
+}
+
+const SEEN: usize = 64;
+
+thread_local! {
+    static LAST: RefCell<Vec<Seen>> = RefCell::new((0..SEEN).map(|_| Seen { id: 0, p: [f64::NAN; 3], value: None, look: None, guard: None }).collect());
+}
+
+/// What `of` keeps for the shared field `id` at `p`, else what `make` says.
+fn once<T: Copy>(id: usize, p: Vec3, of: impl Fn(&mut Seen) -> &mut Option<T>, make: impl FnOnce() -> T) -> T {
+    let known = LAST.with_borrow_mut(|seen| {
+        let seen = &mut seen[id % SEEN];
+        if seen.id != id || seen.p != p {
+            *seen = Seen { id, p, value: None, look: None, guard: None };
+        }
+        *of(seen)
+    });
+    known.unwrap_or_else(|| {
+        let value = make();
+        // Something else may have taken the place meanwhile.
+        LAST.with_borrow_mut(|seen| {
+            let seen = &mut seen[id % SEEN];
+            if seen.id != id || seen.p != p {
+                *seen = Seen { id, p, value: None, look: None, guard: None };
+            }
+            *of(seen) = Some(value);
+        });
+        value
+    })
 }
 
 /// A sketch plane's axes.
@@ -564,6 +610,7 @@ fn bounds_of(node: &Node) -> Box3 {
         Node::Sphere { center, radius } => Some((center.map(|c| c - radius), center.map(|c| c + radius))),
         Node::RoundCone { a, b, ra, rb } => box_of([a.map(|c| c - ra), a.map(|c| c + ra), b.map(|c| c - rb), b.map(|c| c + rb)]),
         Node::Cuboid { center, half, .. } => Some((std::array::from_fn(|k| center[k] - half[k]), std::array::from_fn(|k| center[k] + half[k]))),
+        Node::Shared { a, .. } | Node::Measured { a, .. } => a.bounds(),
     }
 }
 
@@ -578,6 +625,14 @@ fn meeting(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> Box3 {
 fn widened((lo, hi): (Vec3, Vec3), by: f64) -> (Vec3, Vec3) {
     let middle = |k: usize| (lo[k] + hi[k]) / 2.0;
     (std::array::from_fn(|k| (lo[k] - by).min(middle(k))), std::array::from_fn(|k| (hi[k] + by).max(middle(k))))
+}
+
+/// How much a [`Node::Measured`] goes by its mesh, so deep: not at all by
+/// the surface, which stays as smooth as it was, and wholly from there down.
+fn under(deep: f64) -> f64 {
+    const FROM: f64 = 0.05;
+    const TO: f64 = 0.35;
+    ((-deep - FROM) / (TO - FROM)).clamp(0.0, 1.0)
 }
 
 /// A swelling's value before scaling, and how much steeper than a distance
@@ -603,7 +658,7 @@ impl Field {
                 all.and_then(|all| box_of(all.into_iter().flat_map(|(lo, hi)| [lo, hi])))
             }
             Node::Blend { parts, .. } => parts[0].0.reach,
-            Node::Bool { a, .. } | Node::Shell { a, .. } => a.0.reach,
+            Node::Bool { a, .. } | Node::Shell { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } => a.0.reach,
             Node::Moved { a, there, .. } => a.0.reach.and_then(|r| box_of(corners(r).map(|c| there.apply(c)))),
             Node::Grow { a, by } => a.0.reach.map(|r| widened(r, by.max(0.0))),
             // Its value is scaled down where it swells.
@@ -613,13 +668,13 @@ impl Field {
         let steepness = match &node {
             Node::Bool { a, b, edge, .. } => if *edge == Edge::Sharp { 1.0f64 } else { 3.0 }.max(a.0.steepness).max(b.0.steepness),
             Node::Blend { parts, .. } => parts.iter().map(|f| f.0.steepness).fold(3.0, f64::max),
-            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } => a.0.steepness,
+            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } => a.0.steepness,
             Node::Swell { a, near, by, reach } => 2.0 * swell_slope(a, near, *by, *reach),
             _ => 1.0,
         };
         let joined = match &node {
-            Node::Bool { .. } | Node::Blend { .. } => true,
-            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Swell { a, .. } => a.0.joined,
+            Node::Bool { .. } | Node::Blend { .. } | Node::Measured { .. } => true,
+            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Swell { a, .. } | Node::Shared { a, .. } => a.0.joined,
             _ => false,
         };
         Field(Arc::new(Built { node, bounds, reach, steepness, joined }))
@@ -701,6 +756,15 @@ impl Field {
             return (x, Some(g));
         }
         (self.eval(p), None)
+    }
+
+    /// To use in several places of a tree, by cloning it.
+    pub fn shared(self) -> Field {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        match &self.0.node {
+            Node::Shared { .. } | Node::Empty | Node::Sphere { .. } | Node::Cuboid { .. } => self,
+            _ => Field::new(Node::Shared { a: self, id: NEXT.fetch_add(1, Ordering::Relaxed) }),
+        }
     }
 
     /// No solid at all.
@@ -799,6 +863,18 @@ impl Field {
         Ok(Field::new(Node::Sampled { mesh: Arc::new(MeshSdf::new(mesh)?), off }))
     }
 
+    /// The same solid, but how deep a point is in it is measured from a mesh
+    /// of its surface with cells of this size, not from its pieces: a join
+    /// reads no deeper than the deepest of them, and steps where an eased
+    /// seam begins.
+    pub fn measured(&self, cell: f64) -> Result<Field, String> {
+        let mesh = crate::mesh::build(self, cell);
+        if mesh.indices.is_empty() {
+            return Err("there is nothing in it to measure".into());
+        }
+        Ok(Field::new(Node::Measured { a: self.clone(), mesh: Arc::new(MeshSdf::new(&mesh)?) }))
+    }
+
     /// The distance to one face of a mesh, with no inside.
     pub fn face(mesh: &Mesh, face: u32) -> Result<Field, String> {
         Ok(Field::new(Node::Sampled { mesh: Arc::new(MeshSdf::face(mesh, face)?), off: 0.0 }))
@@ -823,7 +899,7 @@ impl Field {
             Node::Sampled { off, .. } => *off,
             Node::Bool { a, b, .. } | Node::Swell { a, near: b, .. } => a.off().max(b.off()),
             Node::Blend { parts, .. } => parts.iter().map(Field::off).fold(0.0, f64::max),
-            Node::Shell { a, .. } | Node::Grow { a, .. } => a.off(),
+            Node::Shell { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } => a.off(),
             Node::Moved { a, scale, .. } => scale * a.off(),
             _ => 0.0,
         }
@@ -887,6 +963,9 @@ impl Field {
             Node::Moved { a, back, there, scale } => a.eased(edge.scaled(1.0 / scale)).moved(*back, *there, *scale),
             Node::Grow { a, by } => Field::new(Node::Grow { a: a.eased(edge), by: *by }),
             Node::Swell { a, near, by, reach } => a.eased(edge).swollen(near, *by, *reach),
+            Node::Shared { a, .. } => a.eased(edge).shared(),
+            // Its edges are its surface's, which is made already.
+            Node::Measured { .. } => self.clone(),
         }
     }
 
@@ -971,6 +1050,15 @@ impl Field {
             }
             Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii).0,
             Node::Tube(tube) => tube.distance(p).0,
+            Node::Shared { a, id } => once(*id, p, |s| &mut s.value, || a.eval(p)),
+            Node::Measured { a, mesh } => {
+                let deep = mesh.distance(p).0;
+                match under(deep) {
+                    0.0 => a.eval(p),
+                    1.0 => deep,
+                    t => (1.0 - t) * a.eval(p).min(0.0) + t * deep,
+                }
+            }
             Node::Sphere { center, radius } => fission_kernel::dist(p, *center) - radius,
             Node::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb).0,
             Node::Cuboid { center, half, round } => {
@@ -1027,6 +1115,18 @@ impl Field {
             Node::Sampled { mesh, .. } => mesh.distance(p),
             Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii),
             Node::Tube(tube) => tube.distance(p),
+            Node::Shared { a, id } => once(*id, p, |s| &mut s.look, || a.look(p)),
+            Node::Measured { a, mesh } => {
+                let (deep, down) = mesh.distance(p);
+                match under(deep) {
+                    0.0 => a.look(p),
+                    1.0 => (deep, down),
+                    t => {
+                        let (x, g) = a.look(p);
+                        ((1.0 - t) * x.min(0.0) + t * deep, add_scaled(g, sub(down, g), t))
+                    }
+                }
+            }
             Node::Sphere { center, .. } => (self.eval(p), away(p, *center)),
             Node::RoundCone { a, b, ra, rb } => round_cone(p, *a, *b, *ra, *rb),
             Node::Cuboid { center, half, round } => {
@@ -1091,6 +1191,7 @@ impl Field {
                 flip * eased_guard(Field::sides(parts, *op, p, *radius, |f| (f.guard(p), None)).iter().map(|s| s.2), Edge::Round(*radius))
             }
             Node::Moved { a, back, scale, .. } => scale * a.guard(back.apply(p)),
+            Node::Shared { a, id } => once(*id, p, |s| &mut s.guard, || a.guard(p)),
             // These set their surface by the value itself, away from where
             // it is zero, so how fast it changes counts, eased or not.
             Node::Shell { a, .. } | Node::Grow { a, .. } => self.eval(p) / a.steepness(),
@@ -1423,5 +1524,32 @@ mod tests {
             }
             assert!(off * 100 <= count, "{name}: {off} of {count} slopes are off");
         }
+    }
+
+    #[test]
+    fn a_measured_join_is_as_deep_as_it_looks() {
+        let block = |lo: [f64; 2], hi: [f64; 2], high: f64| Field::extrude(&Profile::rect(Plane::XY, lo, hi), high).unwrap();
+        let parts = vec![block([-20.0, -20.0], [20.0, 20.0], 13.0), block([5.0, -10.0], [40.0, 10.0], 30.0), block([-20.0, -20.0], [0.0, 0.0], 14.0)];
+        let join = Field::blended(parts, BooleanOp::Union, 6.0);
+        let whole = join.measured(0.5).unwrap();
+        // Half way down where two of them meet, the join says less.
+        let p = [12.0, 3.37, 7.0];
+        assert!((whole.eval(p) + 7.0).abs() < 0.05, "{}", whole.eval(p));
+        assert!(join.eval(p) > -6.7, "{}", join.eval(p));
+        // The surface is the join's own, and so is the outside.
+        for p in [[12.0, 3.37, 31.0], [-25.0, 3.0, 5.0], [1.0, 1.0, 16.5], [6.0, 14.0, 17.0]] {
+            assert_eq!(whole.eval(p), join.eval(p), "{p:?}");
+        }
+        // It changes no faster than a distance all the way in.
+        let mut last = f64::NAN;
+        for i in 0..400 {
+            let d = whole.eval([6.0, 12.0, 20.0 - 0.05 * i as f64]);
+            assert!(last.is_nan() || (d - last).abs() < 0.1 || d > 0.0, "{i}: {last} to {d}");
+            last = d;
+        }
+        // And what is left of it, hollowed, is one shell round one hollow.
+        let mesh = crate::mesh::build(&whole.shell(2.0, &[]), 0.5);
+        let solid = crate::meshbool::MeshSolid::new(&mesh).unwrap();
+        assert_eq!((solid.pieces(), solid.genus()), (2, -1));
     }
 }
