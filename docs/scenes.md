@@ -87,6 +87,12 @@ apart, so the file stays manifold. `render` and the viewport show the scene in p
 bodies it takes in; hide **Scene** in the browser to see and pick those
 bodies. STEP is refused for a scene: it is a mesh.
 
+[Library parts](parts.md) never become print. Named in a `Union`, a part is
+left out; as a tool of a `Cut` it cuts, but with no clearance, so cut with a
+`Pocket` body instead. Where nothing but a part would be left, as in
+`Cut(from: Body("Board"), ...)` or in an `Intersect`, export says so and
+stops.
+
 ## Not yet
 
 - Fields that read B-rep geometry live: distance from a body's face, keep-out

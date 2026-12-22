@@ -10,7 +10,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/100%25-Rust-f74c00?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-OpenCascade%207.8-1d6cff?style=for-the-badge">
   <img alt="GPU" src="https://img.shields.io/badge/render-wgpu-7c8cff?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-207%20passing-2ea043?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-256%20passing-2ea043?style=for-the-badge">
   <img alt="f3d" src="https://img.shields.io/badge/opens-.f3d%20timelines-ff5ecd?style=for-the-badge">
 </p>
 
@@ -246,6 +246,26 @@ How the tree works and what each seam is done as: [docs/scenes.md](docs/scenes.m
 
 ---
 
+## 🔩 Real parts to design around
+
+A housing needs the actual board in the model. `fission-app parts` keeps a library of real modules, saved from STEP files found anywhere: fetch one once and it is there for every design.
+
+```sh
+fission-app parts search xiao                    # the library, makers' files, KiCad and Adafruit in one go
+fission-app parts get maker:xiao-esp32s3
+fission-app parts add ~/Downloads/switch.step --name "Cherry MX switch" --alias "mx switch"
+fission-app parts place tray.fission xiao-esp32s3 --at 0,0,2 --pocket 0.3   # with 0.3 mm to spare
+```
+
+- **Never printed.** Parts show in the viewport, renders, measurements and interference checks, and stay out of every export unless you pass `--include-parts`.
+- **Honest about trust.** Only files from the maker, or parts checked with calipers, count as verified. Anything else warns when it is placed or exported, and stated sizes are compared with the geometry.
+- **Reproducible.** A design names a part by id and file hash. On a machine without it, the design still opens and the error gives the exact command that fetches it.
+- **Not in this repo.** Part files keep their own licences and live in `~/.local/share/fission/parts`.
+
+Sources, trust, pockets and the manifest: [docs/parts.md](docs/parts.md).
+
+---
+
 ## 🔬 Opening Fusion `.f3d` files
 
 Fission reads `.f3d` archives on two levels:
@@ -275,6 +295,7 @@ flowchart LR
     F["fission-f3d<br/>.f3d zip · B-rep · timeline"] --> M
     F --> O
     CLI["fission-app export<br/>headless"] --> M
+    P["fission-parts<br/>library · search · sources"] --> M
 ```
 
 | Crate | What it does |
@@ -284,6 +305,7 @@ flowchart LR
 | `fission-field` | Field bodies: exact distance to sketch profiles, booleans and blends as one distance function, a sharp-edge mesher, `Hybrid<K>`, which adds them to any kernel, and scenes: field shapes and B-rep bodies as one watertight mesh, with exact mesh booleans (pure Rust) |
 | `fission-sketch` | 2D sketches: constraints, Levenberg–Marquardt solver, profile detection, trim / offset / fillet (pure Rust) |
 | `fission-model` | Document, feature timeline, regeneration, typed expressions and parameters, undo, `.fission` I/O, f3d replay |
+| `fission-parts` | The library of real parts: manifests, trust, search, and the sources they are fetched from (pure Rust) |
 | `fission-f3d` | Fusion `.f3d` reader: zip (including zstd), ShapeManager B-rep decoding, timeline decoding (pure Rust) |
 | `fission-app` | egui + wgpu app, kernel worker process, headless CLI export |
 | `kernel-lab` | Scratch experiments against the real kernel |
@@ -312,7 +334,7 @@ Fission contains **no Autodesk code, icons, assets or text**. The UI was rebuilt
 cargo test --release --workspace --exclude opencascade
 ```
 
-There are 207 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, watertight STL and 3MF), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
+There are 256 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, watertight STL and 3MF), the parts library (search, trust, offline and rate-limited sources on a fake network, prints that never contain a part), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
 
 `tools/stl/check_stl.py` checks that an exported mesh is printable: closed, consistently oriented, with its volume and bounding box. `tools/stl/flatten_orca.py` resolves OrcaSlicer preset inheritance so the slicer CLI can run in CI.
 
