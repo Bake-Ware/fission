@@ -152,6 +152,8 @@ const ABOVE: &str = "Case above the split";
 const BELOW: &str = "Case below the split";
 const IN_BASE: &str = "Case base inside";
 const IN_LID: &str = "Case lid inside";
+const BASE_HOLES: &str = "Case base holes";
+const LID_HOLES: &str = "Case lid holes";
 pub const BASE: &str = "Base";
 pub const LID: &str = "Lid";
 
@@ -354,18 +356,26 @@ impl Maker<'_> {
     fn knob(&mut self, name: &str, value: Option<f64>, default: f64, label: &str, (min, max, step): (f64, f64, f64)) {
         let place = self.doc.parameters.iter_mut().find(|p| p.name == name);
         let expression = |v: f64| format!("{} mm", tidy(v));
+        // What was planned is noted, to tell it from what somebody chose.
+        let planned = |text: &str| format!("as planned: {text}");
         // A value past the range makes the range wider: it was asked for.
         let now = value.unwrap_or(default);
         let knob = |now: f64| Knob { label: label.into(), min: tidy(min.min(now)), max: tidy(max.max(now)), step, group: "Case".into() };
         match place {
             Some(p) => {
                 if let Some(v) = value {
-                    p.expression = expression(v);
+                    (p.expression, p.comment) = (expression(v), String::new());
+                } else if p.comment == planned(&p.expression) {
+                    p.expression = expression(default);
+                    p.comment = planned(&p.expression);
                 }
                 let kept = p.expression.trim_end_matches("mm").trim().parse().unwrap_or(now);
                 p.knob = Some(knob(kept));
             }
-            None => self.doc.parameters.push(Parameter { name: name.into(), expression: expression(now), quantity: Quantity::Length, comment: String::new(), knob: Some(knob(now)) }),
+            None => {
+                let comment = if value.is_none() { planned(&expression(now)) } else { String::new() };
+                self.doc.parameters.push(Parameter { name: name.into(), expression: expression(now), quantity: Quantity::Length, comment, knob: Some(knob(now)) })
+            }
         }
     }
 
@@ -464,7 +474,9 @@ fn gather(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], options: &O
 
 /// Make the case and put it in the design as its scene.
 pub fn make(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], options: &Options) -> Result<(Document, Report), String> {
-    if doc.scene.is_some() && !is_case(doc) && !options.replace {
+    // One that only defines nodes prints nothing yet, and they are kept.
+    let prints = |s: &Scene| !s.pieces.is_empty() || s.root != Scene::default().root;
+    if doc.scene.as_ref().is_some_and(prints) && !is_case(doc) && !options.replace {
         return Err("the design already has a scene, which the case would replace: --replace does that, or save the case to another file with --out".into());
     }
     for (what, v) in [("wall", options.wall), ("clearance", options.clearance), ("corner", options.corner), ("blend", options.blend)] {
@@ -567,12 +579,20 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
             piece("Case", node, up);
         }
         Some(split) => {
-            let node = cut(shell(&mut m, IN_BASE, in_base), [vec![uses(ABOVE)], split.base_cuts.clone(), cutters.clone()].concat());
+            let mut holes = |name: &str, cuts: &[Node]| {
+                if cuts.is_empty() {
+                    return vec![];
+                }
+                m.define(name, union(cuts.to_vec()));
+                vec![uses(name)]
+            };
+            let (base_holes, lid_holes) = (holes(BASE_HOLES, &split.base_cuts), holes(LID_HOLES, &split.lid_cuts));
+            let node = cut(shell(&mut m, IN_BASE, in_base), [vec![uses(ABOVE)], base_holes, cutters.clone()].concat());
             piece(BASE, node, up);
             let lid = cut(shell(&mut m, IN_LID, in_lid), vec![uses(BELOW)]);
             // What goes down into the base is joined on after the cut.
             let whole = if split.reaching.is_empty() { lid } else { union([vec![lid], split.reaching.clone()].concat()) };
-            piece(LID, cut(whole, [split.lid_cuts.clone(), cutters].concat()), down);
+            piece(LID, cut(whole, [lid_holes, cutters].concat()), down);
         }
     }
     m.doc.scene.as_mut().unwrap().pieces = pieces;

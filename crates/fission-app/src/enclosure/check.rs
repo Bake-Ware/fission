@@ -10,7 +10,7 @@ use fission_model::{Body, Document};
 use serde::{Deserialize, Serialize};
 
 use super::raster::{flipped, Heights};
-use super::{along, dot, mesh_of, say, tidy, uses, Vec3, BASE, CLEARANCE, INSIDE, LID, PARTS, SKIN, WALL};
+use super::{along, dot, mesh_of, say, tidy, union, uses, Vec3, ABOVE, BASE, BASE_HOLES, BELOW, CLEARANCE, INSIDE, LID, LID_HOLES, OPENINGS, PARTS, SKIN, WALL};
 use crate::app::{Geometry, Solid};
 use crate::worker::Printed;
 
@@ -140,7 +140,18 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
         // The way in goes with the point: found again by its place.
         let ways: std::collections::HashMap<[u64; 3], Vec3> = outside.iter().map(|(p, n)| (p.map(f64::to_bits), n.map(|x| -x))).collect();
         let thick = everywhere(&at, |p| thickness(&solid, p, ways[&p.map(f64::to_bits)], 4.0 * wall));
-        if let Some((i, least)) = thick.iter().copied().enumerate().min_by(|a, b| a.1.total_cmp(&b.1)) {
+        // What is thin only as the rim of a hole is no thin wall.
+        let own = if p.name == LID { [OPENINGS, BELOW, LID_HOLES] } else { [OPENINGS, ABOVE, BASE_HOLES] };
+        let cutters: Vec<Node> = own.into_iter().filter(|n| scene.define.iter().any(|d| d.name == *n)).map(uses).collect();
+        let thin: Vec<usize> = (0..at.len()).filter(|i| thick[*i] < wall - SLACK).collect();
+        let rims = if thin.is_empty() || cutters.is_empty() {
+            vec![false; thin.len()]
+        } else {
+            let samples: Vec<Sample> = thin.iter().map(|&i| Sample { at: at[i], out: outside[i].1, thick: thick[i] }).collect();
+            rims(&samples, |points| super::measure(kernel, doc, bodies, &union(cutters.clone()), points), |points| super::measure(kernel, doc, bodies, &uses(SKIN), points))?
+        };
+        let rims: std::collections::HashSet<usize> = thin.into_iter().zip(rims).filter(|(_, rim)| *rim).map(|(i, _)| i).collect();
+        if let Some((i, least)) = thick.iter().copied().enumerate().filter(|(i, _)| !rims.contains(i)).min_by(|a, b| a.1.total_cmp(&b.1)) {
             (piece.wall, piece.thinnest_at) = (Some(tidy(least)), Some(at[i].map(tidy)));
             if least < wall - SLACK {
                 out.problems.push(format!("{}'s wall is only {} mm thick at {}, not {}", p.name, say(least), spot(at[i]), say(wall)));
@@ -180,6 +191,30 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
     assembly(kernel, &frame, &parts, printed, &mut out);
     out.fits = out.problems.is_empty();
     Ok(out)
+}
+
+/// Somewhere on a piece's outside: the way out there, and how thick it is.
+struct Sample {
+    at: Vec3,
+    out: Vec3,
+    thick: f64,
+}
+
+/// Which of these thin places are the rim of a hole: where the side of a
+/// cut comes out through the skin, on a wall it isn't square to, there is
+/// always a thin edge. A cut that runs along under the skin is not that. To
+/// tell, go to the nearest place on the cut and from there straight out to
+/// the skin: by a rim that ends much nearer the cut than it started.
+fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, skin: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>) -> Result<Vec<bool>, String> {
+    const H: f64 = 1e-3;
+    let near: Vec<Vec3> = samples.iter().flat_map(|s| (0..4).map(|k| std::array::from_fn(|i| s.at[i] + if k == i + 1 { H } else { 0.0 }))).collect();
+    let d = cut(&near)?;
+    let nearest: Vec<Vec3> = samples.iter().zip(d.chunks_exact(4)).map(|(s, d)| std::array::from_fn(|k| s.at[k] - d[0] * (d[k + 1] - d[0]) / H)).collect();
+    let deep = skin(&nearest)?;
+    let over: Vec<Vec3> = samples.iter().zip(&nearest).zip(deep).map(|((s, p), deep)| along(*p, s.out, -deep)).collect();
+    let left = cut(&over)?;
+    // Else something other than a cut made it thin.
+    Ok(samples.iter().zip(d.chunks_exact(4)).zip(left).map(|((s, d), left)| d[0] <= s.thick + SLACK && left < 0.6 * d[0].max(0.02)).collect())
 }
 
 /// A triangle's middle and its normal, unless it is a sliver.

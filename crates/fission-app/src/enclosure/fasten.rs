@@ -372,14 +372,14 @@ fn slab(from: f64, to: f64) -> Shape {
 
 /// How high a base must be at least, from the split down to where the case
 /// stands, and a lid from there up.
-fn least_heights(options: &Options) -> (f64, f64) {
+fn least_heights(options: &Options, wall: f64) -> (f64, f64) {
     let lip = options.lip.max(0.0) + 1.0;
     match &options.fasten {
         Fasten::Screws(size) => {
             let s = Stack::of(Screw::named(size).expect("the size was checked"));
             ((s.base + s.screw.nut_height + 0.8).max(lip), s.lid + s.screw.head_height)
         }
-        Fasten::Snaps => ((snap::SHALLOWEST + snap::TIP + PAST_NUT + 1.2).max(lip), 3.0),
+        Fasten::Snaps => ((snap::SHALLOWEST + snap::TIP + PAST_NUT + wall).max(lip), 3.0),
         Fasten::None => (lip, 1.0),
     }
 }
@@ -398,21 +398,39 @@ pub fn plan(m: &mut Maker) -> Result<Vec3, String> {
         return Err("--split-normal leans over so far that the lid couldn't come off upwards (60 degrees from --up at most)".into());
     }
     let grown = m.options.skin.is_none() && m.options.size.is_none();
-    let (bottom, height) = reach(m, &anchor(m), normal)?;
+    let up = m.up();
+    let (ground, height) = reach(m, &anchor(m), up)?;
     let wall = m.value(WALL);
     // Outside the anchor, a grown case still has its clearance and wall.
     let beyond = if grown { wall + m.value(CLEARANCE) } else { 0.0 };
-    let (base, lid) = least_heights(m.options);
+    let (base, lid) = least_heights(m.options, wall);
     let (low, high) = (base - beyond, height + beyond - lid);
-    let mut ports: Vec<f64> = super::openings::side_ports(m).iter().map(|p| dot(*p, normal) - bottom).collect();
+    // All of that is how high it is over the middle, along `up`: a split
+    // that leans is higher on one side and lower on the other.
+    let middle = middle(m, &anchor(m))?;
+    let middle = along(middle, up, ground - dot(middle, up));
+    let slope = dot(up, normal);
+    let mut ports: Vec<f64> = super::openings::side_ports(m).iter().map(|p| dot(std::array::from_fn(|k| p[k] - middle[k]), normal) / slope).collect();
     ports.sort_by(f64::total_cmp);
     let from = if ports.is_empty() { height / 2.0 } else { ports[ports.len() / 2] };
-    let default = tidy(((from.min(high).max(low)) * 20.0).round() / 20.0);
-    m.knob(SPLIT, m.options.split, default, "Split height", (tidy(low.min(high)).max(-beyond + wall), tidy(high.max(low)), 0.1));
+    let lowest = dot(middle, normal) - reach(m, &anchor(m), normal)?.0;
+    let knob = |h: f64| tidy(((lowest + h * slope) * 20.0).round() / 20.0);
+    m.knob(SPLIT, m.options.split, knob(from.min(high).max(low)), "Split height", (knob(low.min(high).max(-beyond + wall)), knob(high.max(low)), 0.1));
     if low > high {
         m.report.warnings.push(format!("the case is {} mm high, which is too low for what holds it shut: that needs {} mm under the split and {} over it", say(height + 2.0 * beyond), say(base), say(lid)));
     }
     Ok(normal)
+}
+
+/// The middle of the box round a node.
+fn middle(m: &Maker, node: &Node) -> Result<Vec3, String> {
+    let axes = [m.across(), std::array::from_fn(|r| m.frame.turn[r][1]), m.up()];
+    let mut out = [0.0; 3];
+    for axis in axes {
+        let (lo, size) = reach(m, node, axis)?;
+        out = along(out, axis, lo + size / 2.0);
+    }
+    Ok(out)
 }
 
 /// A node's lowest point along `dir`, and how far it goes on from there.
@@ -535,7 +553,7 @@ pub fn make(m: &mut Maker, split: &mut Split, posts: Vec<Post>) -> Result<(), St
 fn posts_inside(m: &mut Maker, split: &Split) -> Result<Vec<Post>, String> {
     let r = radius(m.options).expect("something is to hold it shut");
     let up = m.up();
-    let (base, lid) = least_heights(m.options);
+    let (base, lid) = least_heights(m.options, m.value(WALL));
     let tree = m.doc.measured_tree(m.bodies, &uses(SKIN))?;
     let (mesh, _) = fission_kernel::Kernel::mesh_scene(m.kernel, &tree, crate::worker::DISPLAY_TOLERANCE, 0.0).map_err(|e| format!("the skin: {e}"))?;
     let (lo, hi) = m.bounds([&mesh]).ok_or("the skin is empty")?;
