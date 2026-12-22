@@ -4,12 +4,12 @@
 //! a case round nothing: see [`super::Options::size`].)
 
 use fission_kernel::Isometry;
-use fission_model::scene::{Node, On, Piece, Shape};
+use fission_model::scene::{Named, Node, On, Piece, Shape};
 use fission_model::{Body, Document, Num, Scene};
 use serde::{Deserialize, Serialize};
 
 use super::fasten::Screw;
-use super::{column, cut, dir3, field, mm, mm3, place, rod, say, union, Report, Vec3, BASE, LID};
+use super::{column, cut, dir3, field, mm, mm3, place, rod, say, union, uses, Report, Vec3, BASE, HOOKS, LID};
 use crate::app::Solid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +43,7 @@ pub fn make(doc: &Document, bodies: &[Body<Solid>], what: &Alone) -> Result<(Doc
                     Node::Body(super::lasting_name(&doc, bodies, body))
                 }
                 (None, Some(s)) if s.pieces.is_empty() => s.root.clone(),
+                (None, Some(s)) if s.pieces.len() == 1 => s.pieces[0].node.clone(),
                 (None, Some(_)) => return Err("the scene is in several pieces already".into()),
                 (None, None) => return Err("the design has no scene, so say which body to split: --body NAME".into()),
             };
@@ -140,9 +141,22 @@ fn snap(doc: &mut Document, at: Vec3, wide: Option<Vec3>, deep: f64, report: &mu
     let up: Vec3 = up.try_into().map_err(|_| "the first piece's up isn't plain numbers".to_string())?;
     let parts = super::fasten::snap_alone(deep)?;
     let on = |node: Node| place(node, On::World, mm3(at), up, wide);
+    // Under one name with those there are, so a check knows that they bend.
+    let hook = on(parts.hook);
+    let known = match scene.define.iter_mut().find(|d| d.name == HOOKS) {
+        Some(Named { node: Node::Union { nodes, .. }, .. }) => {
+            nodes.push(hook);
+            true
+        }
+        Some(_) => return Err(format!("the scene's \"{HOOKS}\" isn't a Union, so this one can't join it")),
+        None => {
+            scene.define.push(Named { name: HOOKS.into(), node: union(vec![hook]) });
+            false
+        }
+    };
     let [base, lid] = &mut scene.pieces[..] else { unreachable!("there are two") };
     base.node = cut(union(vec![base.node.clone(), on(parts.base)]), vec![on(parts.slot)]);
-    lid.node = union(vec![lid.node.clone(), on(parts.lid), on(parts.hook)]);
+    lid.node = union([vec![lid.node.clone(), on(parts.lid)], if known { vec![] } else { vec![uses(HOOKS)] }].concat());
     report.made.push(format!("a snap hook from {} into {} at ({}, {}, {}), {} mm deep", lid.name, base.name, say(at[0]), say(at[1]), say(at[2]), say(deep)));
     Ok(())
 }

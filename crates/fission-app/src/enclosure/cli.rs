@@ -135,6 +135,7 @@ pub(super) fn options(f: &crate::Flags) -> Result<Options, String> {
         split: length(f, "split")?,
         split_normal: triple(f, "split-normal")?,
         whole: f.on("no-lid"),
+        open: f.on("open"),
         fasten: f.values.get("fasten").map_or(Ok(d.fasten), |s| Fasten::parse(s))?,
         count: f.num("count")?.unwrap_or(0),
         lip: length(f, "lip")?.unwrap_or(d.lip).max(0.0),
@@ -194,10 +195,7 @@ fn work(args: &[String]) -> Result<(String, bool), String> {
         return Err(format!("the case is saved in a .fission file: add --out NAME.fission (not '{output}')"));
     }
     let answer = kernel.enclosure(&doc, &task, checking || !f.on("no-check"))?;
-    let mut doc = Document::from_ron(&answer.doc).map_err(|e| e.to_string())?;
-    if step == Some("box") && f.on("open") {
-        open_top(&mut doc, triple(&f, "size")?.expect("a box has a size"))?;
-    }
+    let doc = Document::from_ron(&answer.doc).map_err(|e| e.to_string())?;
     let mut saved = String::new();
     if !checking {
         let text = doc.to_ron().map_err(|e| e.to_string())?;
@@ -222,19 +220,6 @@ fn work(args: &[String]) -> Result<(String, bool), String> {
         describe(&answer, &saved, exported.as_deref())
     };
     Ok((text, ok))
-}
-
-/// Take the top off a box made round nothing: everything over its walls'
-/// upper wall.
-fn open_top(doc: &mut Document, size: Vec3) -> Result<(), String> {
-    use fission_model::scene::{Node, On, Shape};
-    let scene = doc.scene.as_mut().ok_or("there is no box")?;
-    let piece = scene.pieces.first_mut().ok_or("there is no box")?;
-    let far = 400.0;
-    let over = Node::Exact(Shape::Box { center: super::mm3([0.0, 0.0, far / 2.0]), size: super::mm3([2.0 * far, 2.0 * far, far]), round: 0.0.into() });
-    let at = [0.0.into(), 0.0.into(), format!("{} - {}", say(size[2]), super::WALL).as_str().into()];
-    piece.node = super::cut(piece.node.clone(), vec![super::place(over, On::World, at, [0.0, 0.0, 1.0], None)]);
-    Ok(())
 }
 
 fn describe(a: &Answer, saved: &str, exported: Option<&str>) -> String {

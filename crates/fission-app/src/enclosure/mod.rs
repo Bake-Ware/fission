@@ -70,6 +70,8 @@ pub struct Options {
     pub split_normal: Option<Vec3>,
     /// No lid: one closed piece.
     pub whole: bool,
+    /// And its top taken off, for a `size` in one piece.
+    pub open: bool,
     pub fasten: Fasten,
     /// How many screws or snaps (0: as many as the size asks for).
     pub count: usize,
@@ -96,6 +98,7 @@ impl Default for Options {
             split: None,
             split_normal: None,
             whole: false,
+            open: false,
             fasten: Fasten::Screws("M2.5".into()),
             count: 0,
             lip: 2.5,
@@ -594,6 +597,15 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
     match split {
         None => {
             let inside = in_base.into_iter().chain(in_lid).collect();
+            if let (true, Some(size)) = (m.options.open, m.options.size) {
+                // All that is over the inside's ceiling.
+                const FAR: f64 = 400.0;
+                let over = Node::Exact(Shape::Box { center: mm3([0.0, 0.0, FAR / 2.0]), size: mm3([2.0 * FAR, 2.0 * FAR, FAR]), round: Num::ZERO });
+                let by = [Num::ZERO, Num::ZERO, format!("{} - {WALL}", say(size[2])).as_str().into()];
+                let over = Node::Move { node: Box::new(over), by, axis: mm3([0.0, 0.0, 1.0]), degrees: Num::ZERO, about: mm3([0.0; 3]) };
+                cutters.push(place(over, On::World, mm3([0.0; 3]), up, None));
+                m.report.made.push("open at the top".into());
+            }
             let node = cut(shell(&mut m, IN_BASE, inside), cutters);
             piece("Case", node, up);
         }
