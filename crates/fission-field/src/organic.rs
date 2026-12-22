@@ -3,17 +3,18 @@
 
 use fission_kernel::{dist, Vec3};
 
-use crate::field::round_cone;
+use crate::field::{away, round_cone};
 
 /// Exact distance from `p` to the ellipsoid `radii` about the origin,
-/// negative inside.
+/// negative inside,
+/// and which way it rises.
 ///
 /// The nearest point `x` has `p - x` along the surface's normal there, so
 /// `x[k] = r[k]² p[k] / (t + r[k]²)` for one `t`, the largest root of
 /// `Σ (r[k] p[k] / (t + r[k]²))² = 1`. That sum only falls, and is convex, to
 /// the right of its last pole, so Newton's steps from the left of the root
 /// walk up to it without passing it.
-pub fn ellipsoid(p: Vec3, radii: Vec3) -> f64 {
+pub fn ellipsoid(p: Vec3, radii: Vec3) -> (f64, Vec3) {
     let widest = radii[0].max(radii[1]).max(radii[2]);
     // A hair off the planes of symmetry, where a root can sit on a pole.
     let y = p.map(|x| x.abs().max(1e-9 * widest));
@@ -37,7 +38,10 @@ pub fn ellipsoid(p: Vec3, radii: Vec3) -> f64 {
     }
     let t = s - narrowest * narrowest;
     let off = |k: usize| y[k] * t / (s + past[k]);
-    (off(0).powi(2) + off(1).powi(2) + off(2).powi(2)).sqrt().copysign(t)
+    let distance = (off(0).powi(2) + off(1).powi(2) + off(2).powi(2)).sqrt().copysign(t);
+    // The surface's normal at the nearest point.
+    let out = away(std::array::from_fn(|k| (y[k] / (s + past[k])).copysign(p[k])), [0.0; 3]);
+    (distance, out)
 }
 
 /// A chain of round cones along a curve: each point is a ball, and
@@ -72,8 +76,8 @@ impl Link {
         Link { a, b, ra, rb, middle, reach: length / 2.0 + ra.max(rb) }
     }
 
-    fn distance(&self, p: Vec3) -> f64 {
-        if self.a == self.b { dist(p, self.a) - self.ra } else { round_cone(p, self.a, self.b, self.ra, self.rb) }
+    fn distance(&self, p: Vec3) -> (f64, Vec3) {
+        if self.a == self.b { (dist(p, self.a) - self.ra, away(p, self.a)) } else { round_cone(p, self.a, self.b, self.ra, self.rb) }
     }
 }
 
@@ -91,17 +95,21 @@ impl Tube {
     }
 
     /// Exact outside the chain; inside it reads short near where links meet.
-    pub fn distance(&self, p: Vec3) -> f64 {
+    /// And which way it rises.
+    pub fn distance(&self, p: Vec3) -> (f64, Vec3) {
         let near = |g: usize| dist(p, self.groups[g].0) - self.groups[g].1;
         let first = (0..self.groups.len()).min_by(|&a, &b| near(a).total_cmp(&near(b))).unwrap_or(0);
-        let mut best = f64::INFINITY;
+        let mut best = (f64::INFINITY, [0.0; 3]);
         for g in std::iter::once(first).chain((0..self.groups.len()).filter(|g| *g != first)) {
-            if near(g) >= best {
+            if near(g) >= best.0 {
                 continue;
             }
             for link in &self.links[g * GROUP..((g + 1) * GROUP).min(self.links.len())] {
-                if dist(p, link.middle) - link.reach < best {
-                    best = best.min(link.distance(p));
+                if dist(p, link.middle) - link.reach < best.0 {
+                    let here = link.distance(p);
+                    if here.0 < best.0 {
+                        best = here;
+                    }
                 }
             }
         }
@@ -146,12 +154,12 @@ mod tests {
         let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} vs {b}");
         for r in [[20.0, 12.0, 5.0], [3.0, 3.0, 30.0], [7.0, 7.0, 7.0]] {
             for p in [[0.0, 0.0, 0.0], [25.0, 0.0, 0.0], [1.0, 2.0, 0.5], [0.0, 0.0, 9.0], [10.0, 0.0, 0.0], [14.0, 9.0, -6.0], [0.0, -11.9, 0.0], [2.0, 2.0, 0.0]] {
-                close(ellipsoid(p, r), searched(p, r));
+                close(ellipsoid(p, r).0, searched(p, r));
             }
         }
         // On the surface.
-        close(ellipsoid([20.0, 0.0, 0.0], [20.0, 12.0, 5.0]), 0.0);
-        close(ellipsoid([20.0 * 0.6, 12.0 * 0.8, 0.0], [20.0, 12.0, 5.0]), 0.0);
+        close(ellipsoid([20.0, 0.0, 0.0], [20.0, 12.0, 5.0]).0, 0.0);
+        close(ellipsoid([20.0 * 0.6, 12.0 * 0.8, 0.0], [20.0, 12.0, 5.0]).0, 0.0);
     }
 
     #[test]
@@ -161,11 +169,11 @@ mod tests {
         for i in 0..200 {
             let t = i as f64;
             let p = [30.0 * (t * 0.7).sin(), 30.0 * (t * 1.3).cos(), 40.0 * (t * 0.31).sin()];
-            let all = points.windows(2).map(|w| round_cone(p, w[0].0, w[1].0, w[0].1, w[1].1)).fold(f64::INFINITY, f64::min);
-            assert_eq!(tube.distance(p), all);
+            let all = points.windows(2).map(|w| round_cone(p, w[0].0, w[1].0, w[0].1, w[1].1).0).fold(f64::INFINITY, f64::min);
+            assert_eq!(tube.distance(p).0, all);
         }
         // A ball that swallows the next is just the ball.
-        assert_eq!(Tube::new(&[([0.0; 3], 5.0), ([1.0, 0.0, 0.0], 1.0)]).distance([10.0, 0.0, 0.0]), 5.0);
-        assert_eq!(Tube::new(&[([0.0; 3], 5.0)]).distance([10.0, 0.0, 0.0]), 5.0);
+        assert_eq!(Tube::new(&[([0.0; 3], 5.0), ([1.0, 0.0, 0.0], 1.0)]).distance([10.0, 0.0, 0.0]).0, 5.0);
+        assert_eq!(Tube::new(&[([0.0; 3], 5.0)]).distance([10.0, 0.0, 0.0]).0, 5.0);
     }
 }

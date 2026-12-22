@@ -64,7 +64,7 @@ struct Crossing {
 /// Run `f` over `items` on every core, keeping their order, until `stop`.
 fn par_map<T: Sync, R: Send>(items: &[T], stop: Stop, f: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, Stopped> {
     /// Items a core takes at a time: few enough to share uneven work out.
-    const CHUNK: usize = 32;
+    const CHUNK: usize = 4;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32).min(items.len().div_ceil(CHUNK));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {
@@ -262,7 +262,7 @@ pub fn surface(field: &Field, cell: f64, stop: Stop) -> Result<Surface, Stopped>
     if stop() {
         return Err(Stopped);
     }
-    Ok(weld(positions, triangles, 0.02 * cell, cell))
+    Ok(weld(positions, triangles, 0.06 * cell, cell))
 }
 
 /// Merge vertices within `reach` of each other (several cells' vertices can
@@ -354,16 +354,72 @@ fn descend(field: &Field, grid: &Grid, at: [usize; 3], size: usize, out: &mut Ve
     }
 }
 
+/// How much further off than the value says a surface is taken to be possible
+/// when passing over cells by it: the value of a rounded edge is found by a
+/// search, so it gets some room.
+const DOUBT: f64 = 1.5;
+
 /// The field at every corner of a leaf; nothing if the surface misses it.
+/// Corners the surface is nowhere near get only the right sign, and a value
+/// no larger than their own.
 fn sample(field: &Field, grid: &Grid, at: [usize; 3]) -> Option<Leaf> {
-    let mut values = vec![0.0; SIDE * SIDE * SIDE].into_boxed_slice();
+    let mut values = vec![f64::NAN; SIDE * SIDE * SIDE].into_boxed_slice();
+    let index = |local: [usize; 3]| local[0] + SIDE * (local[1] + SIDE * local[2]);
     let (mut inside, mut outside) = (false, false);
-    for (i, value) in values.iter_mut().enumerate() {
-        let local = [i % SIDE, i / SIDE % SIDE, i / (SIDE * SIDE)];
-        *value = field.eval(grid.point(std::array::from_fn(|k| at[k] + local[k])));
-        if *value < 0.0 { inside = true } else { outside = true }
+    // Eighths of the block, by the value in the middle of each.
+    const HALF: usize = LEAF / 2;
+    let drop = |local: [usize; 3], middle: [f64; 3]| DOUBT * grid.cell * (0..3).map(|k| (local[k] as f64 - middle[k]).powi(2)).sum::<f64>().sqrt();
+    let corner = |eighth: usize| -> [usize; 3] { std::array::from_fn(|k| HALF * (eighth >> k & 1)) };
+    let mut near = [false; 8];
+    for eighth in 0..8 {
+        let from = corner(eighth);
+        let v = field.eval(grid.point(std::array::from_fn(|k| at[k] + from[k] + HALF / 2)));
+        let middle = from.map(|x| (x + HALF / 2) as f64);
+        near[eighth] = v.abs() <= drop(from, middle) * 1.0001;
+        if !near[eighth] {
+            if v < 0.0 { inside = true } else { outside = true }
+            for local in block(from, HALF) {
+                // What the value might have dropped to by there.
+                values[index(local)] = v - drop(local, middle) * v.signum();
+            }
+        }
+    }
+    // In the rest every other corner first, then those that these leave open.
+    let mut done = [false; SIDE * SIDE * SIDE];
+    for even in [true, false] {
+        for eighth in (0..8).filter(|&e| near[e]) {
+            for local in block(corner(eighth), HALF) {
+                let i = index(local);
+                if done[i] || local.iter().all(|x| x % 2 == 0) != even {
+                    continue;
+                }
+                done[i] = true;
+                let told = (!even).then(|| told(&values, local, grid.cell)).flatten();
+                values[i] = told.unwrap_or_else(|| field.eval(grid.point(std::array::from_fn(|k| at[k] + local[k]))));
+                if values[i] < 0.0 { inside = true } else { outside = true }
+            }
+        }
     }
     (inside && outside).then_some(Leaf { at, values })
+}
+
+/// A value of the right sign for a corner in the middle of an edge, face or
+/// cell two cells across, if one of the corners round it is far enough off
+/// the surface to say.
+fn told(values: &[f64], local: [usize; 3], cell: f64) -> Option<f64> {
+    let odd: [usize; 3] = local.map(|x| x % 2);
+    let drop = DOUBT * cell * ((odd[0] + odd[1] + odd[2]) as f64).sqrt();
+    (0..8).filter(|i| (0..3).all(|k| odd[k] == 1 || i >> k & 1 == 0)).find_map(|i: usize| {
+        let [x, y, z]: [usize; 3] = std::array::from_fn(|k| local[k] - odd[k] + 2 * (i >> k & 1));
+        let v = values[x + SIDE * (y + SIDE * z)];
+        (v.abs() > drop).then(|| v - drop * v.signum())
+    })
+}
+
+/// Every corner of the block of `size` cells a side from corner `from`.
+fn block(from: [usize; 3], size: usize) -> impl Iterator<Item = [usize; 3]> {
+    let n = size + 1;
+    (0..n * n * n).map(move |i| [from[0] + i % n, from[1] + i / n % n, from[2] + i / (n * n)])
 }
 
 /// The crossed grid edges that start at this leaf's own corners.
@@ -380,10 +436,8 @@ fn leaf_crossings(field: &Field, grid: &Grid, leaf: &Leaf) -> Vec<Crossing> {
             }
             let at: [usize; 3] = std::array::from_fn(|k| leaf.at[k] + local[k]);
             let p0 = grid.point(at);
-            let t = root(|t| field.eval(along(p0, axis, t * grid.cell)), f0, f1);
+            let (t, slope) = root(|t| field.look(along(p0, axis, t * grid.cell)), (axis, grid.cell), f0, f1);
             let point = along(p0, axis, t * grid.cell);
-            let h = grid.cell * 1e-3;
-            let slope: Vec3 = std::array::from_fn(|k| field.eval(along(point, k, h)) - field.eval(along(point, k, -h)));
             let len = slope.iter().map(|x| x * x).sum::<f64>().sqrt();
             // No slope to speak of: fall back on the edge's own direction.
             let normal = if len > 1e-12 && len.is_finite() {
@@ -403,22 +457,33 @@ fn along(p: Vec3, axis: usize, by: f64) -> Vec3 {
     q
 }
 
-/// Where `f` crosses zero between 0 (value `f0`) and 1 (value `f1`).
-fn root(f: impl Fn(f64) -> f64, f0: f64, f1: f64) -> f64 {
+/// Where a field crosses zero along a grid edge (from 0, where it is `f0`, to
+/// 1, where it is `f1`), and its slope there. `look` gives both at a point.
+fn root(look: impl Fn(f64) -> (f64, Vec3), (axis, cell): (usize, f64), f0: f64, f1: f64) -> (f64, Vec3) {
     let (mut a, mut fa, mut b, mut fb) = (0.0, f0, 1.0, f1);
-    let inside = f0 < 0.0;
-    let straight = |a: f64, fa: f64, b: f64, fb: f64| if fa.is_finite() && fb.is_finite() && fa != fb { (a - fa * (b - a) / (fb - fa)).clamp(a, b) } else { (a + b) / 2.0 };
-    for step in 0..6 {
-        // Halve first, in case the field bends; then close in along the chord.
-        let t = if step < 3 { (a + b) / 2.0 } else { straight(a, fa, b, fb) };
-        let ft = f(t);
-        if (ft < 0.0) == inside {
+    let chord = |a: f64, fa: f64, b: f64, fb: f64| if fa.is_finite() && fb.is_finite() && fa != fb { (a - fa * (b - a) / (fb - fa)).clamp(a, b) } else { (a + b) / 2.0 };
+    let mut t = chord(a, fa, b, fb);
+    let mut halve = false;
+    for _ in 0..8 {
+        let (ft, slope) = look(t);
+        let was = b - a;
+        if (ft < 0.0) == (f0 < 0.0) {
             (a, fa) = (t, ft);
         } else {
             (b, fb) = (t, ft);
         }
+        // On along the slope, which from this near lands on the surface.
+        let on = t - ft / (slope[axis] * cell);
+        let on = if on >= a && on <= b { on } else { chord(a, fa, b, fb) };
+        if ft.abs() <= 0.01 * cell || b - a < 1e-3 {
+            return (on, slope);
+        }
+        // Where that doesn't at least halve the stretch the field bends:
+        // halve it.
+        halve = !halve && b - a > 0.5 * was;
+        t = if halve { (a + b) / 2.0 } else { on };
     }
-    straight(a, fa, b, fb)
+    (t, look(t).1)
 }
 
 fn dist2(a: Vec3, b: Vec3) -> f64 {

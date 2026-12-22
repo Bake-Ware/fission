@@ -174,25 +174,48 @@ impl MeshSdf {
         (self.lo, self.hi)
     }
 
-    /// Distance to the surface: negative inside.
-    pub fn distance(&self, p: Vec3) -> f64 {
-        let mut best = f64::INFINITY;
+    /// Distance to the surface, negative inside, and which way it rises.
+    pub fn distance(&self, p: Vec3) -> (f64, Vec3) {
+        let mut best = Hit { d2: f64::INFINITY, ..Default::default() };
         let mut inside = false;
         for piece in &self.pieces {
             let far = box_distance2(p, &piece.nodes[0]);
             match &piece.kind {
                 // Only a solid whose box holds the point can hold the point.
                 Kind::Solid { cavities } if far == 0.0 && !inside => {
-                    let (d2, outside) = piece.nearest(p, f64::INFINITY);
-                    best = best.min(d2);
-                    inside = !outside && !cavities.iter().any(|&c| box_distance2(p, &self.pieces[c].nodes[0]) == 0.0 && self.pieces[c].nearest(p, f64::INFINITY).1);
+                    let hit = piece.nearest(p, f64::INFINITY);
+                    inside = !hit.outside && !cavities.iter().any(|&c| box_distance2(p, &self.pieces[c].nodes[0]) == 0.0 && self.pieces[c].nearest(p, f64::INFINITY).outside);
+                    if hit.d2 < best.d2 {
+                        best = hit;
+                    }
                 }
-                _ if far < best => best = best.min(piece.nearest(p, best).0),
+                _ if far < best.d2 => {
+                    let hit = piece.nearest(p, best.d2);
+                    if hit.d2 < best.d2 {
+                        best = hit;
+                    }
+                }
                 _ => {}
             }
         }
-        if inside { -best.sqrt() } else { best.sqrt() }
+        let d = best.d2.sqrt();
+        let sign = if inside { -1.0 } else { 1.0 };
+        // Too near to tell the way from the nearest point: the normal there.
+        let way = if d > 1e-6 { best.away.map(|x| sign * x / d) } else { best.normal.map(|x| x / dot(best.normal, best.normal).sqrt().max(1e-12)) };
+        (sign * d, way)
     }
+}
+
+/// The nearest point of a piece to somewhere.
+#[derive(Clone, Copy, Default)]
+struct Hit {
+    /// How far, squared.
+    d2: f64,
+    /// Whether that somewhere is on the side the normals point to.
+    outside: bool,
+    /// From the nearest point to there, and the normal there.
+    away: Vec3,
+    normal: Vec3,
 }
 
 /// Triangles in groups joined along their edges. Where solids touch, more
@@ -325,20 +348,19 @@ impl Piece {
     }
 
     fn holds(&self, p: Vec3) -> bool {
-        box_distance2(p, &self.nodes[0]) == 0.0 && !self.nearest(p, f64::INFINITY).1
+        box_distance2(p, &self.nodes[0]) == 0.0 && !self.nearest(p, f64::INFINITY).outside
     }
 
-    /// The squared distance to the piece, if less than `best` (else `best`),
-    /// and whether `p` is on the side its normals point to.
-    fn nearest(&self, p: Vec3, best: f64) -> (f64, bool) {
-        let mut best = best;
-        let mut outside = true;
+    /// The nearest point of the piece, if its squared distance is less than
+    /// `best`.
+    fn nearest(&self, p: Vec3, best: f64) -> Hit {
+        let mut best = Hit { d2: best, outside: true, ..Default::default() };
         let mut stack = [0u32; 64];
         let mut top = 1;
         while top > 0 {
             top -= 1;
             let node = &self.nodes[stack[top] as usize];
-            if box_distance2(p, node) >= best {
+            if box_distance2(p, node) >= best.d2 {
                 continue;
             }
             if node.count > 0 {
@@ -346,9 +368,8 @@ impl Piece {
                     let (q, normal) = nearest(t, p);
                     let away = sub(p, q);
                     let d2 = dot(away, away);
-                    if d2 < best {
-                        best = d2;
-                        outside = dot(away, normal) >= 0.0;
+                    if d2 < best.d2 {
+                        best = Hit { d2, outside: dot(away, normal) >= 0.0, away, normal };
                     }
                 }
             } else if top + 2 <= stack.len() {
@@ -359,7 +380,7 @@ impl Piece {
                 top += 2;
             }
         }
-        (best, outside)
+        best
     }
 }
 
@@ -462,11 +483,11 @@ mod tests {
     fn a_box_measures_right_inside_outside_and_past_its_corners() {
         let sdf = MeshSdf::new(&box_mesh([4.0, 6.0, 2.0])).unwrap();
         let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} vs {b}");
-        close(sdf.distance([2.0, 3.0, 1.0]), -1.0);
-        close(sdf.distance([2.0, 3.0, 5.0]), 3.0);
-        close(sdf.distance([-3.0, -4.0, 1.0]), 5.0);
-        close(sdf.distance([7.0, 10.0, 1.0]), 5.0);
-        close(sdf.distance([0.5, 3.0, 1.0]), -0.5);
+        close(sdf.distance([2.0, 3.0, 1.0]).0, -1.0);
+        close(sdf.distance([2.0, 3.0, 5.0]).0, 3.0);
+        close(sdf.distance([-3.0, -4.0, 1.0]).0, 5.0);
+        close(sdf.distance([7.0, 10.0, 1.0]).0, 5.0);
+        close(sdf.distance([0.5, 3.0, 1.0]).0, -0.5);
         assert_eq!(sdf.bounds(), ([0.0, 0.0, 0.0], [4.0, 6.0, 2.0]));
     }
 
@@ -489,23 +510,23 @@ mod tests {
         add(&mut mesh, &box_mesh([10.0; 3]), [15.5, 5.0, 5.0], false);
         add(&mut mesh, &box_mesh([20.0; 3]), [0.0, 0.0, -20.0], false);
         let sdf = MeshSdf::new(&mesh).unwrap();
-        close(sdf.distance([10.0, 10.0, 10.0]), -2.0);
-        close(sdf.distance([6.0, 10.0, 10.0]), 1.0);
-        close(sdf.distance([2.0, 10.0, 10.0]), -2.0);
-        close(sdf.distance([23.0, 10.0, 10.0]), -2.5);
-        assert!(sdf.distance([18.0, 10.0, 10.0]) < 0.0, "in both");
-        close(sdf.distance([30.5, 10.0, 10.0]), 5.0);
-        close(sdf.distance([10.0, 10.0, -10.0]), -10.0);
-        close(sdf.distance([-3.0, 10.0, 10.0]), 3.0);
+        close(sdf.distance([10.0, 10.0, 10.0]).0, -2.0);
+        close(sdf.distance([6.0, 10.0, 10.0]).0, 1.0);
+        close(sdf.distance([2.0, 10.0, 10.0]).0, -2.0);
+        close(sdf.distance([23.0, 10.0, 10.0]).0, -2.5);
+        assert!(sdf.distance([18.0, 10.0, 10.0]).0 < 0.0, "in both");
+        close(sdf.distance([30.5, 10.0, 10.0]).0, 5.0);
+        close(sdf.distance([10.0, 10.0, -10.0]).0, -10.0);
+        close(sdf.distance([-3.0, 10.0, 10.0]).0, 3.0);
         // Inside out, alone, is still a solid.
         let mut inverted = Mesh::default();
         add(&mut inverted, &box_mesh([4.0; 3]), [0.0; 3], true);
-        close(MeshSdf::new(&inverted).unwrap().distance([2.0, 2.0, 1.0]), -1.0);
+        close(MeshSdf::new(&inverted).unwrap().distance([2.0, 2.0, 1.0]).0, -1.0);
         // One side of a box is a sheet: the same distance either way.
         let mut sheet = box_mesh([10.0; 3]);
         sheet.indices.truncate(6);
         let sdf = MeshSdf::new(&sheet).unwrap();
-        close(sdf.distance([3.0, 5.0, 5.0]), 3.0);
-        close(sdf.distance([-3.0, 5.0, 5.0]), 3.0);
+        close(sdf.distance([3.0, 5.0, 5.0]).0, 3.0);
+        close(sdf.distance([-3.0, 5.0, 5.0]).0, 3.0);
     }
 }

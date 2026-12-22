@@ -123,18 +123,26 @@ impl<K: Kernel> Scene<'_, K> {
     }
 
     fn group(&self, op: BooleanOp, nodes: &[(Tree<Solid<K::Solid>>, f64)]) -> Result<Field> {
-        let mut acc: Option<Field> = None;
-        for (node, blend) in nodes {
+        // Neighbours with the same radius are rounded together, so it doesn't
+        // matter which order they come in.
+        let mut acc: Vec<Field> = Vec::new();
+        let mut radius = 0.0;
+        for (i, (node, blend)) in nodes.iter().enumerate() {
             if !(*blend >= 0.0 && blend.is_finite()) {
                 return Err(failed("a blend radius can't be negative".into()));
             }
-            let next = self.field(node)?;
-            acc = Some(match acc {
-                Some(sofar) => Field::boolean(&sofar, &next, op, Edge::Round(*blend)),
-                None => next,
-            });
+            if i > 1 && *blend != radius {
+                acc = vec![Field::blended(acc, op, radius)];
+            }
+            if i > 0 {
+                radius = *blend;
+            }
+            acc.push(self.field(node)?);
         }
-        acc.ok_or_else(|| failed(NOTHING.into()))
+        if acc.is_empty() {
+            return Err(failed(NOTHING.into()));
+        }
+        Ok(Field::blended(acc, op, radius))
     }
 
     /// `first` joined to, less, or intersected with each of `parts`. Fields
