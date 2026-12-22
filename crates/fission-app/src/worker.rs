@@ -761,7 +761,7 @@ mod tests {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn drag_timing() {
-        let file = std::env::var("SCENE").unwrap_or(format!("{}/../../docs/examples/claybox-gauntlet.fission", env!("CARGO_MANIFEST_DIR")));
+        let file = std::env::var("SCENE").unwrap_or(format!("{}/../../docs/examples/claybox-deck.fission", env!("CARGO_MANIFEST_DIR")));
         let name = std::env::var("KNOB").unwrap_or("wrist".into());
         let mut doc = Document::from_ron(&std::fs::read_to_string(file).unwrap()).unwrap();
         doc.apply_expressions();

@@ -1,5 +1,5 @@
-//! The scene, end to end on OpenCascade: the gauntlet example meshed,
-//! measured and written the way `fission-app export` writes it.
+//! The scene, end to end on OpenCascade: the examples meshed, measured and
+//! written the way `fission-app export` writes them.
 
 use std::collections::HashMap;
 
@@ -73,6 +73,48 @@ fn the_gauntlet_is_one_closed_piece_with_exact_bores() {
         let gap = angles.windows(2).map(|w| w[1] - w[0]).chain([angles[0] + std::f64::consts::TAU - angles[angles.len() - 1]]).fold(0.0, f64::max);
         let sag = BORE * (1.0 - (gap / 2.0).cos());
         assert!(sag <= EXPORT_TOLERANCE * 1.01, "{post:?}: facets {gap} rad apart sag {sag}");
+    }
+}
+
+/// The deck example, its knobs at both ends and in between: always one closed
+/// piece with nothing open but its four strap slots and four screw holes,
+/// and the room round the board that was asked for.
+#[test]
+fn the_deck_is_one_closed_piece_at_every_setting() {
+    let kernel: Geometry = fission_field::Hybrid(fission_occt::Occt);
+    // wrist, wall, deck, clearance, rib
+    let settings = [
+        [62.0, 2.4, 8.0, 0.6, 2.4],
+        [52.0, 1.6, 5.0, 0.5, 1.6],
+        [78.0, 4.0, 16.0, 1.5, 3.6],
+        [52.0, 4.0, 5.0, 1.5, 3.6],
+        [78.0, 1.6, 16.0, 0.5, 1.6],
+        // These two once came out with a hole in them.
+        [71.0, 2.2, 6.5, 0.8, 3.0],
+        [56.0, 3.4, 14.5, 1.2, 2.0],
+    ];
+    for set in settings {
+        let mut doc = example("claybox-deck");
+        for (name, value) in ["wrist", "wall", "deck", "clearance", "rib"].into_iter().zip(set) {
+            let knob = doc.knob(name).unwrap();
+            assert!(knob.min <= value && value <= knob.max, "{name}");
+            doc.set_knob(name, &value.to_string()).unwrap();
+        }
+        doc.apply_expressions();
+        let regen = doc.regenerate(&kernel);
+        for (feature, status) in doc.features.iter().zip(&regen.status) {
+            assert_eq!(*status, FeatureStatus::Ok, "{set:?}: {}", feature.name);
+        }
+        let tree = doc.scene_tree(&regen.bodies).unwrap().unwrap();
+        let (mesh, report) = kernel.mesh_scene(&tree, EXPORT_TOLERANCE, 0.8).unwrap();
+        assert!(report.closed && report.pieces == 1 && report.genus == 8, "{set:?}: {report:?}");
+
+        // Level with the board, how near its edge anything comes.
+        let [wrist, wall, deck, clearance, _] = set;
+        let under = wrist / 2.0 + 3.0 + wall + deck;
+        let near = mesh.positions.iter().map(|p| p.map(|x| x as f64)).filter(|p| (under + 0.1..under + 1.6).contains(&p[2]));
+        let least = near.map(|p| (p[0].abs() - 15.0).max(0.0).hypot(((p[1] - 55.0).abs() - 25.0).max(0.0))).fold(f64::INFINITY, f64::min);
+        assert!((least - clearance).abs() < 0.03, "{set:?}: {least} round the board");
     }
 }
 
