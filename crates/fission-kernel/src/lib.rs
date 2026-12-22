@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub mod scene;
-pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, Shape, Shared, Tree};
+mod sculpt;
+pub use sculpt::{MeshHole, MeshReport, Soup};
+pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, SculptFate, Shape, Shared, Tree};
 
 pub type Vec3 = [f64; 3];
 
@@ -577,6 +579,15 @@ pub trait Kernel {
     fn bounds(&self, solid: &Self::Solid) -> Result<Option<(Vec3, Vec3)>> {
         let mesh = self.tessellate(solid, 0.01)?;
         Ok(mesh_bounds(&mesh.positions))
+    }
+
+    /// A mesh from a file as a solid: its holes patched, its faces turned to
+    /// agree and what crosses joined. `name` says which mesh it is, so the
+    /// same one is only read and mended once. One too open to have a certain
+    /// inside is refused, unless `anyway`.
+    fn mesh_body(&self, name: &str, anyway: bool, read: &mut dyn FnMut() -> std::result::Result<Soup, String>) -> Result<(Self::Solid, MeshReport)> {
+        let _ = (name, anyway, read);
+        Err(KernelError::Operation { op: "mesh", reason: "not supported by this kernel".into() })
     }
 
     /// The separate bodies in a file (an assembly's parts, a Fusion

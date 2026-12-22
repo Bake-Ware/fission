@@ -12,3 +12,4 @@ fission-sketch = { path = "../fission-sketch" }
 fission-f3d = { path = "../fission-f3d" }
 fission-parts = { path = "../fission-parts" }
 postcard = { version = "1.1", features = ["use-std"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

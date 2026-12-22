@@ -356,4 +356,45 @@ pub struct SceneReport {
     /// Loose bits too small to print, left out.
     #[serde(default)]
     pub specks: usize,
+    /// Closed surfaces round a hollow, which `pieces` counts as well.
+    #[serde(default)]
+    pub hollows: usize,
+    /// What became of the outside of the meshes from files in it, measured.
+    #[serde(default)]
+    pub sculpt: Option<SculptFate>,
+}
+
+/// How a mesh from a file came through a scene. Its surface is looked at in
+/// many places; the shares are of those, from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SculptFate {
+    /// Still the file's own triangles.
+    pub own: f64,
+    /// Meant to be where it was, but meshed again.
+    pub remade: f64,
+    /// Cut away, covered or moved, as the scene says.
+    pub changed: f64,
+    /// Where it was to stay (`own` and `remade`): the furthest it is off, and
+    /// the furthest of all but the worst hundredth, in mm.
+    pub off: f64,
+    pub mostly_off: f64,
+}
+
+impl SculptFate {
+    /// In a line.
+    pub fn line(&self) -> String {
+        let percent = |x: f64| if x > 0.0 && x < 0.01 { "under 1%".to_string() } else { format!("{:.0}%", 100.0 * x) };
+        let left = self.own + self.remade;
+        if left == 0.0 {
+            return "nothing is left of the sculpt's own outside".into();
+        }
+        let how = match (self.remade > 0.002 * left, self.own > 0.0) {
+            (false, _) => "kept, with the file's own triangles".to_string(),
+            (true, true) => format!("kept but for {} of it, which was meshed again", percent(self.remade / left)),
+            (true, false) => "meshed again".into(),
+        };
+        let off = if self.off < 1e-3 { "nowhere off by a thousandth of a mm".into() } else { format!("at most {:.3} mm off ({:.3} mm but for a hundredth of it)", self.off, self.mostly_off) };
+        let cut = if self.changed > 0.0 { format!("; {} of the sculpt's surface was cut or covered", percent(self.changed)) } else { String::new() };
+        format!("the sculpt's outside was {how}, {off}{cut}")
+    }
 }

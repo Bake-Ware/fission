@@ -15,6 +15,7 @@ mod history;
 pub mod thread;
 pub mod f3d;
 pub mod material;
+pub mod meshfile;
 pub mod motion;
 pub mod overlap;
 pub mod parts;
