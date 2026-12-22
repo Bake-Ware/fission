@@ -19,6 +19,9 @@ pub struct Check {
     /// Nothing is wrong with it.
     pub fits: bool,
     pub problems: Vec<String>,
+    /// What isn't wrong, but good to know.
+    #[serde(default)]
+    pub notes: Vec<String>,
     pub pieces: Vec<PieceCheck>,
     pub parts: Vec<PartCheck>,
     /// The order the parts go in.
@@ -58,6 +61,10 @@ pub struct PartCheck {
 const SLACK: f64 = 0.06;
 /// Height maps' cells.
 const CELL: f64 = 0.2;
+/// A hole that leaves the skin at 60 degrees from square to it has a thin
+/// edge, and at 75 degrees one worth a note; past that it is a thin wall.
+const RIM: f64 = 0.75;
+const ASLANT: f64 = 0.93;
 /// Fewer cells than this in the way are a mesh's rounding, on a wall seen
 /// edge on.
 const FEW: usize = 6;
@@ -168,12 +175,16 @@ pub fn check(kernel: &Geometry, doc: &Document, bodies: &[Body<Solid>], printed:
             let samples: Vec<Sample> = thin.iter().map(|&i| Sample { at: at[i], out: outside[i].1, thick: thick[i] }).collect();
             rims(&samples, |points| measure(cutters, points), |points| measure(&skin, points))?
         } else {
-            vec![false; thin.len()]
+            vec![1.0; thin.len()]
         };
         // Nor is an outer corner, where straight in comes out of the skin again.
         let ends: Vec<Vec3> = thin.iter().map(|&i| along(at[i], outside[i].1, -thick[i])).collect();
         let corner: Vec<bool> = measure(&skin, &ends)?.iter().zip(&thin).map(|(d, &i)| -d < 0.3 * thick[i]).collect();
-        let rims: std::collections::HashSet<usize> = thin.into_iter().zip(rims.into_iter().zip(corner)).filter(|(_, (rim, corner))| *rim || *corner).map(|(i, _)| i).collect();
+        let edge = thin.iter().zip(&rims).zip(&corner).filter(|((_, rim), corner)| (RIM..ASLANT).contains(*rim) && !**corner).map(|((i, _), _)| *i).min_by(|a, b| thick[*a].total_cmp(&thick[*b]));
+        let rims: std::collections::HashSet<usize> = thin.into_iter().zip(rims.into_iter().zip(corner)).filter(|(_, (rim, corner))| *rim < ASLANT || *corner).map(|(i, _)| i).collect();
+        if let Some(i) = edge {
+            out.notes.push(format!("a hole comes out of {} aslant, which leaves a sharp edge at {}", p.name, spot(at[i])));
+        }
         if let Some((i, least)) = thick.iter().copied().enumerate().filter(|(i, _)| !rims.contains(i)).min_by(|a, b| a.1.total_cmp(&b.1)) {
             (piece.wall, piece.thinnest_at) = (Some(tidy(least)), Some(at[i].map(tidy)));
             if least < wall - SLACK {
@@ -230,19 +241,18 @@ struct Sample {
 /// cut comes out through the skin, on a wall it isn't square to, there is
 /// always a thin edge. A cut that runs along under the skin is not that. To
 /// tell, go to the nearest place on the cut and from there straight out to
-/// the skin: by a rim that ends much nearer the cut than it started.
-fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, skin: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>) -> Result<Vec<bool>, String> {
+/// the skin: by a rim that ends much nearer the cut than it started. Says how
+/// near for each, of how near it was: the square of the sine of how far from
+/// square to the skin the hole comes out; 1 where no cut made it thin.
+fn rims(samples: &[Sample], cut: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>, skin: impl Fn(&[Vec3]) -> Result<Vec<f64>, String>) -> Result<Vec<f64>, String> {
     const H: f64 = 1e-3;
-    // A hole that leaves the skin at up to 60 degrees from square to it.
-    const RIM: f64 = 0.75;
     let near: Vec<Vec3> = samples.iter().flat_map(|s| (0..4).map(|k| std::array::from_fn(|i| s.at[i] + if k == i + 1 { H } else { 0.0 }))).collect();
     let d = cut(&near)?;
     let nearest: Vec<Vec3> = samples.iter().zip(d.chunks_exact(4)).map(|(s, d)| std::array::from_fn(|k| s.at[k] - d[0] * (d[k + 1] - d[0]) / H)).collect();
     let deep = skin(&nearest)?;
     let over: Vec<Vec3> = samples.iter().zip(&nearest).zip(deep).map(|((s, p), deep)| along(*p, s.out, -deep)).collect();
     let left = cut(&over)?;
-    // Else something other than a cut made it thin.
-    Ok(samples.iter().zip(d.chunks_exact(4)).zip(left).map(|((s, d), left)| d[0] <= s.thick + SLACK && left < RIM * d[0].max(0.02)).collect())
+    Ok(samples.iter().zip(d.chunks_exact(4)).zip(left).map(|((s, d), left)| if d[0] <= s.thick + SLACK { left / d[0].max(0.02) } else { 1.0 }).collect())
 }
 
 /// A triangle's middle and its normal, unless it is a sliver.

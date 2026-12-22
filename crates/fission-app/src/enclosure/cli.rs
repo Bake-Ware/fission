@@ -249,6 +249,7 @@ fn describe(a: &Answer, saved: &str, exported: Option<&str>) -> String {
             lines.push(format!("goes together: {}, then the lid", c.order.join(", ")));
         }
         list("measured:", lines);
+        list("notes:", c.notes.clone());
         list("PROBLEMS:", c.problems.clone());
         if c.fits {
             out.push("it fits".into());

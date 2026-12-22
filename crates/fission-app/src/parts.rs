@@ -42,7 +42,8 @@ The library of real parts to design around, in ~/.local/share/fission/parts
   points <id> [FILE.ron]  print its up, stated sizes, dimensions, mounting holes and
                           openings, or replace them from a file in the same form
   place <design> <id> [--at X,Y,Z] [--rotate X,Y,Z] [--pocket MM]
-                          put a part in a design: standing on its underside with
+                          put a part in a design (a new one, if NAME.fission isn't
+                          there yet): standing on its underside with
                           that side's middle at --at, unless --rotate turns it
                           (degrees about X, then Y, then Z); --pocket cuts room
                           for it from the body before it, MM bigger all round";
@@ -522,8 +523,13 @@ fn place(args: &Args, library: &Library, design: &Path, id: &str) -> Result<Outc
         return Err("a part goes in a .fission design; open the .f3d and save it as one first".into());
     }
     let part = library.need(id)?;
-    let text = std::fs::read_to_string(design).map_err(|e| format!("can't read {}: {e}", design.display()))?;
-    let mut doc = Document::from_ron(&text).map_err(|e| format!("{}: {e}", design.display()))?;
+    // A design that isn't there yet starts with this part.
+    let mut doc = if !design.exists() && design.extension().is_some_and(|e| e.eq_ignore_ascii_case("fission")) {
+        Document { name: design.file_stem().and_then(|s| s.to_str()).unwrap_or("Design").into(), ..Document::default() }
+    } else {
+        let text = std::fs::read_to_string(design).map_err(|e| format!("can't read {}: {e}", design.display()))?;
+        Document::from_ron(&text).map_err(|e| format!("{}: {e}", design.display()))?
+    };
     let m = &part.manifest;
     let turn = match args.triple("rotate")? {
         Some(turn) => turn,

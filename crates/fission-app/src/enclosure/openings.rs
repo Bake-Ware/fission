@@ -75,6 +75,14 @@ struct Placed<'a> {
     across: Vec3,
 }
 
+impl Placed<'_> {
+    /// Square to the way out and to `across`.
+    fn high(&self) -> Vec3 {
+        let (o, a) = (self.out, self.across);
+        [o[1] * a[2] - o[2] * a[1], o[2] * a[0] - o[0] * a[2], o[0] * a[1] - o[1] * a[0]]
+    }
+}
+
 /// Every opening of every copy of the parts that go in.
 fn placed<'a>(m: &'a Maker) -> Vec<Placed<'a>> {
     let mut out = Vec::new();
@@ -136,12 +144,29 @@ pub fn corridors(m: &Maker) -> Vec<Corridor> {
     placed(m).iter().filter_map(one).collect()
 }
 
+/// How square to the skin a cutter comes out of it, at worst: 1 is square,
+/// 0 along it.
+fn square(m: &Maker, p: &Placed, c: &Cutter, reach: f64) -> Result<f64, String> {
+    const H: f64 = 0.1;
+    let mut worst = 1.0f64;
+    for (u, v) in RIM {
+        let from = along(along(along(p.at, p.across, 0.9 * u * c.size[0] / 2.0), p.high(), 0.9 * v * c.size[1] / 2.0), p.out, 0.05);
+        // One that starts outside is past the edge of the case.
+        let Some((_, exit)) = m.crossing(&uses(SKIN), from, p.out, reach)? else { return Ok(0.0) };
+        let d = m.distance(&uses(SKIN), &[exit - H, exit + H].map(|t| along(from, p.out, t)))?;
+        worst = worst.min((d[1] - d[0]) / (2.0 * H));
+    }
+    Ok(worst)
+}
+
+/// The middle of a cutter and its four sides, in half sizes.
+const RIM: [(f64, f64); 5] = [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+
 /// The part whose body is in the way of a cutter, if one is.
 fn blocked(m: &Maker, p: &Placed, c: &Cutter, reach: f64) -> Result<Option<String>, String> {
-    let high = [p.out[1] * p.across[2] - p.out[2] * p.across[1], p.out[2] * p.across[0] - p.out[0] * p.across[2], p.out[0] * p.across[1] - p.out[1] * p.across[0]];
     let mut points = Vec::new();
-    for (u, v) in [(0.0, 0.0), (0.8, 0.0), (-0.8, 0.0), (0.0, 0.8), (0.0, -0.8)] {
-        let from = along(along(p.at, p.across, u * c.size[0] / 2.0), high, v * c.size[1] / 2.0);
+    for (u, v) in RIM {
+        let from = along(along(p.at, p.across, 0.8 * u * c.size[0] / 2.0), p.high(), 0.8 * v * c.size[1] / 2.0);
         points.extend((1..=(reach / 0.5) as usize).map(|i| along(from, p.out, i as f64 * 0.5)));
     }
     if points.is_empty() {
@@ -204,6 +229,15 @@ pub fn make(m: &mut Maker) -> Result<(), String> {
         if let Some(other) = blocked(m, &p, &c, exit)? {
             skipped.push((p.name.clone(), format!("{other} is in front of it")));
             continue;
+        }
+        // Through a wall that runs along with it, a hole is a long slit.
+        let square = square(m, &p, &c, REACH)?;
+        if square < 0.4 && matches!(p.opening.kind.as_str(), "button" | "switch") {
+            skipped.push((p.name.clone(), "the wall in front of it runs nearly along the way to it, so a hole would come out as a slit: turn the part, or cut one by hand".into()));
+            continue;
+        }
+        if square < 0.4 {
+            warnings.push(format!("the opening for {} comes out of the wall aslant, which leaves thin edges: turn the part so that it faces the wall", p.name));
         }
         let deep = exit - m.value(super::WALL);
         if deep > DEEP && !matches!(p.opening.kind.as_str(), "screen" | "display" | "led" | "light") {

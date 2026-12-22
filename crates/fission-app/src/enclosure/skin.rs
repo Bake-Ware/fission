@@ -153,7 +153,13 @@ fn grown(m: &mut Maker) -> Result<Vec<Post>, String> {
             let lowest = m.things.iter().min_by(|a, b| height(a).total_cmp(&height(b))).expect("a grown case has parts");
             // As high as the lowest of them it is one, so it stays in one
             // piece; above that, each part has its own.
-            let mut nodes = vec![round(uses(CONTENTS), End::TopOf(body(&lowest.name), CLEARANCE.into()), Outline::Close(FILL))];
+            let mut one = round(uses(CONTENTS), End::TopOf(body(&lowest.name), CLEARANCE.into()), Outline::Close(FILL));
+            if let (Node::Column { through, .. }, false) = (&mut one, m.options.whole) {
+                // And over the split, or the base would have a roof over the
+                // low ones, and they couldn't be put in.
+                *through = Some(End::BottomOf(Box::new(uses(PARTS)), format!("{SPLIT} + 0.5").as_str().into()));
+            }
+            let mut nodes = vec![one];
             for (t, plugs) in m.things.iter().zip(plugs) {
                 let node = union([vec![*body(&t.name)], plugs].concat());
                 nodes.push(round(node, End::Top(CLEARANCE.into()), Outline::default()));
