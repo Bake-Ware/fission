@@ -8,6 +8,7 @@
 
 use fission_kernel::{BooleanOp, Kernel};
 
+use crate::overlap::{shared, Pieces};
 use crate::{Document, FeatureStatus, JointInfo, JointMotion, Regen, Rigid};
 
 /// One sample of a sweep.
@@ -104,26 +105,43 @@ impl Document {
         let pad = 0.6;
         let moving_bounds: Vec<Bounds> = moving.iter().map(|b| bounds(kernel, &b.solid, pad)).collect();
         let fixed_bounds: Vec<Bounds> = fixed.iter().map(|b| bounds(kernel, &b.solid, pad)).collect();
+        // Library parts are checked on their meshes, piece by piece.
+        let any = |of: &[&crate::Body<K::Solid>]| of.iter().any(|b| b.part.is_some());
+        let meshed = |of: &[&crate::Body<K::Solid>], against: bool| -> Vec<Option<Pieces>> {
+            of.iter().map(|b| (against || b.part.is_some()).then(|| Pieces::of(kernel, b))).collect()
+        };
+        let (moving_pieces, fixed_pieces) = (meshed(&moving, any(&fixed)), meshed(&fixed, any(&moving)));
 
         let mut samples = Vec::with_capacity(values.len());
         for &value in values {
             let t = Rigid::joint(joint.motion, origin, dir, value - joint.value);
             let mut sample = Sample { value, overlap: 0.0, pairs: Vec::new() };
-            for (m, mb) in moving.iter().zip(&moving_bounds) {
+            for (i, (m, mb)) in moving.iter().zip(&moving_bounds).enumerate() {
                 let mb = moved_bounds(*mb, &t);
                 let mut solid = None;
-                for (f, fb) in fixed.iter().zip(&fixed_bounds) {
+                let mut turned = None;
+                for (j, (f, fb)) in fixed.iter().zip(&fixed_bounds).enumerate() {
                     if !may_touch(mb, *fb) {
                         continue;
                     }
-                    let moved = solid.get_or_insert_with(|| match joint.motion {
-                        _ if t.degrees == 0.0 && t.by == [0.0; 3] => m.solid.clone(),
-                        JointMotion::Revolute => kernel.rotate(&m.solid, origin, dir, t.degrees),
-                        JointMotion::Slider => kernel.translate(&m.solid, t.by),
-                    });
-                    let overlap = match kernel.boolean(moved, &f.solid, BooleanOp::Intersect) {
-                        Ok(common) => kernel.volume(&common).abs(),
-                        Err(e) => return Err(format!("{} against {} at {value}: {e}", m.name, f.name)),
+                    let failed = |e: String| format!("{} against {} at {value}: {e}", m.name, f.name);
+                    let overlap = match (&moving_pieces[i], &fixed_pieces[j]) {
+                        (Some(a), Some(b)) if m.part.is_some() || f.part.is_some() => {
+                            let (volume, trouble) = shared(kernel, turned.get_or_insert_with(|| a.moved(&t.placement())), b);
+                            match trouble {
+                                Some(e) if volume <= tolerance => return Err(failed(e)),
+                                _ => volume,
+                            }
+                        }
+                        _ => {
+                            let moved = solid.get_or_insert_with(|| match joint.motion {
+                                _ if t.degrees == 0.0 && t.by == [0.0; 3] => m.solid.clone(),
+                                JointMotion::Revolute => kernel.rotate(&m.solid, origin, dir, t.degrees),
+                                JointMotion::Slider => kernel.translate(&m.solid, t.by),
+                            });
+                            let common = kernel.boolean(moved, &f.solid, BooleanOp::Intersect).map_err(|e| failed(e.to_string()))?;
+                            kernel.volume(&common).abs()
+                        }
                     };
                     if overlap > tolerance {
                         sample.overlap += overlap;

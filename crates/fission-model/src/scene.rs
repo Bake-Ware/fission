@@ -7,7 +7,8 @@
 //! cuts or intersects its nodes, its seams rounded by the larger of its own
 //! blend and each node's. Sharp seams with a B-rep body on either side are
 //! cut on meshes after the field is meshed, so B-rep holes stay exact
-//! (see [`fission_kernel::Kernel::mesh_scene`]).
+//! (see [`fission_kernel::Kernel::mesh_scene`]). A library part it names is
+//! left out unless it is a cut's tool: parts are for reference, not printed.
 //!
 //! ```ron
 //! scene: Some((
@@ -120,40 +121,60 @@ impl Document {
 
     /// The scene's tree over regenerated `bodies`, for
     /// [`fission_kernel::Kernel::mesh_scene`]. None without a scene.
+    ///
+    /// Library parts are never printed: wherever one would add to the
+    /// result it is left out, and it only counts where it cuts.
     pub fn scene_tree<S: Clone>(&self, bodies: &[Body<S>]) -> Option<Result<Tree<S>, String>> {
-        Some(self.tree(&self.scene.as_ref()?.root, bodies))
+        let tree = self.tree(&self.scene.as_ref()?.root, bodies, true);
+        Some(tree.and_then(|t| t.ok_or_else(|| "the scene holds only library parts, which aren't printed".into())))
     }
 
-    fn tree<S: Clone>(&self, node: &Node, bodies: &[Body<S>]) -> Result<Tree<S>, String> {
-        let group = |op: BooleanOp, nodes: Vec<&Node>, blend: f64| -> Result<Tree<S>, String> {
+    /// `printed`: whether what this node covers ends up in the result (not
+    /// so in a cut's tools). None for a library part that would.
+    fn tree<S: Clone>(&self, node: &Node, bodies: &[Body<S>], printed: bool) -> Result<Option<Tree<S>>, String> {
+        let group = |op: BooleanOp, nodes: Vec<(&Node, bool)>, blend: f64| -> Result<Option<Tree<S>>, String> {
             if nodes.is_empty() {
                 return Err(format!("an empty {} in the scene", label(op)));
             }
-            let nodes = nodes.into_iter().map(|n| Ok((self.tree(n, bodies)?, blend.max(n.own_blend())))).collect::<Result<_, String>>()?;
-            Ok(Tree::Combine { op, nodes })
+            let mut kept = Vec::new();
+            for (i, (n, printed)) in nodes.into_iter().enumerate() {
+                match self.tree(n, bodies, printed)? {
+                    Some(tree) => kept.push((tree, blend.max(n.own_blend()))),
+                    // What it is cut from, or shared with, can't be left out.
+                    None if op == BooleanOp::Intersect || (op == BooleanOp::Subtract && i == 0) => {
+                        return Err(format!("a {} in the scene would print the shape of a library part ({}); parts are only for cutting with, or a Union", label(op), n.bodies().join(", ")));
+                    }
+                    None => {}
+                }
+            }
+            Ok((!kept.is_empty()).then_some(Tree::Combine { op, nodes: kept }))
         };
-        match node {
+        Ok(match node {
             Node::Body(name) => match self.find_body(bodies, name) {
-                Some(i) => Ok(Tree::Solid(bodies[i].solid.clone())),
+                Some(i) if printed && bodies[i].part.is_some() => None,
+                Some(i) => Some(Tree::Solid(bodies[i].solid.clone())),
                 None => {
                     let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
-                    Err(format!("the scene names a body \"{name}\" the timeline doesn't make (bodies: {})", names.join(", ")))
+                    return Err(format!("the scene names a body \"{name}\" the timeline doesn't make (bodies: {})", names.join(", ")));
                 }
             },
             Node::Field { shape, .. } => {
                 shape.check()?;
-                Ok(Tree::Shape(shape.clone()))
+                Some(Tree::Shape(shape.clone()))
             }
-            Node::Union { nodes, blend } => group(BooleanOp::Union, nodes.iter().collect(), *blend),
-            Node::Intersect { nodes, blend } => group(BooleanOp::Intersect, nodes.iter().collect(), *blend),
-            Node::Cut { from, tools, blend } => group(BooleanOp::Subtract, std::iter::once(&**from).chain(tools).collect(), *blend),
+            Node::Union { nodes, blend } => group(BooleanOp::Union, nodes.iter().map(|n| (n, printed)).collect(), *blend)?,
+            Node::Intersect { nodes, blend } => group(BooleanOp::Intersect, nodes.iter().map(|n| (n, printed)).collect(), *blend)?,
+            Node::Cut { from, tools, blend } => {
+                let nodes = std::iter::once((&**from, printed)).chain(tools.iter().map(|t| (t, !printed))).collect();
+                group(BooleanOp::Subtract, nodes, *blend)?
+            }
             Node::Shell { node, thickness } => {
                 if !(*thickness > 0.0) {
                     return Err("a scene shell needs a positive thickness".into());
                 }
-                Ok(Tree::Shell { node: Box::new(self.tree(node, bodies)?), thickness: *thickness })
+                self.tree(node, bodies, printed)?.map(|t| Tree::Shell { node: Box::new(t), thickness: *thickness })
             }
-        }
+        })
     }
 }
 
