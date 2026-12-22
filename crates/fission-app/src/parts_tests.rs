@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use fission_kernel::{BooleanOp, Kernel, Plane, Profile};
 use fission_model::scene::Shape;
 use fission_model::{
-    Axis, Body, Document, EdgeRef, FeatureKind, FeatureStatus, JointMotion, Node, Operation, OriginPlane, PatternKind, Num, Parameter, PocketShape, RegenCache, Scene, Sketch,
+    Axis, Body, Document, EdgeRef, FeatureKind, FeatureStatus, JointMotion, Node, Operation, OriginPlane, PatternKind, Material, Num, Parameter, PocketShape, RegenCache, Scene, Sketch,
 };
 use fission_parts::{with_root, Http, Library, Manifest, Measured, Part, Response, Trust};
 
 use crate::app::{Geometry, Solid};
+use crate::render::look::appearances;
 use crate::parts::{command, Args, Outcome, World};
 use crate::worker::{measure, Worker};
 
@@ -360,7 +361,7 @@ fn a_scene_never_prints_a_part() {
         // Under the slab, so it would show in the lowest point.
         doc.push(placed(&board, [-10.0, -5.0, -8.0], [0.0; 3]));
         let mut out = |root: Node, include: bool| {
-            let doc = Document { scene: Some(Scene { cell: 0.5.into(), root }), ..doc.clone() };
+            let doc = Document { scene: Some(Scene { color: None, material: None, cell: 0.5.into(), root }), ..doc.clone() };
             let path = shelf.dir.join("s.3mf");
             worker.export(&doc.to_ron().unwrap(), &[], &path, include).map(|said| (objects(&path), said))
         };
@@ -407,11 +408,11 @@ fn a_part_cuts_a_scene_and_is_checked_against_it() {
         let part = doc.push(placed(&board, [-10.0, -5.0, 3.0], [0.0; 3]));
         doc.push(FeatureKind::Pocket { part, clearance: 0.3, shape: PocketShape::Outline, up: [0.0, 0.0, 1.0], open: true, operation: Operation::NewBody });
         let body = |n: &str| Node::Body(n.into());
-        doc.scene = Some(Scene { cell: 0.0.into(), root: Node::Cut { from: Box::new(body("Body1")), tools: vec![body("Pocket1")], blend: 0.0.into() } });
+        doc.scene = Some(Scene { color: None, material: None, cell: 0.0.into(), root: Node::Cut { from: Box::new(body("Body1")), tools: vec![body("Pocket1")], blend: 0.0.into() } });
         let found = worker.overlaps(&doc, 0.01).unwrap();
         assert!(found.pairs.is_empty() && found.unchecked.is_empty(), "{found:?}");
         // With nothing cut for it, the whole board is in the way.
-        let solid = Document { scene: Some(Scene { cell: 0.0.into(), root: body("Body1") }), ..doc.clone() };
+        let solid = Document { scene: Some(Scene { color: None, material: None, cell: 0.0.into(), root: body("Body1") }), ..doc.clone() };
         let found = worker.overlaps(&solid, 0.01).unwrap();
         assert!((found.pairs[0].2 - 232.0).abs() < 0.1 && found.pairs[0].0 == "Scene", "{found:?}");
     });
@@ -429,7 +430,7 @@ fn a_scene_may_measure_a_part_anywhere() {
         let part = || Box::new(Node::Body("Board b".into()));
         let grown = |by: &str| Node::Grow { node: part(), by: by.into(), blend: 0.0.into() };
         // A skin round the part, printed: the part is only measured.
-        doc.scene = Some(Scene { cell: 0.3.into(), root: Node::Shell { node: Box::new(grown("gap + 1")), thickness: 1.0.into() } });
+        doc.scene = Some(Scene { color: None, material: None, cell: 0.3.into(), root: Node::Shell { node: Box::new(grown("gap + 1")), thickness: 1.0.into() } });
         let path = shelf.dir.join("skin.3mf");
         let said = worker.export(&doc.to_ron().unwrap(), &[], &path, false).unwrap();
         assert!(said.contains("closed") && said.contains("left out 1 library part(s)"), "{said}");
@@ -443,6 +444,39 @@ fn a_scene_may_measure_a_part_anywhere() {
         doc.scene.as_mut().unwrap().root = grown("0");
         let e = worker.export(&doc.to_ron().unwrap(), &[], &path, false).unwrap_err();
         assert!(e.contains("only library parts"), "{e}");
+    });
+}
+
+#[test]
+fn a_part_shows_its_files_colors_until_told_otherwise() {
+    let shelf = Shelf::new("looks");
+    let board = shelf.board("b", Trust::Community);
+    shelf.run(|_| {
+        let mut doc = Document { name: "Looks".into(), ..Default::default() };
+        doc.push(placed(&board, [0.0; 3], [0.0; 3]));
+        doc.push(slab([30.0, 20.0], 3.0));
+        let regen = doc.regenerate_cached(&kernel(), &mut RegenCache::default());
+        let mut mesh = regen.bodies[0].part.as_ref().unwrap().mesh();
+        let filed = [[0.9, 0.1, 0.1], [0.1, 0.8, 0.2]];
+        mesh.face_colors = (0..mesh.face_hints.len()).map(|i| Some(filed[i % 2])).collect();
+        let slab = fission_kernel::Mesh::default();
+        let look = |color, material: Option<&Material>| appearances(&[(color, material, &mesh), (None, None, &slab)]).unwrap().0;
+        // Alpha 0 leaves the faces their colors; the key gets their mean, not
+        // one of the colors handed out to bodies that have none.
+        let own = look(None, None);
+        assert_eq!(own[0].look.color[3], 0.0);
+        let faces: Vec<[f32; 3]> = mesh.face_colors.iter().flatten().copied().collect();
+        for k in 0..3 {
+            let (lo, hi) = faces.iter().fold((1.0f32, 0.0f32), |(lo, hi), c| (lo.min(c[k]), hi.max(c[k])));
+            assert!((lo - 1e-4..=hi + 1e-4).contains(&own[0].color[k]), "{:?}", own[0].color);
+        }
+        // The slab is then the only bare body, and stays gray.
+        assert_eq!(own[1].look.color[3], 0.0);
+        // Layer lines have no color of their own: the file's stay.
+        assert_eq!(look(None, Some(&Material::parse("printed").unwrap()))[0].look.color[3], 0.0);
+        // The feature's color, or a material that has one, goes over them.
+        assert_eq!(look(Some([1.0, 0.0, 0.0]), None)[0].color, [1.0, 0.0, 0.0]);
+        assert_eq!(look(None, Some(&Material::Circuit))[0].look.color[3], 1.0);
     });
 }
 

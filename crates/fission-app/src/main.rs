@@ -1,4 +1,3 @@
-mod animate;
 mod app;
 mod export;
 mod gizmo;
@@ -39,21 +38,20 @@ usage:
                                         the library of real parts (boards, screens,
                                         switches) to design around: see
                                         fission-app parts --help
-  fission-app animate <design> --out <dir|out.gif|out.mp4> [--joint NAME] [--from A]
-                      [--to B] [--frames N] [--pingpong] [--view home|front|top|right|...]
-                      [--size WxH] [--fps N] [--dark]
-                                        render a joint sweep headless (gif/mp4 need ffmpeg)
-  fission-app render <design> <out.png> [--size WxH] [--view home|front|back|top|bottom|
-                     right|left] [--azimuth DEG] [--elevation DEG] [--zoom F]
-                     [--box x0,y0,z0,x1,y1,z1] [--target x,y,z] [--distance MM]
-                     [--fov DEG] [--dark] [--no-grid]
-                                        render one still headless; frames the whole
-                                        model unless a box is given
+  fission-app render <design> <out.png> [--view front] [--mode wireframe|xray] [--section x]
+                                        one picture, headless
+  fission-app animate <design> --out <out.gif|out.mp4|folder> [--joint NAME | --sweep x]
+                                        a joint moving, or a section going through the model
+  fission-app review <design> --out <folder>
+                                        a set of pictures (views, a section, an x-ray) and
+                                        a contact sheet of them
+                                        (all options: fission-app render --help)
   fission-app knobs <design> [--json]   list the design's knobs: the values it offers to turn
   fission-app knobs <design> --set KNOB=VALUE... [--out FILE.fission]
                                         turn knobs and save the design, once it's known to
-                                        build. export, render, interfere and animate take
-                                        --set too, for that one run; the file stays as it is
+                                        build. export, render, animate, review and interfere
+                                        take --set too, for that one run; the file stays as
+                                        it is
   fission-app install-desktop           add a launcher + icon to ~/.local/share";
 
 fn main() -> ExitCode {
@@ -74,8 +72,9 @@ fn main() -> ExitCode {
             }
         }
         Some("interfere") => interfere_cli(&args[1..]),
-        Some("animate") => animate_cli(&args[1..]),
-        Some("render") => render_cli(&args[1..]),
+        Some("animate") => render::cli::animate(&args[1..]),
+        Some("render") => render::cli::render(&args[1..]),
+        Some("review") => render::cli::review(&args[1..]),
         Some("knobs") => knobs::cli(&args[1..]),
         Some("parts") => parts::run(&args[1..]),
         Some("install-desktop") => install_desktop(),
@@ -235,80 +234,6 @@ impl Flags {
     }
 }
 
-impl Flags {
-    /// `--size WxH`, in pixels.
-    fn size(&self, default: [u32; 2]) -> Result<[u32; 2], String> {
-        let Some(s) = self.values.get("size") else { return Ok(default) };
-        let (w, h) = s.split_once(['x', 'X']).ok_or("--size is WxH, e.g. 960x640")?;
-        let size: [u32; 2] = [w.parse().map_err(|_| "--size width")?, h.parse().map_err(|_| "--size height")?];
-        if size.contains(&0) {
-            return Err("--size can't be zero".into());
-        }
-        Ok(size)
-    }
-    /// `--view NAME`, home when not given.
-    fn view(&self) -> Result<viewport::StandardView, String> {
-        match self.values.get("view") {
-            Some(v) => viewport::StandardView::parse(v).ok_or(format!("unknown view '{v}'")),
-            None => Ok(viewport::StandardView::Home),
-        }
-    }
-    /// `--name a,b,c`: exactly N numbers.
-    fn list<const N: usize>(&self, name: &str) -> Result<Option<[f32; N]>, String> {
-        let Some(text) = self.values.get(name) else { return Ok(None) };
-        let numbers: Vec<f32> = text
-            .split(',')
-            .map(|n| n.trim().parse().map_err(|_| format!("--{name}: '{n}' isn't a number")))
-            .collect::<Result<_, _>>()?;
-        numbers.try_into().map(Some).map_err(|_| format!("--{name} takes {N} numbers separated by commas"))
-    }
-}
-
-fn render_cli(args: &[String]) -> ExitCode {
-    let run = || -> Result<ExitCode, String> {
-        // The image may follow the design, as in `export`, or come as --out.
-        let (mut args, sets) = knobs::take_sets(args)?;
-        let positional = (args.len() > 1 && !args[0].starts_with("--") && !args[1].starts_with("--")).then(|| args.remove(1));
-        let f = flags(&args, &["dark", "no-grid"])?;
-        let design = f.design.clone().ok_or("render needs a design")?;
-        let out = positional.or_else(|| f.values.get("out").cloned()).ok_or("render needs an image to write, e.g. out.png")?;
-        if !out.to_ascii_lowercase().ends_with(".png") {
-            return Err(format!("'{out}': render writes PNG images"));
-        }
-        let frame = f.list::<6>("box")?.map(|b| {
-            let (a, b) = ([b[0], b[1], b[2]], [b[3], b[4], b[5]]);
-            (std::array::from_fn(|k| a[k].min(b[k])), std::array::from_fn(|k| a[k].max(b[k])))
-        });
-        let zoom: f32 = f.num("zoom")?.unwrap_or(1.0);
-        if zoom <= 0.0 {
-            return Err("--zoom must be more than zero".into());
-        }
-        let opts = render::Options {
-            view: render::View {
-                standard: f.view()?,
-                azimuth: f.num("azimuth")?,
-                elevation: f.num("elevation")?,
-                frame,
-                target: f.list::<3>("target")?,
-                zoom,
-                distance: f.num("distance")?,
-                fov: f.num("fov")?,
-            },
-            size: f.size([1280, 800])?,
-            dark: f.on("dark"),
-            grid: !f.on("no-grid"),
-            out: PathBuf::from(out),
-        };
-        let mut kernel = worker::Kernel::new();
-        let mut doc = load_design(&design, &mut kernel)?;
-        knobs::apply(&mut doc, &sets)?;
-        let (summary, failed) = render::run(&doc, &mut kernel, &opts)?;
-        println!("{summary}");
-        Ok(if failed { ExitCode::from(3) } else { ExitCode::SUCCESS })
-    };
-    run().unwrap_or_else(fail)
-}
-
 fn fail(message: impl std::fmt::Display) -> ExitCode {
     eprintln!("fission: {message}");
     ExitCode::FAILURE
@@ -372,34 +297,6 @@ fn serde_json_like(sweep: &fission_model::motion::Sweep, collides: bool) -> Stri
         .collect();
     let clear = sweep.clear.map_or("null".into(), |(lo, hi)| format!("[{lo},{hi}]"));
     format!("{{\"joint\":{},\"collides\":{collides},\"clear\":{clear},\"samples\":[{}]}}", q(&sweep.joint), samples.join(","))
-}
-
-fn animate_cli(args: &[String]) -> ExitCode {
-    let run = || -> Result<ExitCode, String> {
-        let (args, sets) = knobs::take_sets(args)?;
-        let f = flags(&args, &["pingpong", "dark"])?;
-        let design = f.design.clone().ok_or("animate needs a design")?;
-        let out = f.values.get("out").ok_or("animate needs --out <dir|file.gif|file.mp4>")?;
-        let (size, view) = (f.size([960, 640])?, f.view()?);
-        let opts = animate::Options {
-            joint: f.str("joint").into(),
-            from: f.num("from")?,
-            to: f.num("to")?,
-            frames: f.num("frames")?.unwrap_or(30),
-            pingpong: f.on("pingpong"),
-            view,
-            size,
-            fps: f.num("fps")?.unwrap_or(15),
-            dark: f.on("dark"),
-            out: PathBuf::from(out),
-        };
-        let mut kernel = worker::Kernel::new();
-        let mut doc = load_design(&design, &mut kernel)?;
-        knobs::apply(&mut doc, &sets)?;
-        println!("{}", animate::run(&doc, &mut kernel, &opts)?);
-        Ok(ExitCode::SUCCESS)
-    };
-    run().unwrap_or_else(fail)
 }
 
 /// Print each feature's error or warning; true if any feature failed.

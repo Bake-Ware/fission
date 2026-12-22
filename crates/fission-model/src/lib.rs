@@ -14,10 +14,12 @@ mod params;
 mod history;
 pub mod thread;
 pub mod f3d;
+pub mod material;
 pub mod motion;
 pub mod overlap;
 pub mod parts;
 pub mod scene;
+pub use material::Material;
 pub use parts::{PlacedPart, PocketShape};
 pub use scene::{Node, Scene};
 pub use curve::{Curve3, Path3d};
@@ -1003,6 +1005,9 @@ pub struct Feature {
     /// pickers and swatches show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[f32; 3]>,
+    /// What that body is made of, in pictures (see [`Material`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<Material>,
     /// Name of the body this feature creates (default: Body<n>).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name: Option<String>,
@@ -1071,7 +1076,7 @@ impl Document {
         let name = format!("{}{}", kind.type_name(), n);
         let at = self.marker.min(self.features.len());
         self.remap(|i| Some(if i >= at { i + 1 } else { i }));
-        self.features.insert(at, Feature { name, kind, suppressed: false, target: None, exprs: Default::default(), color: None, body_name: None });
+        self.features.insert(at, Feature { name, kind, suppressed: false, target: None, exprs: Default::default(), color: None, material: None, body_name: None });
         self.marker = at + 1;
         at
     }
@@ -1267,7 +1272,12 @@ impl Document {
     pub fn same_except_appearance(&self, other: &Document) -> bool {
         let plain = |d: &Document| {
             let mut d = d.clone();
-            d.features.iter_mut().for_each(|f| f.color = None);
+            for f in &mut d.features {
+                (f.color, f.material) = (None, None);
+            }
+            if let Some(scene) = &mut d.scene {
+                (scene.color, scene.material) = (None, None);
+            }
             d
         };
         self.features.len() == other.features.len() && plain(self) == plain(other)

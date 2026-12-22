@@ -178,6 +178,17 @@ pub fn welded(mesh: &Mesh) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     (positions, triangles)
 }
 
+/// Triangles filling flat outlines: outer ones counter-clockwise, holes
+/// clockwise, nested as deep as they like. The indices count the outlines'
+/// points in order.
+pub fn fill_outlines(outlines: &[Vec<[f64; 2]>]) -> Vec<[u32; 3]> {
+    use manifold_rust::linalg::Vec2;
+    let polygons = outlines.iter().map(|o| o.iter().map(|&[x, y]| Vec2 { x, y }).collect()).collect();
+    // -1: it picks a tolerance to suit the outlines' size.
+    let filled = manifold_rust::polygon::triangulate(&polygons, -1.0, true);
+    filled.iter().map(|t| [t.x as u32, t.y as u32, t.z as u32]).collect()
+}
+
 /// Edges that aren't shared by exactly two triangles running opposite
 /// ways: (open or flipped, shared by more than two).
 pub fn edge_problems(triangles: &[[u32; 3]]) -> (usize, usize) {

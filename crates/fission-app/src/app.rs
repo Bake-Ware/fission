@@ -2083,10 +2083,17 @@ impl eframe::App for FissionApp {
                 }
                 None => (fission_kernel::Plane::XY, 10.0),
             };
-            self.viewport.body_colors = self
+            self.viewport.looks = self
                 .bodies
                 .iter()
-                .map(|b| crate::viewport::appearance(self.doc.features.get(b.created_by).and_then(|f| f.color)))
+                .map(|b| {
+                    let (color, material) = match (&self.doc.scene, self.doc.features.get(b.created_by)) {
+                        (Some(s), _) if b.created_by == crate::worker::SCENE_BODY => (s.color, s.material.as_ref()),
+                        (_, Some(f)) => (f.color, f.material.as_ref()),
+                        _ => (None, None),
+                    };
+                    crate::render::look::plain_look(color, material, &b.mesh)
+                })
                 .collect();
             let events = self.viewport.show(ui, &rs, &self.bodies, &extra);
 

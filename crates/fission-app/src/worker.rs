@@ -213,8 +213,10 @@ type SceneMesh = Result<(MeshBody, bool), KernelError>;
 fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    // Its expressions' values too: the parameters behind them.
-    ron::to_string(&(&doc.scene, &doc.parameters)).unwrap_or_default().hash(&mut h);
+    // Its expressions' values too: the parameters behind them. Not its
+    // appearance, which doesn't change the mesh.
+    let scene = doc.scene.as_ref().map(|s| (&s.cell, &s.root));
+    ron::to_string(&(scene, &doc.parameters)).unwrap_or_default().hash(&mut h);
     for s in solids {
         (std::rc::Rc::as_ptr(s) as usize).hash(&mut h);
     }

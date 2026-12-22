@@ -10,7 +10,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/100%25-Rust-f74c00?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-OpenCascade%207.8-1d6cff?style=for-the-badge">
   <img alt="GPU" src="https://img.shields.io/badge/render-wgpu-7c8cff?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-292%20passing-2ea043?style=for-the-badge">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-329%20passing-2ea043?style=for-the-badge">
   <img alt="f3d" src="https://img.shields.io/badge/opens-.f3d%20timelines-ff5ecd?style=for-the-badge">
 </p>
 
@@ -34,7 +34,7 @@ Desktop CAD was designed for a person with a mouse. Agents now write code, run t
 | | Traditional CAD | **Fission** |
 |---|---|---|
 | **Design file** | Opaque binary blob | **Readable [RON](https://github.com/ron-rs/ron) text**: a list of features and parameters that an agent can diff, write and review in a PR |
-| **Automation** | A scripting API bolted onto the GUI | **Headless CLI**: `fission-app export design.f3d out.stl` replays the whole timeline without a window, and `fission-app render design.fission out.png` takes its picture |
+| **Automation** | A scripting API bolted onto the GUI | **Headless CLI**: `fission-app export design.f3d out.stl` replays the whole timeline without a window, and `fission-app review design.fission --out pics/` takes a set of pictures of it, a section and an X-ray included |
 | **UI state** | Click to get there | **Scriptable states**: `FISSION_DEMO="edit:3,preview"` boots the app into any dialog for screenshot tests |
 | **Motion checks** | Drag it in the GUI and look | **`fission-app interfere`** sweeps a joint and gives the exact overlap in mm³ at every step (exit 3 on a collision). **`fission-app animate`** renders the sweep to a GIF or MP4 without a window |
 | **Kernel crashes** | Take the app down | **Crash-isolated worker**: the geometry kernel runs in its own process. If it dies, Fission bisects the timeline and marks the one bad feature red |
@@ -116,6 +116,29 @@ fission-app render part.fission out/corner.png --box 0,0,40,30,30,60          # 
 - The camera frames every body. `--box x0,y0,z0,x1,y1,z1` frames that box instead, `--zoom 2` moves in to twice the size, `--target x,y,z` looks at a point, and `--distance` (mm) and `--fov` (degrees) set the eye directly.
 - Bodies keep their appearance colours, however many there are. Exit codes and the error and warning lists are the same as `export`.
 
+The same options cut a model open, see through it and give it materials, in stills and in animations:
+
+<table>
+<tr>
+<td width="50%"><img src="docs/img/render-section.png" alt="A case cut open with its board left whole and a key of colours"></td>
+<td width="50%"><img src="docs/img/render-sweep.gif" alt="A section plane going through the case and back"></td>
+</tr>
+</table>
+
+```sh
+fission-app review  part.fission --out out/review                             # views, a section, an X-ray, a contact sheet
+fission-app render  part.fission out/cut.png --section x --uncut Board --legend
+fission-app render  part.fission out/xray.png --mode xray                     # or wireframe
+fission-app render  part.fission out/look.png --material Shell=printed,Lid=clear
+fission-app animate part.fission --sweep x --pingpong --out sweep.gif         # the section goes through the model
+```
+
+- `--section` takes an axis (`x`, `y:12`, `z:25%`) or a freeform plane (`PX,PY,PZ:NX,NY,NZ`). Cut faces are filled in, each body in its colour with its own hatch.
+- A `material` next to a feature's `color` in the design file (printed plastic, clear plastic, metal, rubber, circuit board, or an image) shows in every picture.
+- `--json` reports the files, the camera, and which body has which colour.
+
+Everything they do, with pictures: [docs/rendering.md](docs/rendering.md).
+
 Joints can be swept without a window, too:
 
 ```sh
@@ -180,7 +203,8 @@ fission-app animate case.fission --dark --out frames/          # a PNG per frame
 
 - One camera frames the bodies over the **whole** sweep, so the zoom never jumps between frames.
 - Views: `home`, `front`, `back`, `top`, `bottom`, `left`, `right`. Add `--dark` for the dark theme.
-- `--pingpong` adds the return leg. GIF (with a per-file palette) and MP4 are encoded with `ffmpeg`. Give a directory instead to get the raw frames.
+- `--pingpong` adds the return leg. GIF (720x480 unless you say otherwise, with a per-file palette) and MP4 are encoded with `ffmpeg`. Give a directory instead to get the raw frames.
+- A joint can move with a fixed `--section`, in `--mode xray`, or both. `--sweep x` moves the section instead of a joint. See [docs/rendering.md](docs/rendering.md).
 
 ### 💥 Interference
 
@@ -341,7 +365,7 @@ Fission contains **no Autodesk code, icons, assets or text**. The UI was rebuilt
 cargo test --release --workspace --exclude opencascade
 ```
 
-There are 292 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, a board carrier built at both ends of its knobs, measured clearances round an imported STEP file, watertight STL and 3MF), the parts library (search, trust, offline and rate-limited sources on a fake network, prints that never contain a part), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
+There are 329 tests. They cover the sketch solver and every sketch tool, typed-value expressions, timeline semantics on a fake kernel (rollback, suppress, errors, undo, save/load, reference remapping), construction geometry, paths in space and patterns along them, the render camera, sections (closed cut faces in the right place, sweep ranges), materials, command-line options, field bodies (exact distances, fillet radii, closed meshes, and the example designs replayed and measured), scenes (exact mesh booleans, a gauntlet whose bores are measured against their cylinders, a board carrier built at both ends of its knobs, measured clearances round an imported STEP file, watertight STL and 3MF), the parts library (search, trust, offline and rate-limited sources on a fake network, prints that never contain a part), and real OCCT geometry: fillets, shells, drafts, holes, threads (checked watertight), coils, splits, exact areas and volumes, STEP round trips. Tests that decode and replay real `.f3d` files run when samples are present. Put them in `$FISSION_SAMPLES` (`flathex.f3d`, `clouds.f3d`, `camera.f3d`), or `out/f3d`.
 
 `tools/stl/check_stl.py` checks that an exported mesh is printable: closed, consistently oriented, with its volume and bounding box. `tools/stl/flatten_orca.py` resolves OrcaSlicer preset inheritance so the slicer CLI can run in CI.
 

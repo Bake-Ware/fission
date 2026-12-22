@@ -1329,7 +1329,7 @@ fn scene_doc(root: Node) -> Document {
     });
     doc.features[0].name = "Plate".into();
     doc.features[1].body_name = Some("Bore".into());
-    doc.scene = Some(Scene { cell: Num::ZERO, root });
+    doc.scene = Some(Scene { cell: Num::ZERO, root, color: None, material: None });
     doc
 }
 

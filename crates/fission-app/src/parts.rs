@@ -12,7 +12,7 @@ use fission_parts::sources::{self, Fetched};
 use fission_parts::{fetch, search, Added, Dimension, Http, Library, Manifest, Measured, Part, Placement, Points, Response, Source, Stated, Trust};
 use serde_json::{json, Value};
 
-use crate::{render, viewport, worker};
+use crate::{render, worker};
 
 const USAGE: &str = "\
 usage: fission-app parts <command> [--library DIR] [--json]
@@ -599,14 +599,8 @@ impl World for Real {
         let turn = m.points.up.as_ref().map_or([0.0; 3], |up| Placement::stand(up.dir));
         let mut doc = Document { name: m.title(), ..Default::default() };
         doc.push(FeatureKind::Part { id: m.id.clone(), sha256: m.sha256.clone(), source: m.source.clone(), at: [0.0; 3], turn });
-        let opts = render::Options {
-            view: render::View { standard: viewport::StandardView::Home, ..Default::default() },
-            size: [640, 480],
-            dark: false,
-            grid: false,
-            out: part.thumbnail(),
-        };
-        render::run(&doc, &mut self.kernel, &opts).map(|_| ())
+        let shot = render::Shot { size: [640, 480], grid: false, ..Default::default() };
+        render::picture(doc, &mut self.kernel, &shot, &part.thumbnail())
     }
 }
 

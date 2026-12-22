@@ -45,6 +45,11 @@ pub struct Scene {
     #[serde(default)]
     pub cell: Num,
     pub root: Node,
+    /// Appearance, like a feature's: an sRGB color and a material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<crate::Material>,
 }
 
 /// A node of the scene's tree.
