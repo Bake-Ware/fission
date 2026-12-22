@@ -189,7 +189,7 @@ fn cradle(m: &mut Maker, i: usize, no_holes: bool) -> Result<(), String> {
         base.push(intersect(vec![column(body(), up, across, End::Past, End::Bottom(less(0.0)), Num::ZERO), crate_()]));
     }
     let high = ((hi[2] - lo[2]) / 2.0).min(RIM_HIGH);
-    base.push(column(body(), up, across, End::Past, End::Bottom(mm(high)), format!("{CLEARANCE} + {}", say(THICK)).as_str()));
+    base.push(super::fasten::by_the_wall(m, |by| column(body(), up, across, End::Past, End::Bottom(mm(high)), format!("{CLEARANCE} + {}", say(THICK + by)).as_str())));
     let base = cut(union(base), vec![uses(WAY_IN)]);
     m.base.push(base);
 

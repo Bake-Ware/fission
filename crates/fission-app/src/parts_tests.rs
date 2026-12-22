@@ -21,12 +21,12 @@ fn kernel() -> Geometry {
 }
 
 /// A library of its own for one test.
-struct Shelf {
-    dir: PathBuf,
+pub(crate) struct Shelf {
+    pub dir: PathBuf,
 }
 
 impl Shelf {
-    fn new(name: &str) -> Shelf {
+    pub fn new(name: &str) -> Shelf {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!("fission-shelf-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -38,7 +38,7 @@ impl Shelf {
         self.dir.join("library")
     }
 
-    fn run<T>(&self, f: impl FnOnce(&Library) -> T) -> T {
+    pub fn run<T>(&self, f: impl FnOnce(&Library) -> T) -> T {
         with_root(&self.root(), || f(&Library::open()))
     }
 
@@ -50,7 +50,7 @@ impl Shelf {
         self.add(id, trust, &step)
     }
 
-    fn add(&self, id: &str, trust: Trust, step: &Path) -> Part {
+    pub fn add(&self, id: &str, trust: Trust, step: &Path) -> Part {
         let measured = measure(&kernel(), step).unwrap();
         let m = Manifest {
             id: id.into(),
@@ -73,7 +73,7 @@ impl Drop for Shelf {
     }
 }
 
-fn block(k: &Geometry, at: [f64; 3], size: [f64; 3]) -> Solid {
+pub(crate) fn block(k: &Geometry, at: [f64; 3], size: [f64; 3]) -> Solid {
     k.translate(&k.extrude(&Profile::rect(Plane::XY, [0.0, 0.0], [size[0], size[1]]), size[2]).unwrap(), at)
 }
 
@@ -82,7 +82,7 @@ fn write_board(path: &Path, length: f64) {
     k.export_step(&[block(&k, [0.0; 3], [length, 10.0, 1.0]), block(&k, [8.0, 3.0, 1.0], [4.0, 4.0, 2.0])], path).unwrap();
 }
 
-fn placed(part: &Part, at: [f64; 3], turn: [f64; 3]) -> FeatureKind {
+pub(crate) fn placed(part: &Part, at: [f64; 3], turn: [f64; 3]) -> FeatureKind {
     FeatureKind::Part { id: part.manifest.id.clone(), sha256: part.manifest.sha256.clone(), source: part.manifest.source.clone(), at, turn }
 }
 

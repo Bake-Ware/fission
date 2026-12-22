@@ -581,6 +581,16 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
         m.define(name, union(inside));
         union(vec![shell, intersect(vec![uses(name), uses(SKIN)])])
     };
+    if let (true, Some(size)) = (m.options.open && split.is_none(), m.options.size) {
+        // All that is over the inside's ceiling.
+        const FAR: f64 = 400.0;
+        let over = Node::Exact(Shape::Box { center: mm3([0.0, 0.0, FAR / 2.0]), size: mm3([2.0 * FAR, 2.0 * FAR, FAR]), round: Num::ZERO });
+        let by = [Num::ZERO, Num::ZERO, format!("{} - {WALL}", say(size[2])).as_str().into()];
+        let over = Node::Move { node: Box::new(over), by, axis: mm3([0.0, 0.0, 1.0]), degrees: Num::ZERO, about: mm3([0.0; 3]) };
+        let up = m.up();
+        m.cuts.push(place(over, On::World, mm3([0.0; 3]), up, None));
+        m.report.made.push("open at the top".into());
+    }
     let cuts = std::mem::take(&mut m.cuts);
     let mut cutters = Vec::new();
     if !cuts.is_empty() {
@@ -597,15 +607,6 @@ fn finish(mut m: Maker, split: Option<&fasten::Split>, looks: &[Piece]) -> (Docu
     match split {
         None => {
             let inside = in_base.into_iter().chain(in_lid).collect();
-            if let (true, Some(size)) = (m.options.open, m.options.size) {
-                // All that is over the inside's ceiling.
-                const FAR: f64 = 400.0;
-                let over = Node::Exact(Shape::Box { center: mm3([0.0, 0.0, FAR / 2.0]), size: mm3([2.0 * FAR, 2.0 * FAR, FAR]), round: Num::ZERO });
-                let by = [Num::ZERO, Num::ZERO, format!("{} - {WALL}", say(size[2])).as_str().into()];
-                let over = Node::Move { node: Box::new(over), by, axis: mm3([0.0, 0.0, 1.0]), degrees: Num::ZERO, about: mm3([0.0; 3]) };
-                cutters.push(place(over, On::World, mm3([0.0; 3]), up, None));
-                m.report.made.push("open at the top".into());
-            }
             let node = cut(shell(&mut m, IN_BASE, inside), cutters);
             piece("Case", node, up);
         }

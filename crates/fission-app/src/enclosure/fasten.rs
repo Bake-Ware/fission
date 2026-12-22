@@ -187,19 +187,24 @@ impl Post {
     }
 }
 
-/// How wide a slit between a post and the wall is filled.
+/// How wide a slit between a post, or a cradle, and the wall is filled.
 const SLIT: f64 = 1.0;
 
 /// A post as it stands in the case: where it comes this near the wall, the
 /// slit left between them is filled, clear of the way the parts take.
 fn standing(m: &Maker, post: &Post, wider: impl Fn(f64) -> Node) -> Node {
+    by_the_wall(m, |by| post.node(wider(by), None))
+}
+
+/// The same for anything that can be made wider all round.
+pub fn by_the_wall(m: &Maker, wider: impl Fn(f64) -> Node) -> Node {
     let mut tools = vec![grow(uses(SKIN), format!("-({WALL} + {SLIT})").as_str())];
     for way in [WAY_IN, WAY_UP] {
         if m.defines(way) {
             tools.push(uses(way));
         }
     }
-    union(vec![post.node(wider(0.0), None), cut(post.node(wider(SLIT), None), tools)])
+    union(vec![wider(0.0), cut(wider(SLIT), tools)])
 }
 
 /// How deep the wall runs into a post.
@@ -521,6 +526,11 @@ fn lip(m: &mut Maker, split: &mut Split) {
         }
         out
     };
+    // The hollow at the split, straight on.
+    let straight = |by: f64| {
+        let on = On::Box { of: Box::new(anchor(m)), side: [Num::ZERO, Num::ZERO, Num::Value(-1.0)] };
+        Node::Section { node: Box::new(inside(by)), on, at: [Num::ZERO, Num::ZERO, SPLIT.into()], z: super::dir3(split.normal), along: super::dir3(m.up()) }
+    };
     // Above the split it is part of the wall; its top steps back to the
     // wall at 45 degrees, so it prints upside down without support.
     let steps = 3;
@@ -528,6 +538,8 @@ fn lip(m: &mut Maker, split: &mut Split) {
         let back = (LIP_GAP + LIP_THICK) * i as f64 / steps as f64;
         let mut tools = hollow();
         tools[0] = inside(LIP_GAP + LIP_THICK - back);
+        // Under a low ceiling it would close the hollow off.
+        tools.push(straight(LIP_GAP + LIP_THICK - back));
         let band = field(slab(if i == 0 { -0.5 } else { LIP_ROOT - 0.5 }, LIP_ROOT + back));
         cut(intersect(vec![on_split(m, split.normal, band), grow(uses(SKIN), format!("-{WALL} / 2").as_str())]), tools)
     };
@@ -542,8 +554,7 @@ fn lip(m: &mut Maker, split: &mut Split) {
     // It comes straight down, so where the wall leans it is no wider than
     // the hollow is at the split.
     if m.options.skin.is_some() || m.options.style == super::Style::Hug {
-        let on = On::Box { of: Box::new(anchor(m)), side: [Num::ZERO, Num::ZERO, Num::Value(-1.0)] };
-        within.push(Node::Section { node: Box::new(inside(LIP_GAP)), on, at: [Num::ZERO, Num::ZERO, SPLIT.into()], z: super::dir3(split.normal), along: super::dir3(m.up()) });
+        within.push(straight(LIP_GAP));
     }
     split.reaching.push(cut(intersect(within), tools));
     m.lid.extend(root);

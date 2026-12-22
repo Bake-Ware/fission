@@ -127,10 +127,69 @@ impl MeshSolid {
         let gl = self.0.get_mesh_gl64(0);
         let n = gl.num_prop as usize;
         let mut positions: Vec<Vec3> = gl.vert_properties.chunks_exact(n).map(|p| [p[0], p[1], p[2]]).collect();
-        let triangles: Vec<[u32; 3]> = gl.tri_verts.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+        let mut triangles: Vec<[u32; 3]> = gl.tri_verts.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+        join_neighbours(&positions, &mut triangles);
         separate_pinches(&mut positions, &triangles);
         (positions, triangles)
     }
+}
+
+/// A position as an f32 file would store it.
+fn stored(p: &Vec3) -> [u32; 3] {
+    p.map(|x| (x as f32).to_bits())
+}
+
+/// Make one of vertices that sit in the same place and have an edge between
+/// them. They aren't a pinch but what is left of an edge too short to
+/// matter, and moving them apart would fold the triangles there.
+fn join_neighbours(positions: &[Vec3], triangles: &mut Vec<[u32; 3]>) {
+    let mut into: IntMap<u32, u32> = IntMap::default();
+    let root = |into: &IntMap<u32, u32>, mut i: u32| {
+        while let Some(&next) = into.get(&i) {
+            i = next;
+        }
+        i
+    };
+    for t in triangles.iter() {
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            if a < b && stored(&positions[a as usize]) == stored(&positions[b as usize]) {
+                let (a, b) = (root(&into, a), root(&into, b));
+                if a != b {
+                    into.insert(a.max(b), a.min(b));
+                }
+            }
+        }
+    }
+    if into.is_empty() {
+        return;
+    }
+    for t in triangles.iter_mut() {
+        *t = t.map(|i| root(&into, i));
+    }
+    triangles.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+    // Two triangles now back to back on the same corners enclose nothing.
+    let sorted = |t: &[u32; 3]| {
+        let mut s = *t;
+        s.sort_unstable();
+        let even = (0..3).any(|k| [t[k], t[(k + 1) % 3], t[(k + 2) % 3]] == s);
+        (s, if even { 1 } else { -1 })
+    };
+    // How many more of a face look one way than the other.
+    let mut faces: IntMap<[u32; 3], i32> = IntMap::with_capacity_and_hasher(triangles.len(), Default::default());
+    for t in triangles.iter() {
+        let (face, way) = sorted(t);
+        *faces.entry(face).or_default() += way;
+    }
+    triangles.retain(|t| {
+        let (face, way) = sorted(t);
+        let left = faces.get_mut(&face).expect("every face was counted");
+        let keep = *left * way > 0;
+        if keep {
+            *left -= way;
+        }
+        keep
+    });
 }
 
 /// How far apart pinched vertices are set, in mm: far below anything a
@@ -142,8 +201,10 @@ const PINCH_GAP: f64 = 1e-3;
 fn separate_pinches(positions: &mut [Vec3], triangles: &[[u32; 3]]) {
     let mut at: IntMap<[u32; 3], u32> = IntMap::with_capacity_and_hasher(positions.len(), Default::default());
     let mut toward: IntMap<u32, Vec3> = IntMap::default();
-    for (i, p) in positions.iter().enumerate() {
-        let first = *at.entry(p.map(|x| (x as f32).to_bits())).or_insert(i as u32);
+    let mut used = vec![false; positions.len()];
+    triangles.iter().flatten().for_each(|&i| used[i as usize] = true);
+    for (i, p) in positions.iter().enumerate().filter(|(i, _)| used[*i]) {
+        let first = *at.entry(stored(p)).or_insert(i as u32);
         if first != i as u32 {
             toward.extend([(first, [0.0; 3]), (i as u32, [0.0; 3])]);
         }
@@ -255,6 +316,22 @@ mod tests {
         // Apart: a union is two pieces.
         let far = MeshSolid::new(&ball([40.0, 0.0, 0.0], 3.0)).unwrap();
         assert_eq!(a.boolean(&far, BooleanOp::Union, true).unwrap().pieces(), 2);
+    }
+
+    #[test]
+    fn an_edge_too_short_to_store_is_joined_not_pulled_apart() {
+        // A pyramid whose tip is two corners closer than an f32 can tell,
+        // with a flap of two triangles back to back once they are one.
+        let mut p: Vec<Vec3> = vec![[100.0, 0.0, 0.0], [101.0, 0.0, 0.0], [100.0, 1.0, 0.0], [100.3, 0.3, 1.0], [100.3 + 1e-9, 0.3, 1.0]];
+        let mut t = vec![[0, 2, 1], [0, 1, 3], [1, 2, 4], [1, 4, 3], [2, 0, 3], [2, 3, 4]];
+        assert!(is_closed(&t));
+        join_neighbours(&p, &mut t);
+        separate_pinches(&mut p, &t);
+        assert_eq!(t.len(), 4);
+        assert!(is_closed(&t) && p[3] == [100.3, 0.3, 1.0]);
+        let mut flap = vec![[0, 1, 3], [1, 0, 4], [3, 4, 2], [0, 3, 4], [1, 4, 3]];
+        join_neighbours(&p, &mut flap);
+        assert!(flap.is_empty(), "{flap:?}");
     }
 
     #[test]
