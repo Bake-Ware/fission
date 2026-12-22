@@ -137,6 +137,13 @@ fn axis_color(k: usize) -> Color32 {
     [Color32::from_rgb(222, 64, 64), Color32::from_rgb(64, 170, 72), Color32::from_rgb(56, 110, 232)][k]
 }
 
+/// Which bodies (by creating feature) are library parts, and how far to
+/// trust them, from what is shown now.
+fn part_trust(bodies: &[DisplayBody]) -> impl Fn(usize) -> Option<fission_parts::Trust> {
+    let known: Vec<_> = bodies.iter().filter_map(|b| Some((b.created_by, b.part?))).collect();
+    move |owner| known.iter().find(|(by, _)| *by == owner).map(|(_, trust)| *trust)
+}
+
 impl FissionApp {
     /// Is the open dialog a Move or Joint (whose bodies follow it live)?
     pub fn editing_rigid(&self) -> bool {
@@ -216,9 +223,10 @@ impl FissionApp {
             self.doc = edit.before;
             self.selected_feature = None;
             let base = self.rigid_base.take().map(|b| b.bodies).unwrap_or_default();
+            let trust = part_trust(&self.bodies);
             self.bodies = base
                 .into_iter()
-                .map(|(name, created_by, mesh)| DisplayBody { visible: !self.hidden.contains(&created_by), name, mesh, created_by })
+                .map(|(name, created_by, mesh)| DisplayBody { visible: !self.hidden.contains(&created_by), name, mesh, created_by, part: trust(created_by) })
                 .collect();
             let n = self.doc.features.len();
             self.status.truncate(n);
@@ -257,11 +265,12 @@ impl FissionApp {
             }
         } else {
             let visible = |owner: usize| !self.hidden.contains(&owner);
+            let trust = part_trust(&self.bodies);
             let mut shown = Vec::new();
             let mut copies = Vec::new();
             for (name, owner, mesh) in &base.bodies {
                 let moved = moving.contains(owner);
-                let body = |name: String, mesh: Mesh, created_by: usize| DisplayBody { visible: visible(created_by), name, mesh, created_by };
+                let body = |name: String, mesh: Mesh, created_by: usize| DisplayBody { visible: visible(created_by), name, mesh, created_by, part: trust(*owner) };
                 if moved && copy {
                     shown.push(body(name.clone(), mesh.clone(), *owner));
                     copies.push(body(format!("{name} (copy)"), moved_mesh(mesh, &rigid), index));

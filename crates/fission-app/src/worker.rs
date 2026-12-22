@@ -16,6 +16,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use fission_kernel::{Kernel as _, Mesh};
+use fission_model::overlap::{overlaps, Overlaps};
 use fission_model::{Document, FeatureStatus, RegenCache};
 use fission_occt::Occt;
 
@@ -32,10 +33,15 @@ pub const SCENE_BODY: usize = usize::MAX;
 enum Request {
     /// Regenerate `doc`; with `base_marker`, also the model up to that feature.
     Regen { doc: String, base_marker: Option<usize> },
-    /// Regenerate and export bodies whose creating feature isn't in `hidden`.
-    Export { doc: String, hidden: Vec<usize>, path: String },
+    /// Regenerate and export bodies whose creating feature isn't in
+    /// `hidden`; library parts only with `include_parts`.
+    Export { doc: String, hidden: Vec<usize>, path: String, include_parts: bool },
     /// Sweep a joint (by name; empty: the only one) through `values`.
     Sweep { doc: String, joint: String, values: Vec<f64>, tolerance: f64 },
+    /// Check the design as built for bodies that run into each other.
+    Overlaps { doc: String, tolerance: f64 },
+    /// The box round a STEP file's geometry.
+    Measure { path: String },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,6 +49,8 @@ pub struct MeshBody {
     pub name: String,
     pub created_by: usize,
     pub mesh: Mesh,
+    /// Set for a library part: how far its geometry can be trusted.
+    pub part: Option<fission_parts::Trust>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +67,8 @@ enum Reply {
     /// What was written, in a line.
     Export(Result<String, String>),
     Sweep(Result<fission_model::motion::Sweep, String>),
+    Overlaps(Result<fission_model::overlap::Overlaps, String>),
+    Measure(Result<fission_parts::Measured, String>),
 }
 
 pub struct RegenResult {
@@ -98,11 +108,13 @@ pub fn run_worker(port: &str) -> ExitCode {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone().expect("clone socket"));
     let mut writer = BufWriter::new(stream);
-    let mut state = Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None };
+    let mut state = Worker::new();
     while let Ok(request) = read_frame::<Request>(&mut reader) {
         let reply = match request {
             Request::Regen { doc, base_marker } => state.regen(&doc, base_marker),
-            Request::Export { doc, hidden, path } => Reply::Export(state.export(&doc, &hidden, Path::new(&path))),
+            Request::Export { doc, hidden, path, include_parts } => Reply::Export(state.export(&doc, &hidden, Path::new(&path), include_parts)),
+            Request::Overlaps { doc, tolerance } => Reply::Overlaps(parse(&doc).and_then(|doc| state.overlaps(&doc, tolerance))),
+            Request::Measure { path } => Reply::Measure(measure(&state.kernel, Path::new(&path))),
             Request::Sweep { doc, joint, values, tolerance } => Reply::Sweep(parse(&doc).and_then(|doc| {
                 let joint = doc.joint(&joint)?;
                 let regen = doc.regenerate_cached(&state.kernel, &mut state.cache);
@@ -116,6 +128,12 @@ pub fn run_worker(port: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+pub(crate) fn measure(kernel: &Geometry, path: &Path) -> Result<fission_parts::Measured, String> {
+    let solid = kernel.import_step(path).map_err(|e| e.to_string())?;
+    let (min, max) = kernel.bounds(&solid).map_err(|e| e.to_string())?.ok_or("the file holds no geometry")?;
+    Ok(fission_parts::Measured { min, max })
+}
+
 fn parse(doc: &str) -> Result<Document, String> {
     Document::from_ron(doc).map_err(|e| e.to_string())
 }
@@ -123,7 +141,7 @@ fn parse(doc: &str) -> Result<Document, String> {
 /// The worker's memory between requests: the model after each feature of
 /// recent regenerations, and display meshes by solid, so an edit rebuilds
 /// and re-tessellates only what it changed.
-struct Worker {
+pub(crate) struct Worker {
     kernel: Geometry,
     cache: RegenCache<Solid>,
     /// By solid identity; holding the solid keeps its address from being reused.
@@ -146,11 +164,11 @@ fn scene_key(doc: &Document, solids: &[Solid]) -> u64 {
 }
 
 /// What to show for a design with a scene: the scene, then the bodies it
-/// doesn't name.
+/// doesn't name, and every library part (never in the scene itself).
 pub fn scene_display(doc: &Document, bodies: Vec<MeshBody>, scene: MeshBody) -> Vec<MeshBody> {
     let named = doc.scene.as_ref().map(|s| s.root.bodies()).unwrap_or_default();
     let taken: Vec<usize> = named.iter().filter_map(|n| doc.find_named(bodies.iter().map(|b| (b.name.as_str(), b.created_by)), n)).collect();
-    std::iter::once(scene).chain(bodies.into_iter().enumerate().filter(|(i, _)| !taken.contains(i)).map(|(_, b)| b)).collect()
+    std::iter::once(scene).chain(bodies.into_iter().enumerate().filter(|(i, b)| b.part.is_some() || !taken.contains(i)).map(|(_, b)| b)).collect()
 }
 
 /// One line on what a scene came out as.
@@ -175,6 +193,10 @@ pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> Strin
 type MeshCache = HashMap<usize, (Solid, Mesh)>;
 
 impl Worker {
+    pub(crate) fn new() -> Worker {
+        Worker { kernel: fission_field::Hybrid(Occt), cache: RegenCache::default(), meshes: HashMap::new(), scene: None }
+    }
+
     fn mesh_bodies(&self, bodies: Vec<fission_model::Body<Solid>>, fresh: &mut MeshCache, errors: &mut Vec<String>) -> Vec<MeshBody> {
         bodies
             .into_iter()
@@ -183,6 +205,7 @@ impl Worker {
                 let cached = fresh.get(&key).or_else(|| self.meshes.get(&key)).map(|(_, m)| m.clone());
                 let mesh = match cached {
                     Some(mesh) => mesh,
+                    None if b.part.is_some() => b.part.as_ref().unwrap().mesh(),
                     None => match self.kernel.tessellate(&b.solid, DISPLAY_TOLERANCE) {
                         Ok(mesh) => mesh,
                         Err(e) => {
@@ -195,7 +218,7 @@ impl Worker {
                     errors.push(format!("{}: {} face(s) couldn't be displayed", b.name, mesh.skipped_faces));
                 }
                 fresh.insert(key, (b.solid.clone(), mesh.clone()));
-                MeshBody { name: b.name, created_by: b.created_by, mesh }
+                MeshBody { name: b.name, created_by: b.created_by, mesh, part: b.part.map(|p| p.trust) }
             })
             .collect()
     }
@@ -222,7 +245,7 @@ impl Worker {
                 }
             }
         };
-        Some(Ok(MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh }))
+        Some(Ok(MeshBody { name: "Scene".into(), created_by: SCENE_BODY, mesh, part: None }))
     }
 
     fn regen(&mut self, doc: &str, base_marker: Option<usize>) -> Reply {
@@ -261,22 +284,72 @@ impl Worker {
     }
 
     /// Export the scene if the design has one, else its bodies (those whose
-    /// creating feature isn't in `hidden`).
-    fn export(&mut self, doc: &str, hidden: &[usize], path: &Path) -> Result<String, String> {
+    /// creating feature isn't in `hidden`). Library parts are there for
+    /// reference and stay out unless asked for.
+    pub(crate) fn export(&mut self, doc: &str, hidden: &[usize], path: &Path, include_parts: bool) -> Result<String, String> {
         let doc = parse(doc)?;
         let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
+        let shown = regen.bodies.iter().filter(|b| !hidden.contains(&b.created_by));
+        let (parts, made): (Vec<_>, Vec<_>) = shown.partition(|b| b.part.is_some());
+        let note = parts_note(&parts, include_parts);
+        let extra = if include_parts { parts } else { Vec::new() };
         if let Some(tree) = doc.scene_tree(&regen.bodies) {
             let cell = doc.scene.as_ref().map_or(0.0, |s| s.cell);
             let (mesh, report) = self.kernel.mesh_scene(&tree?, crate::app::EXPORT_TOLERANCE, cell).map_err(|e| format!("scene: {e}"))?;
             let summary = scene_summary(&mesh, &report);
-            crate::app::write_meshes(&[(doc.name.clone(), mesh)], path)?;
-            return Ok(format!("exported the scene to {}: {summary}", path.display()));
+            let mut meshes = vec![(doc.name.clone(), mesh)];
+            meshes.extend(extra.iter().filter_map(|b| Some((b.name.clone(), b.part.as_ref()?.mesh()))));
+            crate::app::write_meshes(&meshes, path)?;
+            return Ok(format!("exported the scene to {}: {summary}{note}", path.display()));
         }
-        let bodies: Vec<_> =
-            regen.bodies.iter().filter(|b| !hidden.contains(&b.created_by)).map(|b| (b.name.clone(), b.solid.clone())).collect();
+        if made.is_empty() && extra.is_empty() && !note.is_empty() {
+            return Err(format!("nothing to export: the design has only library parts, which aren't printed{note}"));
+        }
+        let bodies: Vec<_> = made.into_iter().chain(extra).map(|b| (b.name.clone(), b.solid.clone())).collect();
         crate::app::export(&self.kernel, &bodies, path)?;
-        Ok(format!("exported {} bodies to {}", bodies.len(), path.display()))
+        Ok(format!("exported {} bodies to {}{note}", bodies.len(), path.display()))
     }
+
+    /// Bodies that run into each other as built. With a scene, what it
+    /// prints is checked against the library parts, since the bodies it is
+    /// made of overlap by design.
+    pub(crate) fn overlaps(&mut self, doc: &Document, tolerance: f64) -> Result<Overlaps, String> {
+        let regen = doc.regenerate_cached(&self.kernel, &mut self.cache);
+        // Without a body the answer would be about another design.
+        for (feature, status) in doc.features.iter().zip(&regen.status) {
+            if let FeatureStatus::Error(e) = status {
+                return Err(format!("{}: {e}", feature.name));
+            }
+        }
+        let printed = match doc.scene_tree(&regen.bodies) {
+            Some(tree) => {
+                let cell = doc.scene.as_ref().map_or(0.0, |s| s.cell);
+                Some(("Scene", self.kernel.mesh_scene(&tree?, DISPLAY_TOLERANCE, cell).map_err(|e| format!("scene: {e}"))?.0))
+            }
+            None => None,
+        };
+        Ok(overlaps(&self.kernel, &regen.bodies, printed, tolerance))
+    }
+}
+
+/// What an export says about the design's library parts: whether they are in
+/// the file, and which of them nobody has checked.
+fn parts_note(parts: &[&fission_model::Body<Solid>], included: bool) -> String {
+    if parts.is_empty() {
+        return String::new();
+    }
+    let names = |of: &[&&fission_model::Body<Solid>]| of.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+    let all: Vec<_> = parts.iter().collect();
+    let mut note = if included {
+        format!("; with {} library part(s) that aren't for printing: {}", all.len(), names(&all))
+    } else {
+        format!("; left out {} library part(s): {}", all.len(), names(&all))
+    };
+    let unsure: Vec<_> = parts.iter().filter(|b| b.part.as_ref().is_some_and(|p| !p.trust.verified())).collect();
+    if !unsure.is_empty() {
+        note += &format!(". WARNING: built around unverified geometry ({}); measure the real part before printing", names(&unsure));
+    }
+    note
 }
 
 // ---- app side ----
@@ -340,10 +413,25 @@ impl KernelClient {
         }
     }
 
-    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path) -> Result<Result<String, String>, Crashed> {
+    fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path, include_parts: bool) -> Result<Result<String, String>, Crashed> {
         let text = doc.to_ron().map_err(|_| Crashed)?;
-        match self.call(&Request::Export { doc: text, hidden: hidden.to_vec(), path: path.display().to_string() })? {
+        match self.call(&Request::Export { doc: text, hidden: hidden.to_vec(), path: path.display().to_string(), include_parts })? {
             Reply::Export(result) => Ok(result),
+            _ => Err(Crashed),
+        }
+    }
+
+    fn overlaps(&mut self, doc: &Document, tolerance: f64) -> Result<Result<Overlaps, String>, Crashed> {
+        let text = doc.to_ron().map_err(|_| Crashed)?;
+        match self.call(&Request::Overlaps { doc: text, tolerance })? {
+            Reply::Overlaps(result) => Ok(result),
+            _ => Err(Crashed),
+        }
+    }
+
+    fn measure(&mut self, path: &Path) -> Result<Result<fission_parts::Measured, String>, Crashed> {
+        match self.call(&Request::Measure { path: path.display().to_string() })? {
+            Reply::Measure(result) => Ok(result),
             _ => Err(Crashed),
         }
     }
@@ -482,11 +570,35 @@ impl Kernel {
         }
     }
 
-    /// Export the design's scene, or without one its bodies not in
-    /// `hidden`; a line on what was written.
-    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path) -> Result<String, String> {
+    /// Which bodies of the design run into each other as built.
+    pub fn overlaps(&mut self, doc: &Document, tolerance: f64) -> Result<Overlaps, String> {
         let safe = self.safe_doc(doc);
-        match self.client()?.export(&safe, hidden, path) {
+        match self.client()?.overlaps(&safe, tolerance) {
+            Ok(result) => result,
+            Err(Crashed) => {
+                self.client = None;
+                Err("the geometry kernel crashed while checking interference".into())
+            }
+        }
+    }
+
+    /// The box round a STEP file's geometry.
+    pub fn measure(&mut self, path: &Path) -> Result<fission_parts::Measured, String> {
+        match self.client()?.measure(path) {
+            Ok(result) => result,
+            Err(Crashed) => {
+                self.client = None;
+                Err("this file crashes the geometry kernel (an OpenCascade bug)".into())
+            }
+        }
+    }
+
+    /// Export the design's scene, or without one its bodies not in
+    /// `hidden`; a line on what was written. Library parts are left out
+    /// unless `include_parts`.
+    pub fn export(&mut self, doc: &Document, hidden: &[usize], path: &Path, include_parts: bool) -> Result<String, String> {
+        let safe = self.safe_doc(doc);
+        match self.client()?.export(&safe, hidden, path, include_parts) {
             Ok(result) => result,
             Err(Crashed) => {
                 self.client = None;

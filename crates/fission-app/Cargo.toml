@@ -9,6 +9,8 @@ fission-model = { path = "../fission-model" }
 fission-f3d = { path = "../fission-f3d" }
 fission-occt = { path = "../fission-occt" }
 fission-field = { path = "../fission-field" }
+fission-parts = { path = "../fission-parts" }
+serde_json = "1"
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
 egui-wgpu = "0.36"
 glam = { version = "0.33", features = ["bytemuck"] }
@@ -23,3 +25,4 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ureq = "3"

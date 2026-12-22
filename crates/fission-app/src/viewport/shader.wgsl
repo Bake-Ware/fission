@@ -61,6 +61,8 @@ struct FaceIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) id: u32,
+    // The face's own colour, if its alpha is 1.
+    @location(3) color: vec4<f32>,
 };
 
 struct FaceOut {
@@ -68,6 +70,7 @@ struct FaceOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) @interpolate(flat) id: u32,
+    @location(3) @interpolate(flat) color: vec4<f32>,
 };
 
 @vertex
@@ -77,6 +80,7 @@ fn face_vs(in: FaceIn) -> FaceOut {
     out.world = in.pos;
     out.normal = in.normal;
     out.id = in.id;
+    out.color = in.color;
     return out;
 }
 
@@ -93,6 +97,8 @@ fn face_fs(in: FaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     }
     if (look.a == 1.0 || look.a == 3.0) {
         base = look.rgb;
+    } else if (in.color.a > 0.0) {
+        base = in.color.rgb;
     }
     // Section caps: through the cut we see solids from inside (back faces).
     // Fill them flat with diagonal hatching, like Fusion's section view.

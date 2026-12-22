@@ -512,6 +512,7 @@ impl FissionApp {
             Some(_) => named
                 .iter()
                 .filter_map(|n| job.doc.find_named(shown.iter().map(|b| (b.name.as_str(), b.created_by)), n))
+                .filter(|&i| shown[i].part.is_none())
                 .map(|i| shown[i].created_by)
                 .collect(),
             None => Vec::new(),
@@ -519,7 +520,7 @@ impl FissionApp {
         self.bodies = scene
             .into_iter()
             .chain(shown)
-            .map(|b| DisplayBody { visible: self.body_shown(b.created_by), name: b.name, mesh: b.mesh, created_by: b.created_by })
+            .map(|b| DisplayBody { visible: self.body_shown(b.created_by), name: b.name, mesh: b.mesh, created_by: b.created_by, part: b.part })
             .collect();
         self.regen_ms = job.started.elapsed().as_secs_f32() * 1000.0;
         // New meshes replace any joint preview's.
@@ -1827,7 +1828,7 @@ impl FissionApp {
             .save_file();
         if let Some(path) = file {
             let hidden: Vec<usize> = self.hidden.iter().copied().collect();
-            let exported = self.kernel().export(&self.doc, &hidden, &path);
+            let exported = self.kernel().export(&self.doc, &hidden, &path, false);
             match exported {
                 Ok(summary) => self.notify(summary, false),
                 Err(e) => self.notify(format!("Export failed: {e}"), true),
