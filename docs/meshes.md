@@ -46,6 +46,7 @@ up, because an STL can't hold them.
 | A hole | Closed with a patch. One small beside the piece it is in is no trouble. |
 | Faces turned the wrong way | Turned back, by what is next to them and by which side is the inside. |
 | Shells that cross, or lie inside each other | Joined into one solid. |
+| Shells that touch | No fault to look for: they go no further than 0.01 mm through each other, which rounding or a gap closed to nothing does. Joined too, and the report says by how much. |
 | Loose scraps that don't close | Left out, and counted. |
 | Edges shared by three or more faces | A new skin is meshed round the whole of it. The report says how far that is off. |
 | Too open to tell inside from outside | **Refused**, with the places. `mesh add --anyway` takes it as it is. |
