@@ -362,6 +362,36 @@ pub struct SceneReport {
     /// What became of the outside of the meshes from files in it, measured.
     #[serde(default)]
     pub sculpt: Option<SculptFate>,
+    /// Rounded seams whose ball doesn't fit everywhere.
+    #[serde(default)]
+    pub tight: Vec<TightSeam>,
+}
+
+/// A rounded seam at places where a ball of its radius fits nowhere near,
+/// because what meets there (or the gap between) is thinner than the ball:
+/// there is no fillet to make, and the surface has a step.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TightSeam {
+    pub op: crate::BooleanOp,
+    pub radius: f64,
+    /// One of the places.
+    pub at: Vec3,
+    /// The scene's node, as its messages name one. Empty: not known.
+    pub node: String,
+}
+
+impl TightSeam {
+    /// What to say about it.
+    pub fn line(&self) -> String {
+        let of = match self.op {
+            BooleanOp::Union => "a Union",
+            BooleanOp::Subtract => "a Cut",
+            BooleanOp::Intersect => "an Intersect",
+        };
+        let node = if self.node.is_empty() { of } else { &self.node };
+        let [x, y, z] = self.at;
+        format!("no room for the {} mm blend of {node} near ({x:.1}, {y:.1}, {z:.1}): a part or a gap there is thinner than a ball of that radius, so the surface has a step; a smaller blend would fit", (self.radius * 1000.0).round() / 1000.0)
+    }
 }
 
 /// How a mesh from a file came through a scene. Its surface is looked at in

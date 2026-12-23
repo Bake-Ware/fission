@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use fission_kernel::{BooleanOp, EdgeSelection, FaceHint, Kernel, KernelError, Mesh, Profile, Result, Vec3};
 
-use crate::mesh::{Stop, Stopped, Surface};
+use crate::mesh::{Stop, Stopped, Step, Surface};
 use crate::{Edge, Field};
 
 /// A field with how finely to mesh it, and the meshes made of it so far.
@@ -67,11 +67,12 @@ impl FieldSolid {
     }
 
     /// The body's bare surface, with cells `coarser` times the size (up to `widest`)
-    /// `tolerance` asks for, and the cell size used.
-    pub(crate) fn surface(&self, tolerance: f64, (coarser, widest): (f64, f64), stop: Stop) -> std::result::Result<(Surface, f64), Stopped> {
-        let Some(cell) = self.cell_for(tolerance) else { return Ok((Surface::default(), 0.0)) };
+    /// `tolerance` asks for, where it has steps, and the cell size used.
+    pub(crate) fn surface(&self, tolerance: f64, (coarser, widest): (f64, f64), stop: Stop) -> std::result::Result<(Surface, Vec<Step>, f64), Stopped> {
+        let Some(cell) = self.cell_for(tolerance) else { return Ok((Surface::default(), Vec::new(), 0.0)) };
         let cell = (cell * coarser).min(widest).max(cell);
-        Ok((crate::mesh::surface(&self.0.field, cell, stop)?, cell))
+        let (surface, steps) = crate::mesh::surface_and_steps(&self.0.field, cell, stop)?;
+        Ok((surface, steps, cell))
     }
 }
 

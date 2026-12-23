@@ -143,6 +143,17 @@ pub struct PieceTree<S> {
     pub tree: Tree<S>,
     /// Which way is up when it is printed.
     pub up: Option<[f64; 3]>,
+    /// The rounded seams in it, and where in the scene's tree each is.
+    pub blends: Vec<Blend>,
+}
+
+/// A rounded seam of a scene: what is done there, the ball's radius, and the
+/// way down to its node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blend {
+    pub op: BooleanOp,
+    pub radius: f64,
+    pub node: String,
 }
 
 /// A node of the scene's tree.
@@ -465,11 +476,13 @@ impl Document {
     /// [`Document::scene_tree`] for each piece the scene prints, in order.
     pub fn scene_pieces<S: Clone>(&self, bodies: &[Body<S>]) -> Option<Result<Vec<PieceTree<S>>, String>> {
         let scene = self.scene.as_ref()?;
-        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default() };
+        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default(), path: Default::default(), blends: Default::default() };
         let one = |name: &str, node: &Node, up: &Option<Num3>| -> Result<PieceTree<S>, String> {
+            // What a defined node has in it counts wherever it is used.
+            build.blends.borrow_mut().retain(|b| b.node.starts_with("Use "));
             let tree = build.tree(node, Role::Printed)?.ok_or("the scene holds only library parts, which aren't printed")?;
             let up = up.as_ref().map(|up| point(up, &build.values, "up")).transpose()?;
-            Ok(PieceTree { name: name.into(), tree, up })
+            Ok(PieceTree { name: name.into(), tree, up, blends: build.blends.borrow().clone() })
         };
         let all = || -> Result<Vec<PieceTree<S>>, String> {
             if scene.pieces.is_empty() {
@@ -496,7 +509,7 @@ impl Document {
 
     /// The same for several, which share what they both use.
     pub fn measured_trees<S: Clone>(&self, bodies: &[Body<S>], nodes: &[&Node]) -> Result<Vec<Tree<S>>, String> {
-        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default() };
+        let build = Build { doc: self, bodies, values: self.scene_values(), sketches: OnceCell::new(), inside: Default::default(), used: Default::default(), path: Default::default(), blends: Default::default() };
         nodes.iter().map(|node| build.tree(node, Role::Measured)?.ok_or_else(|| "there is nothing in it".into())).collect()
     }
 }
@@ -517,6 +530,10 @@ struct Build<'a, S> {
     inside: RefCell<Vec<String>>,
     /// Those that have been, by name and role.
     used: RefCell<Vec<(String, Role, Option<Tree<S>>)>>,
+    /// The way down to the node being worked out, and the rounded seams so
+    /// far.
+    path: RefCell<String>,
+    blends: RefCell<Vec<Blend>>,
 }
 
 /// What the space a node covers is for, which decides whether a library part
@@ -597,6 +614,7 @@ impl<S: Clone> Build<'_, S> {
                 let places = self.places(copies).map_err(here)?;
                 let Some(one) = self.within(node, "node", inner, role)? else { return Ok(None) };
                 let copy = |by: &Isometry| (if *by == Isometry::NONE { one.clone() } else { Tree::Moved { node: Box::new(one.clone()), by: *by } }, blend);
+                self.rounds(node, BooleanOp::Union, blend);
                 Ok(Some(Tree::Combine { op: BooleanOp::Union, nodes: places.iter().map(copy).collect() }))
             }
             Node::Measured { node: inner, cell } => {
@@ -662,7 +680,9 @@ impl<S: Clone> Build<'_, S> {
             return Err(format!("\"{name}\" is made from itself"));
         }
         self.inside.borrow_mut().push(name.into());
+        let way = self.path.replace(format!("Use \"{name}\" > "));
         let tree = self.tree(&found.node, role);
+        self.path.replace(way);
         self.inside.borrow_mut().pop();
         let tree = tree?.map(Tree::shared);
         self.used.borrow_mut().push((name.into(), role, tree.clone()));
@@ -725,7 +745,20 @@ impl<S: Clone> Build<'_, S> {
 
     /// The tree of `inner`, which `outer` holds as `place`.
     fn within(&self, outer: &Node, place: &str, inner: &Node, role: Role) -> Result<Option<Tree<S>>, String> {
-        self.tree(inner, role).map_err(|e| format!("{} > {place}: {e}", outer.label()))
+        let to = format!("{} > {place}: ", outer.label());
+        let was = self.path.borrow().len();
+        self.path.borrow_mut().push_str(&to);
+        let tree = self.tree(inner, role);
+        self.path.borrow_mut().truncate(was);
+        tree.map_err(|e| format!("{to}{e}"))
+    }
+
+    /// Keeps where `node`'s seams of `radius` are, for a message.
+    fn rounds(&self, node: &Node, op: BooleanOp, radius: f64) {
+        let blend = Blend { op, radius, node: format!("{}{}", self.path.borrow(), node.label()) };
+        if radius > 0.0 && !self.blends.borrow().contains(&blend) {
+            self.blends.borrow_mut().push(blend);
+        }
     }
 
     fn group(&self, outer: &Node, op: BooleanOp, nodes: Vec<(String, &Node, Role)>, blend: &Num) -> Result<Option<Tree<S>>, String> {
@@ -738,7 +771,13 @@ impl<S: Clone> Build<'_, S> {
         for (i, (place, n, role)) in nodes.into_iter().enumerate() {
             let own = n.own_blend(&self.values).map_err(|e| format!("{} > {place}: {}: {e}", outer.label(), n.label()))?;
             match self.within(outer, &place, n, role)? {
-                Some(tree) => kept.push((tree, blend.max(own))),
+                Some(tree) => {
+                    // A group's first seam is with its second node.
+                    if !kept.is_empty() {
+                        self.rounds(outer, op, blend.max(own));
+                    }
+                    kept.push((tree, blend.max(own)));
+                }
                 // What it is cut from, or shared with, can't be left out.
                 None if op == BooleanOp::Intersect || (op == BooleanOp::Subtract && i == 0) => {
                     return Err(here(format!("{place} would print the shape of a library part ({}); parts are only for cutting with, growing by a clearance, or a Union", self.named_in(n).join(", "))));
