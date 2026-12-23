@@ -81,13 +81,18 @@ the gap: the knob example's ball hangs 3 mm clear of its base.
 
 ## Known limits
 
-- A blend removes walls thinner than about its radius. Keep the radius under
-  the thinnest wall it passes.
+- A blend needs room for its ball. Beside a seam, a wall or a gap thinner than
+  twice the radius is removed or filled where the ball should have gone, with a
+  step at the end of it. Keep the radius under half the thinnest wall it
+  passes. A [scene](scenes.md) names the blend and the place when it exports.
+- Where a sharp edge of one body runs out into a blended seam on something
+  round (a ball cut from a block's edge), the fillet can end there in a small
+  step, up to a quarter of the radius high.
 - An all-edge Fillet rounds an extrusion's rims, seams between bodies, and
   corners between a profile's straight lines. A corner where a profile's line
   meets an arc stays sharp: fillet it in the sketch.
-- A Shell follows the body's distance, which reads short near joins inside the
-  body, so walls there come out thicker, never thinner.
+- A Shell follows the body's distance, which reads short near sharp joins inside
+  the body, so walls there come out thicker, never thinner.
 - A body with a step no field can express (an edge fillet, a thread, a loft,
   a STEP import) is converted from its mesh instead of from its recipe: exact to
   the mesh's 0.02 mm, with that mesh's facets.
