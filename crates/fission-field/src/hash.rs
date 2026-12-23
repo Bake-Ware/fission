@@ -4,13 +4,18 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+/// A number that looks random, the same for the same `x`.
+pub fn mix(x: u64) -> u64 {
+    let v = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    v ^ (v >> 32)
+}
+
 #[derive(Default)]
 pub struct IntHasher(u64);
 
 impl IntHasher {
     fn mix(&mut self, x: u64) {
-        let v = (self.0 ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = v ^ (v >> 32);
+        self.0 = mix(self.0 ^ x);
     }
 }
 

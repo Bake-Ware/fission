@@ -152,6 +152,22 @@ against all of them, so their order doesn't matter, and a narrow gap (between
 two ribs, say) fills to where the ball rests. A part's own inner corners stay
 as they are, except where another part's fillet runs into them.
 
+Blends go inside blends, as deep as you like and with any radii: each one
+rounds its seams with the surface the one inside it really leaves. So a groove
+with rounded edges can be cut from an ear before the ear is blended onto a
+head, or from both afterwards.
+
+What a blend can't do is round something its ball doesn't fit in. Where a wall,
+a gap, or the lens two parts share is thinner than twice the radius, no fillet
+exists. The mesh is still closed there, but the surface has a step, and the
+export says which node it is:
+
+```
+no room for the 4 mm blend of Union > node 2: Intersect near (-3.3, 3.0, -14.3):
+a part or a gap there is thinner than a ball of that radius, so the surface has
+a step; a smaller blend would fit
+```
+
 Put the precise cuts last, sharp, as B-rep bodies. In the gauntlet example
 the bores are vertices exactly on their 1.6 mm cylinder with facets within
 0.01 mm; cut in the field instead, at 1 mm cells, the same bores come out

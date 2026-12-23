@@ -499,7 +499,9 @@ pub fn mend(soup: &Soup) -> Result<Mended, String> {
     // Join what crosses or lies inside something else.
     let solid = MeshSolid::sorted_out(&points, &triangles, buried);
     if let Ok((solid, crossing)) = &solid {
-        report.crossing = *crossing;
+        // What only touches is no fault to look for in the design.
+        report.grazing = Some(0.0).filter(|_| *crossing && !buried).map(|_| deepest_crossing(&points, &triangles)).filter(|deep| *deep <= MeshReport::GRAZE);
+        report.crossing = *crossing && report.grazing.is_none();
         report.volume = solid.volume();
     }
     report.solids = report.pieces;
@@ -508,6 +510,71 @@ pub fn mend(soup: &Soup) -> Result<Mended, String> {
         report.solids = solid.bodies();
     }
     Ok(Mended { report, solid, points, triangles })
+}
+
+/// How far triangles that aren't neighbours reach through each other at most.
+fn deepest_crossing(points: &[Vec3], triangles: &[[u32; 3]]) -> f64 {
+    let all: Vec<([Vec3; 3], [u32; 3], (Vec3, Vec3))> = triangles
+        .iter()
+        .map(|t| {
+            let c = t.map(|i| points[i as usize]);
+            (c, *t, (std::array::from_fn(|k| c[0][k].min(c[1][k]).min(c[2][k])), std::array::from_fn(|k| c[0][k].max(c[1][k]).max(c[2][k]))))
+        })
+        .collect();
+    let through = |i: u32, j: u32| -> f64 {
+        let ((a, ta, (la, ha)), (b, tb, (lb, hb))) = (&all[i as usize], &all[j as usize]);
+        // Neighbours across an edge meet there and nowhere else.
+        if (0..3).any(|k| la[k] > hb[k] || lb[k] > ha[k]) || ta.iter().filter(|v| tb.contains(v)).count() > 1 {
+            return 0.0;
+        }
+        if goes_through(a, b) || goes_through(b, a) { reach_past(a, b).min(reach_past(b, a)) } else { 0.0 }
+    };
+    // Halve the triangles by where they are until few are left to compare;
+    // one across the middle goes in both halves.
+    let mut deepest = 0.0f64;
+    let mut waiting: Vec<(Vec<u32>, usize)> = vec![((0..all.len() as u32).collect(), 0)];
+    while let Some((some, depth)) = waiting.pop() {
+        let middle = |i: u32, k: usize| (all[i as usize].2 .0[k] + all[i as usize].2 .1[k]) / 2.0;
+        if some.len() > 24 && depth < 60 {
+            let wide = |k: usize| {
+                let (lo, hi) = some.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &i| (lo.min(middle(i, k)), hi.max(middle(i, k))));
+                hi - lo
+            };
+            let k = (0..3).max_by(|&a, &b| wide(a).total_cmp(&wide(b))).unwrap();
+            let at = some.iter().map(|&i| middle(i, k)).sum::<f64>() / some.len() as f64;
+            let low: Vec<u32> = some.iter().copied().filter(|&i| all[i as usize].2 .0[k] <= at).collect();
+            let high: Vec<u32> = some.iter().copied().filter(|&i| all[i as usize].2 .1[k] >= at).collect();
+            if low.len().max(high.len()) < some.len() * 9 / 10 {
+                waiting.extend([(low, depth + 1), (high, depth + 1)]);
+                continue;
+            }
+        }
+        for (n, &i) in some.iter().enumerate() {
+            for &j in &some[n + 1..] {
+                deepest = deepest.max(through(i, j));
+            }
+        }
+    }
+    deepest
+}
+
+/// How far `a`'s corners are off `b`'s plane, on each side of it at most: the
+/// lesser of the two.
+fn reach_past(a: &[Vec3; 3], b: &[Vec3; 3]) -> f64 {
+    let Some(n) = unit(cross(sub(b[1], b[0]), sub(b[2], b[0]))) else { return 0.0 };
+    let (lo, hi) = a.iter().map(|p| dot(sub(*p, b[0]), n)).fold((0.0f64, 0.0f64), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    hi.min(-lo)
+}
+
+/// Whether an edge of `a` goes through the inside of `b`.
+fn goes_through(a: &[Vec3; 3], b: &[Vec3; 3]) -> bool {
+    let n = cross(sub(b[1], b[0]), sub(b[2], b[0]));
+    let off = a.map(|p| dot(sub(p, b[0]), n));
+    (0..3).any(|i| {
+        let (x, y, p, q) = (off[i], off[(i + 1) % 3], a[i], a[(i + 1) % 3]);
+        let at = add_scaled(p, sub(q, p), x / (x - y));
+        x * y < 0.0 && (0..3).all(|e| dot(cross(sub(b[(e + 1) % 3], b[e]), sub(at, b[e])), n) > 0.0)
+    })
 }
 
 /// The pieces, each with its holes patched.
@@ -707,6 +774,21 @@ pub(crate) mod tests {
             loose.append(&Soup { points: vec![[x, 0.0, 0.0], [x + 0.5, 0.0, 1.0], [x, 1.0, x % 7.0]], triangles: vec![[0, 1, 2]] });
         }
         assert!(mend(&loose).unwrap().report.too_open.unwrap().contains("200 open pieces"));
+    }
+
+    #[test]
+    fn shells_that_only_touch_are_not_called_crossing() {
+        // A micron into each other, as two sheets a hair apart come out of
+        // a file; and as far as a fault goes.
+        for (into, touches) in [(0.001, true), (0.5, false)] {
+            let mut s = slab([0.0; 3], [10.0; 3], 4);
+            s.append(&slab([10.0 - into, 3.1, 3.2], [15.0, 7.3, 7.4], 3));
+            let m = mend(&s).unwrap();
+            assert_eq!((m.report.grazing.is_some(), m.report.crossing), (touches, !touches), "{:?}", m.report);
+            assert_eq!(m.report.line().contains("shells that touch (by 0.0010 mm at most)"), touches, "{}", m.report.line());
+            assert_eq!(m.report.line().contains("shells that cross"), !touches);
+            assert!(!m.report.clean() && m.solid.unwrap().volume() > 1000.0);
+        }
     }
 
     #[test]

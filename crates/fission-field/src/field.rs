@@ -70,6 +70,10 @@ struct Built {
     reach: Box3,
     /// See [`Field::steepness`].
     steepness: f64,
+    /// How far the value may be from what it is with every edge in it sharp
+    /// (endless: no promise), and the most that one changes per mm.
+    eased_by: f64,
+    core_steepness: f64,
     /// Joins are somewhere in it, whose values take work.
     joined: bool,
 }
@@ -123,15 +127,16 @@ enum Node {
 struct Seen {
     id: usize,
     p: Vec3,
-    value: Option<f64>,
-    look: Option<(f64, Vec3)>,
+    /// By [`Exact::index`].
+    value: [Option<f64>; 4],
+    look: [Option<(f64, Vec3)>; 4],
     guard: Option<f64>,
 }
 
 const SEEN: usize = 64;
 
 thread_local! {
-    static LAST: RefCell<Vec<Seen>> = RefCell::new((0..SEEN).map(|_| Seen { id: 0, p: [f64::NAN; 3], value: None, look: None, guard: None }).collect());
+    static LAST: RefCell<Vec<Seen>> = RefCell::new((0..SEEN).map(|_| Seen { id: 0, p: [f64::NAN; 3], value: [None; 4], look: [None; 4], guard: None }).collect());
 }
 
 /// What `of` keeps for the shared field `id` at `p`, else what `make` says.
@@ -139,7 +144,7 @@ fn once<T: Copy>(id: usize, p: Vec3, of: impl Fn(&mut Seen) -> &mut Option<T>, m
     let known = LAST.with_borrow_mut(|seen| {
         let seen = &mut seen[id % SEEN];
         if seen.id != id || seen.p != p {
-            *seen = Seen { id, p, value: None, look: None, guard: None };
+            *seen = Seen { id, p, value: [None; 4], look: [None; 4], guard: None };
         }
         *of(seen)
     });
@@ -149,7 +154,7 @@ fn once<T: Copy>(id: usize, p: Vec3, of: impl Fn(&mut Seen) -> &mut Option<T>, m
         LAST.with_borrow_mut(|seen| {
             let seen = &mut seen[id % SEEN];
             if seen.id != id || seen.p != p {
-                *seen = Seen { id, p, value: None, look: None, guard: None };
+                *seen = Seen { id, p, value: [None; 4], look: [None; 4], guard: None };
             }
             *of(seen) = Some(value);
         });
@@ -247,6 +252,53 @@ fn meet(a: f64, b: f64, edge: Edge) -> f64 {
 /// field's own slope if that is known already.
 type Side<'a> = (&'a Field, f64, f64, Option<Vec3>);
 
+/// On which side of its surface a field's value has to be the distance to the
+/// surface that is really there. On the other it may read short, and by an
+/// eased join does: past the sharp faces the rounded ones take a search.
+#[derive(Clone, Copy, PartialEq)]
+struct Exact {
+    outside: bool,
+    inside: bool,
+}
+
+impl Exact {
+    const BOTH: Exact = Exact { outside: true, inside: true };
+    /// What a surface takes: only the sign counts, and what is near zero.
+    const NEITHER: Exact = Exact { outside: false, inside: false };
+
+    /// Where a side of an intersection, of this sign, is negative: a ball
+    /// that rounds the edge rests in there.
+    fn under(sign: f64) -> Exact {
+        Exact { outside: sign < 0.0, inside: sign > 0.0 }
+    }
+
+    /// The same of what isn't in the solid.
+    fn flipped(self) -> Exact {
+        Exact { outside: self.inside, inside: self.outside }
+    }
+
+    fn index(self) -> usize {
+        self.outside as usize + 2 * self.inside as usize
+    }
+}
+
+/// A side's value at `q`, exact where that is negative.
+fn side_at(side: &Side, q: Vec3) -> f64 {
+    side.1 * side.0.read(q, Exact::under(side.1))
+}
+
+/// The same, and which way it rises.
+fn side_look(side: &Side, q: Vec3) -> (f64, Vec3) {
+    let (x, g) = side.0.gaze(q, Exact::under(side.1));
+    (side.1 * x, g.map(|g| g * side.1))
+}
+
+/// Which way a side rises at `p`, where its value was taken.
+fn side_slope(side: &Side, p: Vec3) -> Vec3 {
+    let exact = if side.2 > 0.0 { Exact::BOTH } else { Exact::under(side.1) };
+    side.0.gaze(p, exact).1.map(|g| g * side.1)
+}
+
 /// The intersection of solids at `p`, with the edges between them eased.
 ///
 /// Rounding an edge by `r` keeps what a ball of radius `r` can reach from
@@ -257,8 +309,13 @@ type Side<'a> = (&'a Field, f64, f64, Option<Vec3>);
 /// face) and nothing changes. If not, the ball has to back off until it only
 /// touches, and `p` is measured from there.
 ///
+/// The same goes outside, past the sharp faces: the surface there is the
+/// rounded one, further off, and a ball that rounds a seam with this solid
+/// rests out there. `outside` asks for that; a mesher needn't, and without it
+/// the value there is the sharp one. Where no ball fits the value steps.
+///
 /// With `slope`, also which way the value rises, else that is left zero.
-fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
+fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool, outside: bool) -> (f64, Vec3) {
     let (mut near, mut sharp, mut second) = (0, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (i, side) in sides.iter().enumerate() {
         if side.2 > sharp {
@@ -268,8 +325,8 @@ fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
         }
     }
     let size = edge.size();
-    let (field, sign, _, known) = sides[near];
-    let out = || known.unwrap_or_else(|| field.look(p).1).map(|x| x * sign);
+    let (_, sign, _, known) = sides[near];
+    let out = || known.map_or_else(|| side_slope(&sides[near], p), |g| g.map(|x| x * sign));
     let plain = || (sharp, if slope { out() } else { [0.0; 3] });
     // Easing only takes away from the sharp result, where a ball of radius
     // `size` against the nearest surface gets in the way of another (two such
@@ -277,17 +334,17 @@ fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
     // or, where another is (nearly) in its way, of an inner corner of the
     // same solid.
     let round = matches!(edge, Edge::Round(_));
-    if edge == Edge::Sharp || sharp > 0.0 || sharp < -size && round || second + sharp <= -edge.reach() {
+    if edge == Edge::Sharp || sharp > 0.0 && !outside || round && sharp >= FADES.1 * size || sharp < -size && round || second + sharp <= -edge.reach() {
         return plain();
     }
     let rise = out();
     let Some(out) = unit(rise) else { return (sharp, rise) };
     let behind = add_scaled(p, out, -(sharp + size));
     let mut other = (near, f64::NEG_INFINITY);
-    for (i, (f, sign, x, _)) in sides.iter().enumerate() {
+    for (i, side) in sides.iter().enumerate() {
         // One further off than the ball is wide can't be in its way.
-        if i != near && *x + sharp > -edge.reach() {
-            let x = sign * f.eval(behind);
+        if i != near && side.2 + sharp > -edge.reach() {
+            let x = side_at(side, behind);
             if x > other.1 {
                 other = (i, x);
             }
@@ -299,7 +356,7 @@ fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
         if !round || share <= 0.0 {
             return (sharp, rise);
         }
-        let own = sign * field.eval(behind);
+        let own = side_at(&sides[near], behind);
         if own <= -size * (1.0 - 1e-3) {
             return (sharp, rise);
         }
@@ -308,24 +365,32 @@ fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
     let (second, other) = other;
     let (eased, way) = match edge {
         Edge::Round(r) => match resting(p, behind, sides, (near, out), second, r) {
-            Some(center) => {
+            Some((center, more)) => {
                 let from = sub(p, center);
                 let off = dot(from, from).sqrt();
-                (off - r, from.map(|x| x / off))
+                (off - r + more, from.map(|x| x / off))
             }
-            // No such place found: as if the two were square to each other.
-            None => ((sharp + r).hypot(other + r) - r, out),
+            // Nowhere near does the ball fit.
+            None => (sharp + MOST_EASED * r, out),
         },
         _ => {
-            let (f, sign, ..) = sides[second];
-            let across = if slope { f.look(behind).1.map(|x| x * sign) } else { [0.0; 3] };
+            let across = if slope { side_look(&sides[second], behind).1 } else { [0.0; 3] };
             ((sharp + other + size) * FRAC_1_SQRT_2, add_scaled(out, across, 1.0).map(|x| x * FRAC_1_SQRT_2))
         }
     };
+    // However far off the ball has to go, or if it fits nowhere, that counts
+    // for no more than this: little where only its own solid is in its way,
+    // and hardly (a facet of a mesh can be).
+    let most = sharp + size * if share < 1.0 { MOST_EASED.min(STEEPEST * (other / size + 1.0)) } else { MOST_EASED };
+    let (eased, way) = if round && eased > most { (most, out) } else { (eased, way) };
+    let left = (FADES.1 - sharp / size) / (FADES.1 - FADES.0);
+    // Fading out, it is that much less for each mm further off.
+    let fading = if round && left < 1.0 { share * (eased - sharp).max(0.0) / (size * (FADES.1 - FADES.0)) } else { 0.0 };
+    let share = if round { share * left.min(1.0) } else { share };
     if eased <= sharp {
         (sharp, rise)
     } else if share < 1.0 {
-        (sharp + share * (eased - sharp), add_scaled(rise, sub(way, rise), share))
+        (sharp + share * (eased - sharp), add_scaled(add_scaled(rise, sub(way, rise), share), rise, -fading))
     } else {
         (eased, way)
     }
@@ -334,6 +399,19 @@ fn ease(p: Vec3, sides: &[Side], edge: Edge, slope: bool) -> (f64, Vec3) {
 /// How many radii off a second surface can matter to a rounded edge: two for
 /// the ball against the first, and a bit for fading in what it then does.
 pub(crate) const ROUND_REACH: f64 = 2.25;
+
+/// The most radii that rounding adds to a value. It is what a point reads that
+/// no ball of that radius comes near: where the solids are all thinner than
+/// the ball, or meet in a corner too narrow for it.
+const MOST_EASED: f64 = 3.0;
+
+/// From how many radii outside to how many rounding fades out of a value:
+/// what is left of it there is little next to the distance.
+const FADES: (f64, f64) = (4.0, 8.0);
+
+/// The most that rounding adds to a value for each mm by which the near
+/// solid itself is in the ball's way.
+const STEEPEST: f64 = 6.0;
 
 /// For [`Field::added`] and [`Field::taken`]: how thick a change has to be to
 /// count, in mm (about a tenth of a printed layer); how far outside the base
@@ -347,25 +425,77 @@ const INTO: f64 = 1.0;
 /// which one the search ends in is down to where it starts. The same goes for
 /// one far off: that may lie through a wall. So start off the other surfaces
 /// near `p` too then, and take the one nearest `p`.
-fn resting(p: Vec3, from: Vec3, sides: &[Side], near: (usize, Vec3), second: usize, r: f64) -> Option<Vec3> {
-    let off = |c: Vec3| dot(sub(p, c), sub(p, c));
+fn resting(p: Vec3, from: Vec3, sides: &[Side], near: (usize, Vec3), second: usize, r: f64) -> Option<(Vec3, f64)> {
+    let off = |(c, more): (Vec3, f64)| fission_kernel::dist(p, c) + more;
+    // Outside all of it, everything is as much further off.
+    let past = sides[near.0].2.max(0.0);
     let mut best = match touching_all(p, from, sides, near, second, r) {
-        Some((c, true)) if off(c) < (1.5 * r).powi(2) => return Some(c),
-        found => found.map(|(c, _)| c),
+        Some((c, true, more)) if off((c, more)) < past + 1.5 * r => return Some((c, more)),
+        found => found.map(|(c, _, more)| (c, more)),
     };
-    for (i, (f, sign, x, _)) in sides.iter().enumerate().filter(|(i, s)| *i != near.0 && s.2 > -r) {
-        let Some(out) = unit(f.look(p).1.map(|g| g * sign)) else { continue };
-        let from = add_scaled(p, out, -(x + r));
-        let depths = sides.iter().enumerate().filter(|(_, s)| s.2 > -ROUND_REACH * r).map(|(j, s)| (j, s.1 * s.0.eval(from)));
+    for (i, side) in sides.iter().enumerate().filter(|(i, s)| *i != near.0 && s.2 > -r - past) {
+        let Some(out) = unit(side_slope(side, p)) else { continue };
+        let from = add_scaled(p, out, -(side.2 + r));
+        let depths = sides.iter().enumerate().filter(|(_, s)| s.2 > -ROUND_REACH * r - past).map(|(j, s)| (j, side_at(s, from)));
         let Some((worst, depth)) = depths.max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
-        let found = if depth <= -r * (1.0 - 1e-3) { Some(from) } else { touching_all(p, from, sides, (i, out), worst, r).map(|(c, _)| c) };
+        let found = if depth <= -r * (1.0 - 1e-3) { Some((from, 0.0)) } else { touching_all(p, from, sides, (i, out), worst, r).map(|(c, _, more)| (c, more)) };
+        best = [best, found].into_iter().flatten().min_by(|a, b| off(*a).total_cmp(&off(*b)));
+    }
+    // No further than the corner of a block would push it: that is it.
+    if past == 0.0 || best.is_some_and(|c| off(c) < past + 1.75 * r) {
+        return best;
+    }
+    // Deep in several solids only the nearest face of each shows, and the
+    // ball may rest nearer by on another. Look round for where it fits.
+    let depth = |q: Vec3| sides.iter().enumerate().map(|(j, s)| (j, side_at(s, q))).max_by(|a, b| a.1.total_cmp(&b.1));
+    let mut around: Vec<(f64, Vec3, usize)> = Vec::with_capacity(LOOK_ROUND.len());
+    for way in LOOK_ROUND {
+        let from = add_scaled(p, way, (past + 1.1 * r) / dot(way, way).sqrt());
+        if let Some((worst, x)) = depth(from).filter(|(_, x)| *x < -0.5 * r) {
+            around.push((x, from, worst));
+        }
+    }
+    around.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, from, worst) in around.into_iter().take(3) {
+        let Some(way) = unit(side_look(&sides[worst], from).1) else { continue };
+        let found = touching_all(p, from, sides, (worst, way), worst, r).map(|(c, _, more)| (c, more));
         best = [best, found].into_iter().flatten().min_by(|a, b| off(*a).total_cmp(&off(*b)));
     }
     best
 }
 
+/// Ways to look for room round a point: to the faces and corners of a cube.
+const LOOK_ROUND: [Vec3; 14] = [
+    [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+    [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, -1.0, -1.0],
+];
+
+/// On a rough surface the ball never quite comes to rest. How much of its
+/// radius may stick out of what holds it, and how much makes a place useless;
+/// in between it counts as further off.
+const NEARLY: (f64, f64) = (0.05, 0.1);
+
+/// How much more of its radius may stick out where the search for it ended
+/// than at the best place on the way, for the end to count as good as that.
+const AS_GOOD: f64 = 0.003;
+
 /// The most surfaces the ball that rounds an edge is taken to rest on.
-const MOST_CONTACTS: usize = 5;
+const MOST_CONTACTS: usize = 6;
+
+/// Where such a ball rests on a surface.
+#[derive(Clone, Copy)]
+struct Contact {
+    /// Which side it is, and the way to it from the ball.
+    side: usize,
+    way: Vec3,
+    /// The surface there as a flat: how far the ball's middle may go from
+    /// the point it is looked for from. None until it is measured.
+    flat: Option<(Vec3, f64)>,
+}
+
+/// Faces of one solid that lean no more than this (its cosine) to each other
+/// are taken for one that curves.
+const SAME_FACE: f64 = 0.9;
 
 /// The point nearest `p` that is `r` deep under every surface at once (where
 /// a ball rounding the edge between them sits), starting the search from
@@ -375,76 +505,113 @@ const MOST_CONTACTS: usize = 5;
 /// curved ones. One solid can touch the ball in several places (two ribs
 /// side by side), so every place met is kept, not only the nearest. Also
 /// says whether it is plain: two solids, each touched once.
-fn touching_all(p: Vec3, from: Vec3, sides: &[Side], near: (usize, Vec3), second: usize, r: f64) -> Option<(Vec3, bool)> {
-    let depth = |i: usize, q: Vec3| sides[i].1 * sides[i].0.eval(q);
-    let look = |i: usize, q: Vec3| {
-        let (x, g) = sides[i].0.look(q);
-        (sides[i].1 * x, g.map(|g| g * sides[i].1))
-    };
+fn touching_all(p: Vec3, from: Vec3, sides: &[Side], near: (usize, Vec3), second: usize, r: f64) -> Option<(Vec3, bool, f64)> {
+    let depth = |i: usize, q: Vec3| side_at(&sides[i], q);
+    let look = |i: usize, q: Vec3| side_look(&sides[i], q);
     let mut c = from;
     // Each side's depth when last measured, and where that was.
     let mut seen: [(f64, Vec3); 6] = std::array::from_fn(|i| (sides.get(i).map_or(0.0, |s| s.2), p));
     let (mut last, mut stride) = ([0.0; 3], 1.0);
-    // Which side, and the way to it from the ball.
-    let mut contacts: Vec<(usize, Vec3)> = Vec::with_capacity(MOST_CONTACTS);
-    contacts.push(near);
-    contacts.push((second, unit(look(second, c).1)?));
+    // Further off than this it is of no use, see [`MOST_EASED`].
+    let within = sides[near.0].2 + (MOST_EASED + 1.0) * r;
+    let mut strayed = 0;
+    // Where it was least in the way of anything, and by how much.
+    let mut best: Option<(Vec3, f64)> = None;
+    // How far each of the last three steps went.
+    let mut strides = [f64::INFINITY; 3];
+    let mut contacts: Vec<Contact> = Vec::with_capacity(MOST_CONTACTS);
+    contacts.push(Contact { side: near.0, way: near.1, flat: None });
+    contacts.push(Contact { side: second, way: unit(look(second, c).1)?, flat: None });
     for round in 0..20 {
         // Contacts with one solid can run together: once is enough.
         let mut i = 1;
         while i < contacts.len() {
-            let (side, way) = contacts[i];
-            if contacts[..i].iter().any(|(j, w)| *j == side && dot(*w, way) > 0.999) {
+            if contacts[..i].iter().any(|a| a.side == contacts[i].side && dot(a.way, contacts[i].way) > 0.999) {
                 contacts.remove(i);
             } else {
                 i += 1;
             }
         }
-        // Each contact as a flat: how far from `p` the center
-        // may go. Measured half way to it, where it is surely the nearest,
-        // unless that is inside already: past the middle of a thin rib the
-        // way out is the far side.
-        let mut flats = [([0.0; 3], 0.0); MOST_CONTACTS];
-        for ((side, way), flat) in contacts.iter_mut().zip(&mut flats) {
-            let mut q = add_scaled(c, *way, 0.5 * r);
-            let (mut x, mut g) = look(*side, q);
+        // Each contact as a flat, measured half way to it, where it is surely
+        // the nearest, unless that is inside already: past the middle of a
+        // thin rib the way out is the far side.
+        for i in 0..contacts.len() {
+            let Contact { side, way, flat: was } = contacts[i];
+            let mut q = add_scaled(c, way, 0.5 * r);
+            let (mut x, mut g) = look(side, q);
             if x > 0.0 {
                 q = c;
-                (x, g) = look(*side, q);
+                (x, g) = look(side, q);
             }
-            *flat = (g, -r - x + dot(g, sub(q, p)));
-            *way = unit(g).unwrap_or(*way);
+            let now = unit(g).unwrap_or(way);
+            // Only a solid's nearest face shows, and by a corner of it that
+            // is now one, now the other as the ball moves. The one that was
+            // there still is, so it stays as it was last seen.
+            // On a hollow surface it would show here as less than it says.
+            let still = was.is_some_and(|(g, k)| dot(now, way) < SAME_FACE && x >= dot(g, sub(q, p)) - k - r - 0.01 * r);
+            if still {
+                if contacts.iter().enumerate().any(|(j, a)| j != i && a.side == side && dot(a.way, now) > SAME_FACE) {
+                    continue;
+                }
+                if contacts.len() < MOST_CONTACTS {
+                    contacts.push(Contact { side, way, flat: was });
+                }
+            }
+            contacts[i] = Contact { side, way: now, flat: Some((g, -r - x + dot(g, sub(q, p)))) };
         }
         let to = loop {
-            if let Some(d) = nearest_within(&flats[..contacts.len()]) {
+            let mut flats = [([0.0; 3], 0.0); MOST_CONTACTS];
+            for (flat, contact) in flats.iter_mut().zip(&contacts) {
+                *flat = contact.flat.unwrap_or_default();
+            }
+            let flats = &flats[..contacts.len()];
+            if let Some(d) = nearest_within(flats) {
                 break add_scaled(p, d, 1.0);
             }
             // They rule each other out: one was met on the way and is no
             // longer what is near. That is the one asking for the most.
             let worst = (1..contacts.len()).min_by(|&i, &j| flats[i].1.total_cmp(&flats[j].1))?;
             contacts.remove(worst);
-            flats[worst..].rotate_left(1);
+        };
+        let gone = fission_kernel::dist(p, to);
+        let to = if gone <= within { to } else {
+            strayed += 1;
+            if !(gone < 1e6 * r) || strayed > 1 {
+                return None;
+            }
+            add_scaled(p, sub(to, p), within / gone)
         };
         let step = sub(to, c);
         // On a thin round thing steps swing from side to side, each a bit
         // smaller than the last: go only as far as where that ends.
+        let mut still = 1.0;
         if dot(last, last) > 0.0 {
-            let ratio = (dot(step, last) / dot(last, last)).clamp(-1.0, 0.5);
-            stride = (stride / (1.0 - ratio)).clamp(0.3, 1.0);
+            let ratio = dot(step, last) / dot(last, last);
+            stride = (stride / (1.0 - ratio.clamp(-1.0, 0.5))).clamp(0.3, 1.0);
+            // Steps that hardly get smaller have that much further to go,
+            // which shows in the value well outside.
+            if sides[near.0].2 > 0.0 {
+                still = 1.0 / (1.0 - ratio.clamp(0.0, 0.95));
+            }
         }
         c = add_scaled(c, step, stride);
         last = step;
         let moved = dot(step, step).sqrt();
-        if !moved.is_finite() || moved > 1e3 * r {
-            return None;
-        }
         // Anything not met yet may be in the way: another solid, or once the
         // ball is about in place, or keeps going back and forth, another part
         // of one it touches.
-        let settled = moved < 1e-3 * r;
+        let settled = moved * still < 1e-3 * r;
+        // Steps that don't get smaller lead nowhere.
+        if round >= 8 && moved > 0.7 * strides[round % 3] {
+            break;
+        }
+        strides[round % 3] = moved;
         let mut clear = settled;
+        // The most that is in its way, if every solid was looked at.
+        let (mut short, mut all) = (f64::NEG_INFINITY, true);
         for i in 0..sides.len() {
-            if moved > 0.05 * r && round < 4 && contacts.iter().any(|(j, _)| *j == i) {
+            if moved > 0.05 * r && round < 4 && contacts.iter().any(|a| a.side == i) {
+                all = false;
                 continue;
             }
             // No nearer than it was, less how far the ball has gone since.
@@ -453,24 +620,33 @@ fn touching_all(p: Vec3, from: Vec3, sides: &[Side], near: (usize, Vec3), second
                     continue;
                 }
             }
-            let x = depth(i, c);
+            // The slope of joins comes with the value; that of a plain solid
+            // can take more than the value does.
+            let (x, g) = if sides[i].0 .0.joined { look(i, c) } else { (depth(i, c), [0.0; 3]) };
+            short = short.max(x + r);
             if let Some(seen) = seen.get_mut(i) {
                 *seen = (x, c);
             }
             if x > -r * (1.0 - 1e-3) {
                 clear = false;
-                let way = unit(look(i, c).1)?;
-                if contacts.len() < MOST_CONTACTS && !contacts.iter().any(|(j, w)| *j == i && dot(*w, way) > 0.98) {
-                    contacts.push((i, way));
+                let way = unit(if sides[i].0 .0.joined { g } else { look(i, c).1 })?;
+                if contacts.len() < MOST_CONTACTS && !contacts.iter().any(|a| a.side == i && dot(a.way, way) > 0.98) {
+                    contacts.push(Contact { side: i, way, flat: None });
                 }
             }
         }
         if clear {
-            return Some((c, contacts.len() == 2 && near.0 != second));
+            return Some((c, contacts.len() == 2 && near.0 != second, 0.0));
+        }
+        if all && short > f64::NEG_INFINITY && best.is_none_or(|(_, least)| short < least) {
+            best = Some((c, short));
         }
     }
-    let off = (0..sides.len()).map(|i| depth(i, c) + r).fold(f64::NEG_INFINITY, f64::max);
-    (off < 0.05 * r).then_some((c, false))
+    let short = (0..sides.len()).map(|i| depth(i, c) + r).fold(f64::NEG_INFINITY, f64::max);
+    // Where the search ended, if that is about as good: steps end there from
+    // all round, so the value is as smooth as the surfaces are.
+    let best = if short < NEARLY.0 * r && best.is_none_or(|(_, least)| short < least + AS_GOOD * r) { Some((c, short)) } else { best.into_iter().chain([(c, short)]).min_by(|a, b| a.1.total_cmp(&b.1)) };
+    best.filter(|(_, short)| *short < NEARLY.1 * r).map(|(c, short)| (c, false, STEEPEST * (short - NEARLY.0 * r).max(0.0)))
 }
 
 /// The shortest `d` with `g . d <= k` for every flat `(g, k)`. It leans on up
@@ -525,6 +701,29 @@ fn eased_guard(sides: impl Iterator<Item = f64>, edge: Edge) -> f64 {
         return sharp;
     }
     -(-sharp).min((-second - edge.reach()).max(-sharp - edge.size())).max(0.0)
+}
+
+/// How far round a point no surface lies, signed: its value with every edge
+/// sharp is `x`, which changes by `steepness` per mm at most and is the value
+/// itself up to `free` off, and anywhere no more than `eased_by` from it.
+fn room_of(x: f64, free: f64, eased_by: f64, steepness: f64) -> f64 {
+    (x.abs() / steepness).min(free.max((x.abs() - eased_by) / steepness)).copysign(x)
+}
+
+/// What a shell reads at `p`, where the solid it is made of reads `d`, and
+/// elsewhere as `at` says.
+fn hollowed(d: f64, p: Vec3, thickness: f64, open: &[(Vec3, Vec3)], mut at: impl FnMut(Vec3) -> f64) -> f64 {
+    let mut hollow = d + thickness;
+    for (center, normal) in open {
+        // The hollow's outline just under its ceiling (which is the face's
+        // own outline, a wall in), carried up and out through the face.
+        let under = 1.02 * thickness;
+        let h = dot(sub(p, *center), *normal);
+        if h > -under {
+            hollow = hollow.min(at(add_scaled(p, *normal, -(h + under))) + thickness);
+        }
+    }
+    d.max(-hollow)
 }
 
 /// Exact distance to a rod from `a` to `b` with ball ends of radius `ra` and
@@ -674,6 +873,11 @@ fn swell_slope(a: &Field, near: &Field, by: f64, reach: f64) -> f64 {
     a.steepness() + 1.5 * by.abs() / reach * near.steepness()
 }
 
+/// The same with every edge in it sharp.
+fn swell_steepness(a: &Field, near: &Field, by: f64, reach: f64) -> f64 {
+    a.0.core_steepness + 1.5 * by.abs() / reach * near.0.core_steepness
+}
+
 impl Field {
     fn new(node: Node) -> Field {
         let bounds = bounds_of(&node);
@@ -705,7 +909,32 @@ impl Field {
             Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Swell { a, .. } | Node::Shared { a, .. } => a.0.joined,
             _ => false,
         };
-        Field(Arc::new(Built { node, bounds, reach, steepness, joined }))
+        let core_steepness = match &node {
+            Node::Bool { a, b, .. } => a.0.core_steepness.max(b.0.core_steepness),
+            Node::Blend { parts, .. } => parts.iter().map(|f| f.0.core_steepness).fold(1.0, f64::max),
+            Node::Shell { a, .. } | Node::Moved { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Section { a, .. } => a.0.core_steepness,
+            Node::Swell { a, near, by, reach } => 2.0 * swell_steepness(a, near, *by, *reach),
+            _ => 1.0,
+        };
+        let eased_by = match &node {
+            Node::Bool { a, b, edge, .. } => a.0.eased_by.max(b.0.eased_by) + match edge {
+                Edge::Sharp => 0.0,
+                Edge::Round(r) => MOST_EASED * r,
+                Edge::Chamfer(_) => f64::INFINITY,
+            },
+            Node::Blend { parts, radius, .. } => parts.iter().map(|f| f.0.eased_by).fold(0.0, f64::max) + MOST_EASED * radius,
+            Node::Shell { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Section { a, .. } => a.0.eased_by,
+            Node::Swell { a, near, .. } => if near.0.eased_by == 0.0 { a.0.eased_by } else { f64::INFINITY },
+            Node::Moved { a, scale, .. } => scale * a.0.eased_by,
+            Node::Measured { .. } | Node::Change { .. } => f64::INFINITY,
+            _ => 0.0,
+        };
+        Field(Arc::new(Built { node, bounds, reach, steepness, joined, eased_by, core_steepness }))
+    }
+
+    /// Whether joins are anywhere in it.
+    pub(crate) fn eased_inside(&self) -> bool {
+        self.0.joined
     }
 
     /// The most the value can change per mm: 1 for a true distance.
@@ -719,6 +948,16 @@ impl Field {
         let off = |k: usize| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0);
         let (x, y, z) = (off(0), off(1), off(2));
         (x * x + y * y + z * z).sqrt()
+    }
+
+    /// How far off the box round it `p` is, and which way that rises, if it
+    /// is more than `x`, what a join reads there: a ball fits anywhere out
+    /// there, so nothing is ever filled in outside the box.
+    fn past_box(&self, p: Vec3, x: f64) -> Option<(f64, Vec3)> {
+        let (lo, hi) = self.0.bounds?;
+        let to: Vec3 = std::array::from_fn(|k| p[k] - p[k].clamp(lo[k], hi[k]));
+        let off = dot(to, to).sqrt();
+        (off > 0.0 && off > x + 1e-6).then(|| (off, to.map(|x| x / off)))
     }
 
     /// The first part joined with, less, or intersected with all the others at once,
@@ -735,55 +974,64 @@ impl Field {
 
     /// The parts of a [`Node::Blend`] as the solids it is the intersection of
     /// (a union is its complement's), with their values at `p` by `value`.
-    /// Parts too far off to matter are left out.
-    fn sides(parts: &[Field], op: BooleanOp, p: Vec3, size: f64, value: impl Fn(&Field) -> (f64, Option<Vec3>)) -> Vec<Side<'_>> {
+    /// Parts too far off to matter are left out; with `outside`, to a value
+    /// that is exact outside the intersection as well.
+    fn sides(parts: &[Field], op: BooleanOp, p: Vec3, size: f64, outside: bool, mut value: impl FnMut(&Field, f64) -> (f64, Option<Vec3>)) -> Vec<Side<'_>> {
         let sign = |i: usize| if op == BooleanOp::Union || (op == BooleanOp::Subtract && i > 0) { -1.0 } else { 1.0 };
         let mut out = Vec::with_capacity(parts.len());
-        // How far off a part must be to say nothing: 3 sizes for the ball's
-        // way ([`ROUND_REACH`]), and further than a join's nearest part so far, or than a cut
-        // is deep.
-        let mut nearest = f64::INFINITY;
+        // The largest so far, and the parts passed over with no more than
+        // what they can come to. One can matter after all once the largest
+        // is known.
+        let mut sharp = f64::NEG_INFINITY;
+        let matters = |most: f64, sharp: f64| most >= sharp || most + if outside { sharp } else { sharp.min(0.0) } > -ROUND_REACH * size;
+        let mut passed: Vec<(usize, f64)> = Vec::new();
         for (i, f) in parts.iter().enumerate() {
             let s = sign(i);
-            let far = if s < 0.0 { f.at_least(p) } else { 0.0 };
-            if far > ROUND_REACH * size && far > nearest {
+            let most = if s < 0.0 { -f.at_least(p) } else { f64::INFINITY };
+            if !matters(most, sharp) {
+                passed.push((i, most));
                 continue;
             }
-            let (x, slope) = value(f);
-            nearest = match op {
-                BooleanOp::Union => nearest.min(x.max(0.0)),
-                BooleanOp::Subtract if i == 0 => (-x).max(0.0),
-                _ => nearest,
-            };
+            let (x, slope) = value(f, s);
+            sharp = sharp.max(s * x);
             out.push((f, s, s * x, slope));
+        }
+        for (i, most) in passed {
+            if matters(most, sharp) {
+                let (x, slope) = value(&parts[i], sign(i));
+                sharp = sharp.max(sign(i) * x);
+                out.push((&parts[i], sign(i), sign(i) * x, slope));
+            }
         }
         out
     }
 
     /// A union's two values at `p` by `value`; a part so far off that it
     /// can't matter, nor meet the other within `reach`, isn't looked at and
-    /// reads as endlessly far.
-    fn either<T>(a: &Field, b: &Field, p: Vec3, reach: f64, value: impl Fn(&Field) -> (f64, T), none: T) -> ((f64, T), (f64, T)) {
+    /// reads as endlessly far. With `inside`, nor to a value that is exact
+    /// inside the union.
+    fn either<T>(a: &Field, b: &Field, p: Vec3, reach: f64, inside: bool, value: impl Fn(&Field) -> (f64, T), none: T) -> ((f64, T), (f64, T)) {
         let (far_a, far_b) = (a.at_least(p), b.at_least(p));
+        let size = |x: &(f64, T)| if inside { x.0.abs() } else { x.0.max(0.0) };
         if far_a <= far_b {
             let x = value(a);
-            let y = if far_b > x.0.max(0.0) + reach { (f64::INFINITY, none) } else { value(b) };
+            let y = if far_b > size(&x) + reach { (f64::INFINITY, none) } else { value(b) };
             (x, y)
         } else {
             let y = value(b);
-            let x = if far_a > y.0.max(0.0) + reach { (f64::INFINITY, none) } else { value(a) };
+            let x = if far_a > size(&y) + reach { (f64::INFINITY, none) } else { value(a) };
             (x, y)
         }
     }
 
     /// The value at `p`, and the slope too where asking for that later would
     /// go through the same joins all over again.
-    fn measure(&self, p: Vec3) -> (f64, Option<Vec3>) {
+    fn measure(&self, p: Vec3, exact: Exact) -> (f64, Option<Vec3>) {
         if self.0.joined {
-            let (x, g) = self.look(p);
+            let (x, g) = self.gaze(p, exact);
             return (x, Some(g));
         }
-        (self.eval(p), None)
+        (self.read(p, exact), None)
     }
 
     /// To use in several places of a tree, by cloning it.
@@ -1034,6 +1282,36 @@ impl Field {
     /// Signed distance at `p`: negative inside. Exact on flat and round
     /// faces; near where operations meet it can read short (never long).
     pub fn eval(&self, p: Vec3) -> f64 {
+        self.read(p, Exact::BOTH)
+    }
+
+    /// What a mesher needs of [`Field::eval`]: the same surface and the same
+    /// inside, but outside an eased join no more than a value that is no
+    /// longer than the distance, which takes no search.
+    pub(crate) fn skin(&self, p: Vec3) -> f64 {
+        self.read(p, Exact::NEITHER)
+    }
+
+    /// The values two or more parts have at `p`, as sides of an intersection,
+    /// made exact where that matters to the edge.
+    fn sharpen(sides: &mut [Side], p: Vec3, edge: Edge) {
+        let (sharp, second) = sides.iter().fold((f64::NEG_INFINITY, f64::NEG_INFINITY), |(a, b), s| if s.2 > a { (s.2, a) } else { (a, b.max(s.2)) });
+        if edge != Edge::Sharp && sharp <= 0.0 && sharp >= -edge.size() && second + sharp > -edge.reach() {
+            for (f, sign, x, slope) in sides.iter_mut().filter(|s| s.0 .0.joined && s.2 < 0.0) {
+                *x = *sign * match slope {
+                    Some(slope) => {
+                        let (x, g) = f.gaze(p, Exact::under(*sign));
+                        *slope = g;
+                        x
+                    }
+                    None => f.read(p, Exact::under(*sign)),
+                };
+            }
+        }
+    }
+
+    /// The value at `p`, `exact` on the sides that says.
+    fn read(&self, p: Vec3, exact: Exact) -> f64 {
         match &self.0.node {
             Node::Empty => f64::INFINITY,
             Node::Extrude { frame, shape, lo, hi, rim } => {
@@ -1071,39 +1349,39 @@ impl Field {
             }
             Node::Bool { a, b, op: BooleanOp::Union, edge } => {
                 // As an intersection of what isn't in either.
-                let ((x, _), (y, _)) = Field::either(a, b, p, edge.reach(), |f| (f.eval(p), ()), ());
-                -ease(p, &[(a, -1.0, -x, None), (b, -1.0, -y, None)], *edge, false).0
+                let ((x, _), (y, _)) = Field::either(a, b, p, edge.reach(), exact.inside, |f| (f.read(p, exact), ()), ());
+                let mut sides = [(a, -1.0, -x, None), (b, -1.0, -y, None)];
+                if !exact.outside {
+                    Field::sharpen(&mut sides, p, *edge);
+                }
+                let x = -ease(p, &sides, *edge, false, exact.inside).0;
+                self.past_box(p, x).map_or(x, |off| off.0)
             }
             Node::Bool { a, b, op, edge } => {
                 // A cut is an intersection with what isn't in `b`.
                 let sb = if *op == BooleanOp::Subtract { -1.0 } else { 1.0 };
-                let x = a.eval(p);
-                if sb < 0.0 && b.at_least(p) > (-x).max(edge.reach()) {
+                let x = a.read(p, exact);
+                if sb < 0.0 && b.at_least(p) > (-x).max(edge.reach() + x) {
                     return x;
                 }
-                ease(p, &[(a, 1.0, x, None), (b, sb, sb * b.eval(p), None)], *edge, false).0
+                let y = b.read(p, if sb < 0.0 { exact.flipped() } else { exact });
+                let mut sides = [(a, 1.0, x, None), (b, sb, sb * y, None)];
+                if !exact.inside {
+                    Field::sharpen(&mut sides, p, *edge);
+                }
+                ease(p, &sides, *edge, false, exact.outside).0
             }
             Node::Blend { parts, op, radius } => {
-                let flip = if *op == BooleanOp::Union { -1.0 } else { 1.0 };
-                let sides = Field::sides(parts, *op, p, *radius, |f| (f.eval(p), None));
-                flip * ease(p, &sides, Edge::Round(*radius), false).0
-            }
-            Node::Shell { a, thickness, open } => {
-                let d = a.eval(p);
-                let mut hollow = d + thickness;
-                for (center, normal) in open {
-                    // The hollow's outline just under its ceiling (which is
-                    // the face's own outline, a wall in), carried up and out
-                    // through the face.
-                    let under = 1.02 * thickness;
-                    let h = dot(sub(p, *center), *normal);
-                    if h > -under {
-                        hollow = hollow.min(a.eval(add_scaled(p, *normal, -(h + under))) + thickness);
-                    }
+                let (flip, past, under) = if *op == BooleanOp::Union { (-1.0, exact.inside, exact.outside) } else { (1.0, exact.outside, exact.inside) };
+                let mut sides = Field::sides(parts, *op, p, *radius, past, |f, sign| (f.read(p, if sign * flip < 0.0 { exact.flipped() } else { exact }), None));
+                if !under {
+                    Field::sharpen(&mut sides, p, Edge::Round(*radius));
                 }
-                d.max(-hollow)
+                let x = flip * ease(p, &sides, Edge::Round(*radius), false, past).0;
+                if flip < 0.0 { self.past_box(p, x).map_or(x, |off| off.0) } else { x }
             }
-            Node::Moved { a, back, scale, .. } => scale * a.eval(back.apply(p)),
+            Node::Shell { a, thickness, open } => hollowed(a.eval(p), p, *thickness, open, |q| a.eval(q)),
+            Node::Moved { a, back, scale, .. } => scale * a.read(back.apply(p), exact),
             Node::Sampled { mesh, .. } => mesh.distance(p).0,
             Node::Sculpt(mesh) => mesh.distance(p).0,
             Node::Change { whole, base, sign, .. } => {
@@ -1125,13 +1403,17 @@ impl Field {
             }
             Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii).0,
             Node::Tube(tube) => tube.distance(p).0,
-            Node::Shared { a, id } => once(*id, p, |s| &mut s.value, || a.eval(p)),
+            Node::Shared { a, id } => once(*id, p, |s| &mut s.value[exact.index()], || a.read(p, exact)),
             // Seen aslant the plane, everything on it is nearer together.
-            Node::Section { a, flat, level, along } => a.eval(add_scaled(p, *along, level - dot(*flat, p))) / dot(*along, *along).sqrt(),
+            Node::Section { a, flat, level, along } => a.read(add_scaled(p, *along, level - dot(*flat, p)), exact) / dot(*along, *along).sqrt(),
             Node::Measured { a, mesh } => {
                 let deep = mesh.distance(p).0;
                 let t = under(deep);
-                let x = a.eval(p);
+                // Inside, what the mesh says takes over anyway.
+                let mut x = a.read(p, Exact::NEITHER);
+                if exact.outside && x >= 0.0 {
+                    x = a.eval(p);
+                }
                 // Which side of its surface a point is on, it knows better.
                 if t == 0.0 || x >= 0.0 { x } else { (1.0 - t) * x + t * deep }
             }
@@ -1148,31 +1430,61 @@ impl Field {
     /// [`Field::eval`], and how it changes per mm along each axis at `p`. On
     /// an edge, where that depends on the side, it is one side's.
     pub fn look(&self, p: Vec3) -> (f64, Vec3) {
+        self.gaze(p, Exact::BOTH)
+    }
+
+    /// The same of [`Field::skin`].
+    pub(crate) fn skin_look(&self, p: Vec3) -> (f64, Vec3) {
+        self.gaze(p, Exact::NEITHER)
+    }
+
+    fn gaze(&self, p: Vec3, exact: Exact) -> (f64, Vec3) {
         let neg = |(x, g): (f64, Vec3)| (-x, g.map(|g| -g));
+        let eased = |sides: &mut [Side], edge: Edge, exact: Exact| {
+            if !exact.inside {
+                Field::sharpen(sides, p, edge);
+            }
+            ease(p, sides, edge, true, exact.outside)
+        };
+        // A chamfer's slope is that of flat faces, which will do by the
+        // surface. Off a curved one the value itself says better.
+        let measured = |out: f64, edge: Edge, wanted: bool| wanted && out > 0.0 && matches!(edge, Edge::Chamfer(_));
         match &self.0.node {
             Node::Bool { a, b, op: BooleanOp::Union, edge } => {
-                let ((x, gx), (y, gy)) = Field::either(a, b, p, edge.reach(), |f| f.measure(p), None);
-                neg(ease(p, &[(a, -1.0, -x, gx), (b, -1.0, -y, gy)], *edge, true))
+                let ((x, gx), (y, gy)) = Field::either(a, b, p, edge.reach(), exact.inside, |f| f.measure(p, exact), None);
+                let (x, g) = neg(eased(&mut [(a, -1.0, -x, gx), (b, -1.0, -y, gy)], *edge, exact.flipped()));
+                if let Some(off) = self.past_box(p, x) {
+                    return off;
+                }
+                (x, if measured(-x, *edge, exact.inside) { self.slope(p, x) } else { g })
             }
             Node::Bool { a, b, op, edge } => {
                 let sb = if *op == BooleanOp::Subtract { -1.0 } else { 1.0 };
-                let (x, gx) = a.measure(p);
-                if sb < 0.0 && b.at_least(p) > (-x).max(edge.reach()) {
-                    return (x, gx.unwrap_or_else(|| a.look(p).1));
+                let (x, gx) = a.measure(p, exact);
+                if sb < 0.0 && b.at_least(p) > (-x).max(edge.reach() + x) {
+                    return (x, gx.unwrap_or_else(|| a.gaze(p, exact).1));
                 }
-                let (y, gy) = b.measure(p);
-                ease(p, &[(a, 1.0, x, gx), (b, sb, sb * y, gy)], *edge, true)
+                let (y, gy) = b.measure(p, if sb < 0.0 { exact.flipped() } else { exact });
+                let (x, g) = eased(&mut [(a, 1.0, x, gx), (b, sb, sb * y, gy)], *edge, exact);
+                (x, if measured(x, *edge, exact.outside) { self.slope(p, x) } else { g })
             }
             Node::Blend { parts, op, radius } => {
-                let out = ease(p, &Field::sides(parts, *op, p, *radius, |f| f.measure(p)), Edge::Round(*radius), true);
-                if *op == BooleanOp::Union { neg(out) } else { out }
+                let flip = if *op == BooleanOp::Union { -1.0 } else { 1.0 };
+                let own = if flip < 0.0 { exact.flipped() } else { exact };
+                let mut sides = Field::sides(parts, *op, p, *radius, own.outside, |f, sign| f.measure(p, if sign < 0.0 { own.flipped() } else { own }));
+                let out = eased(&mut sides, Edge::Round(*radius), own);
+                if *op != BooleanOp::Union {
+                    return out;
+                }
+                let out = neg(out);
+                self.past_box(p, out.0).unwrap_or(out)
             }
             Node::Shell { a, thickness, open } if open.is_empty() => {
                 let (d, g) = a.look(p);
                 if d >= -(d + thickness) { (d, g) } else { neg((d + thickness, g)) }
             }
             Node::Moved { a, back, scale, .. } => {
-                let (x, g) = a.look(back.apply(p));
+                let (x, g) = a.gaze(back.apply(p), exact);
                 (scale * x, std::array::from_fn(|k| scale * (0..3).map(|i| back.m[i][k] * g[i]).sum::<f64>()))
             }
             Node::Grow { a, by } => {
@@ -1192,15 +1504,17 @@ impl Field {
             Node::Sculpt(mesh) => mesh.distance(p),
             Node::Ellipsoid { center, radii } => ellipsoid(sub(p, *center), *radii),
             Node::Tube(tube) => tube.distance(p),
-            Node::Shared { a, id } => once(*id, p, |s| &mut s.look, || a.look(p)),
+            Node::Shared { a, id } => once(*id, p, |s| &mut s.look[exact.index()], || a.gaze(p, exact)),
             Node::Measured { a, mesh } => {
                 let (deep, down) = mesh.distance(p);
                 let t = under(deep);
                 if t == 1.0 {
-                    let x = a.eval(p);
-                    return if x >= 0.0 { a.look(p) } else { (deep, down) };
+                    return if a.read(p, Exact::NEITHER) >= 0.0 { a.gaze(p, exact) } else { (deep, down) };
                 }
-                let (x, g) = a.look(p);
+                let (mut x, mut g) = a.gaze(p, Exact::NEITHER);
+                if exact.outside && x >= 0.0 {
+                    (x, g) = a.gaze(p, Exact::BOTH);
+                }
                 if t == 0.0 || x >= 0.0 { (x, g) } else { ((1.0 - t) * x + t * deep, add_scaled(g, sub(down, g), t)) }
             }
             Node::Sphere { center, .. } => (self.eval(p), away(p, *center)),
@@ -1231,6 +1545,62 @@ impl Field {
         })
     }
 
+    /// Which rounded seam makes the value jump between `p` and `q`, two
+    /// points right by each other: its operation and radius. That is where
+    /// its ball fits nowhere near.
+    pub(crate) fn jumps_at(&self, p: Vec3, q: Vec3) -> Option<(BooleanOp, f64)> {
+        let (x, y) = (self.eval(p), self.eval(q));
+        // Far more than any slope makes of it.
+        if (x - y).abs() < 0.05 + 100.0 * fission_kernel::dist(p, q) {
+            return None;
+        }
+        let both = |a: &Field, b: &Field| a.jumps_at(p, q).or_else(|| b.jumps_at(p, q));
+        // Its ball may have run into a jump in one of its own parts.
+        let within = |parts: &[&Field], op: BooleanOp, radius: f64| {
+            let round = || parts.iter().find_map(|f| f.jumps_near(p, 2.0 * radius));
+            parts.iter().find_map(|f| f.jumps_at(p, q)).or_else(round).or((radius > 0.0).then_some((op, radius)))
+        };
+        match &self.0.node {
+            Node::Bool { a, b, op, edge } => within(&[a, b], *op, if let Edge::Round(r) = edge { *r } else { 0.0 }),
+            Node::Blend { parts, op, radius } => within(&parts.iter().collect::<Vec<_>>(), *op, *radius),
+            Node::Moved { a, back, scale, .. } => a.jumps_at(back.apply(p), back.apply(q)).map(|(op, r)| (op, r * scale)),
+            Node::Shell { a, .. } | Node::Grow { a, .. } | Node::Shared { a, .. } | Node::Measured { a, .. } => a.jumps_at(p, q),
+            Node::Swell { a, near, .. } => both(a, near),
+            Node::Section { a, flat, level, along } => {
+                let [p, q] = [p, q].map(|p| add_scaled(p, *along, level - dot(*flat, p)));
+                a.jumps_at(p, q)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Field::jumps_at`] somewhere up to `far` from `p`.
+    fn jumps_near(&self, p: Vec3, far: f64) -> Option<(BooleanOp, f64)> {
+        const STEPS: usize = 32;
+        if !self.0.joined {
+            return None;
+        }
+        LOOK_ROUND.iter().find_map(|way| {
+            let at = |t: f64| add_scaled(p, *way, t * far / dot(*way, *way).sqrt());
+            let step = 1.0 / STEPS as f64;
+            let mut was = self.eval(p);
+            (0..STEPS).find_map(|i| {
+                let now = self.eval(at((i + 1) as f64 * step));
+                let from = std::mem::replace(&mut was, now);
+                if (now - from).abs() < 0.05 + 2.0 * step * far {
+                    return None;
+                }
+                let (mut a, mut b, mut x, mut y) = (i as f64 * step, (i + 1) as f64 * step, from, now);
+                for _ in 0..12 {
+                    let middle = (a + b) / 2.0;
+                    let z = self.eval(at(middle));
+                    if (z - x).abs() > (y - z).abs() { (b, y) = (middle, z) } else { (a, x) = (middle, z) }
+                }
+                self.jumps_at(at(a), at(b))
+            })
+        })
+    }
+
     /// A box the solid lies inside (none: there is no solid).
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.0.bounds
@@ -1251,7 +1621,7 @@ impl Field {
                 };
                 let (x, y) = match op {
                     BooleanOp::Union => {
-                        let ((x, _), (y, _)) = Field::either(a, b, p, edge.reach(), |f| (f.guard(p), ()), ());
+                        let ((x, _), (y, _)) = Field::either(a, b, p, edge.reach(), false, |f| (f.guard(p), ()), ());
                         (x, y)
                     }
                     _ => (a.guard(p), b.guard(p)),
@@ -1264,20 +1634,97 @@ impl Field {
             }
             Node::Blend { parts, op, radius } => {
                 let flip = if *op == BooleanOp::Union { -1.0 } else { 1.0 };
-                flip * eased_guard(Field::sides(parts, *op, p, *radius, |f| (f.guard(p), None)).iter().map(|s| s.2), Edge::Round(*radius))
+                flip * eased_guard(Field::sides(parts, *op, p, *radius, false, |f, _| (f.guard(p), None)).iter().map(|s| s.2), Edge::Round(*radius))
             }
             Node::Moved { a, back, scale, .. } => scale * a.guard(back.apply(p)),
             Node::Shared { a, id } => once(*id, p, |s| &mut s.guard, || a.guard(p)),
             // These set their surface by the value itself, away from where
-            // it is zero, so how fast it changes counts, eased or not.
-            Node::Shell { a, .. } | Node::Grow { a, .. } => self.eval(p) / a.steepness(),
-            Node::Swell { a, near, by, reach } => swell(a.eval(p), near.eval(p), *by, *reach).0 / swell_slope(a, near, *by, *reach),
+            // it is zero, so how fast it changes counts, eased or not. And
+            // where a ball fits nowhere an eased one changes at once.
+            Node::Shell { a, .. } | Node::Grow { a, .. } if a.0.eased_by == f64::INFINITY => self.eval(p) / a.steepness(),
+            Node::Shell { a, .. } | Node::Grow { a, .. } => {
+                let (x, free) = self.core(p);
+                room_of(x, free, self.0.eased_by, a.0.core_steepness)
+            }
+            Node::Swell { a, near, by, reach } if self.0.eased_by == f64::INFINITY => swell(a.eval(p), near.eval(p), *by, *reach).0 / swell_slope(a, near, *by, *reach),
+            Node::Swell { a, near, by, reach } => {
+                let (x, free) = a.core(p);
+                room_of(swell(x, near.eval(p), *by, *reach).0, free, self.0.eased_by, swell_steepness(a, near, *by, *reach))
+            }
             // It is inside the whole, and by what made it.
             Node::Change { whole, near, sign, .. } => {
                 let off = near.as_ref().map_or(0.0, |(near, reach)| near.guard(p) - reach);
                 if off > 0.0 { off } else { (sign * whole.guard(p)).max(0.0) }
             }
             _ => self.eval(p),
+        }
+    }
+
+    /// The value at `p` with every edge in it sharp, and how far round `p`
+    /// no edge being eased makes a difference to it.
+    fn core(&self, p: Vec3) -> (f64, f64) {
+        if self.0.eased_by == 0.0 {
+            return (self.eval(p), f64::INFINITY);
+        }
+        let of_sides = |sides: &[(f64, f64, f64)], edge: Edge| {
+            let (sharp, second) = sides.iter().fold((f64::NEG_INFINITY, f64::NEG_INFINITY), |(a, b), s| if s.0 > a { (s.0, a) } else { (a, b.max(s.0)) });
+            let apart = -edge.reach() - sharp;
+            let mut free = match edge {
+                Edge::Round(r) => ((apart - second) / 2.0).max(-sharp - r).max(sharp - FADES.1 * r),
+                _ => f64::INFINITY,
+            };
+            // A part too far off to be the nearest, or to meet it, may do as
+            // it likes.
+            for (x, own, eased_by) in sides {
+                free = free.min(own.max((sharp.min(apart) - x - eased_by) / 2.0));
+            }
+            (sharp, free.max(0.0) / self.0.core_steepness)
+        };
+        let side = |f: &Field, sign: f64| {
+            let (x, free) = f.core(p);
+            (sign * x, free, f.0.eased_by)
+        };
+        match &self.0.node {
+            Node::Bool { a, b, op, edge } => {
+                let (sa, sb) = (if *op == BooleanOp::Union { -1.0 } else { 1.0 }, if *op == BooleanOp::Intersect { 1.0 } else { -1.0 });
+                let (x, free) = of_sides(&[side(a, sa), side(b, sb)], *edge);
+                (sa * x, free)
+            }
+            Node::Blend { parts, op, radius } => {
+                let flip = if *op == BooleanOp::Union { -1.0 } else { 1.0 };
+                let sides: Vec<_> = parts.iter().enumerate().map(|(i, f)| side(f, if i > 0 && *op == BooleanOp::Subtract { -1.0 } else { flip })).collect();
+                let (x, free) = of_sides(&sides, Edge::Round(*radius));
+                (flip * x, free)
+            }
+            Node::Shell { a, thickness, open } => {
+                let (d, mut free) = a.core(p);
+                let x = hollowed(d, p, *thickness, open, |q| {
+                    let (d, too) = a.core(q);
+                    free = free.min(too);
+                    d
+                });
+                (x, free)
+            }
+            Node::Moved { a, back, scale, .. } => {
+                let (x, free) = a.core(back.apply(p));
+                (scale * x, scale * free)
+            }
+            Node::Grow { a, by } => {
+                let (x, free) = a.core(p);
+                (x - by, free)
+            }
+            Node::Swell { a, near, by, reach } => {
+                let (x, free) = a.core(p);
+                let (value, steeper) = swell(x, near.eval(p), *by, *reach);
+                (value / steeper, free)
+            }
+            Node::Shared { a, .. } => a.core(p),
+            Node::Section { a, flat, level, along } => {
+                let (x, free) = a.core(add_scaled(p, *along, level - dot(*flat, p)));
+                let slant = dot(*along, *along).sqrt();
+                (x / slant, free / slant)
+            }
+            _ => (self.eval(p), 0.0),
         }
     }
 }
@@ -1611,12 +2058,15 @@ mod tests {
     fn a_measured_join_is_as_deep_as_it_looks() {
         let block = |lo: [f64; 2], hi: [f64; 2], high: f64| Field::extrude(&Profile::rect(Plane::XY, lo, hi), high).unwrap();
         let parts = vec![block([-20.0, -20.0], [20.0, 20.0], 13.0), block([5.0, -10.0], [40.0, 10.0], 30.0), block([-20.0, -20.0], [0.0, 0.0], 14.0)];
+        let sharp = Field::blended(parts.clone(), BooleanOp::Union, 0.0);
         let join = Field::blended(parts, BooleanOp::Union, 6.0);
         let whole = join.measured(0.5).unwrap();
-        // Half way down where two of them meet, the join says less.
+        // Half way down where two of them meet, a sharp join says less. An
+        // eased one looks further, and says as much.
         let p = [12.0, 3.37, 7.0];
         assert!((whole.eval(p) + 7.0).abs() < 0.05, "{}", whole.eval(p));
-        assert!(join.eval(p) > -6.7, "{}", join.eval(p));
+        assert!(sharp.eval(p) > -6.7, "{}", sharp.eval(p));
+        assert!((join.eval(p) + 7.0).abs() < 0.05, "{}", join.eval(p));
         // The surface is the join's own, and so is the outside.
         for p in [[12.0, 3.37, 31.0], [-25.0, 3.0, 5.0], [1.0, 1.0, 16.5], [6.0, 14.0, 17.0]] {
             assert_eq!(whole.eval(p), join.eval(p), "{p:?}");

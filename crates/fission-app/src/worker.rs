@@ -270,8 +270,9 @@ pub fn scene_summary(mesh: &Mesh, report: &fission_kernel::SceneReport) -> Strin
     let cells = if report.fields_meshed > 0 { format!(", field cells {:.3} mm", report.cell) } else { String::new() };
     let specks = if report.specks > 0 { format!("; {} speck(s) left out", report.specks) } else { String::new() };
     let sculpt = report.sculpt.as_ref().map_or(String::new(), |s| format!("; {}", s.line()));
+    let tight: String = report.tight.iter().map(|t| format!("; {}", t.line())).collect();
     format!(
-        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}{specks}{sculpt}",
+        "{} triangles, {closed}, {pieces}, genus {}, volume {:.1} mm³; {} mesh boolean(s){cells}{specks}{sculpt}{tight}",
         mesh.triangle_count(),
         report.genus,
         mesh.volume,
@@ -434,7 +435,11 @@ impl Worker {
         let mut made = || -> Result<Vec<Printed>, String> {
             let cell = doc.scene_cell().unwrap_or(Ok(0.0))?;
             let one = |p: fission_model::scene::PieceTree<Solid>| {
-                let (mesh, report) = self.kernel.mesh_scene(&p.tree, tolerance, cell).map_err(|e| if p.name == fission_model::scene::WHOLE { format!("scene: {e}") } else { format!("scene: {}: {e}", p.name) })?;
+                let (mesh, mut report) = self.kernel.mesh_scene(&p.tree, tolerance, cell).map_err(|e| if p.name == fission_model::scene::WHOLE { format!("scene: {e}") } else { format!("scene: {}: {e}", p.name) })?;
+                for seam in &mut report.tight {
+                    let nodes: Vec<&str> = p.blends.iter().filter(|b| b.op == seam.op && (b.radius - seam.radius).abs() < 1e-9).map(|b| b.node.as_str()).collect();
+                    seam.node = nodes.join(", or ");
+                }
                 Ok(Printed { name: p.name, mesh, report, up: p.up })
             };
             let pieces: Vec<Printed> = doc.scene_pieces(bodies).expect("there is a scene")?.into_iter().map(one).collect::<Result<_, String>>()?;

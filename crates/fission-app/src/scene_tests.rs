@@ -478,3 +478,70 @@ fn a_section_goes_straight_on_from_its_plane() {
         assert!((left + 8.0 + lean).abs() < 0.05, "{along}: {left}");
     }
 }
+
+/// A head with an ear that is hollowed in front, the hollow's edges rounded:
+/// cut from the ear before it is joined to the head, or from both after.
+fn eared(after: bool) -> String {
+    let on = |node: &str| format!("Move(by: (18, 0, 99), axis: (0, 1, 0), degrees: 20, node: {node})");
+    let head = "Field(shape: Ellipsoid(center: (0, 0, 84), radii: (31, 22, 24.5)))";
+    let half = |x: i32| format!("Field(shape: Ellipsoid(center: ({x}, 0, 0), radii: (18, 8, 25)))");
+    let ear = format!("Intersect(blend: 2.5, nodes: [{}, {}])", half(8), half(-8));
+    let tool = "Field(shape: Ellipsoid(center: (0, -8, 3), radii: (5.5, 4.5, 15)))";
+    if after {
+        format!("Cut(blend: 1.2, from: Union(blend: 3.5, nodes: [{head}, {}]), tools: [{}])", on(&ear), on(tool))
+    } else {
+        format!("Union(blend: 3.5, nodes: [{head}, {}])", on(&format!("Cut(blend: 1.2, from: {ear}, tools: [{tool}])")))
+    }
+}
+
+#[test]
+fn a_blend_over_a_blended_cut_is_what_cutting_afterwards_gives() {
+    // It wasn't closed with cells of 0.8 or 0.5 mm.
+    for cell in [1.2, 0.8, 0.5] {
+        let before = check("", &eared(false), cell, (1, 0), 72040.0, 1e-3);
+        let after = check("", &eared(true), cell, (1, 0), 71290.0, 1e-3);
+        // They are the same but for where the tool goes into the head or the
+        // seam to it, and the rounding round that.
+        let solid = |mesh: &Mesh| mesh.positions.iter().map(|p| p.map(|x| (x as f64 / 0.01).round() as i64)).collect::<std::collections::HashSet<_>>();
+        let there = solid(&after);
+        let (sin, cos) = 20f64.to_radians().sin_cos();
+        let mut same = 0;
+        for p in &before.positions {
+            let near = p.map(|x| (x as f64 / 0.01).round() as i64);
+            if (0..27).any(|i| there.contains(&[near[0] + i % 3 - 1, near[1] + i / 3 % 3 - 1, near[2] + i / 9 - 1])) {
+                same += 1;
+                continue;
+            }
+            // In the tool's own coordinates, how far out of it.
+            let q = [p[0] as f64 - 18.0, p[1] as f64, p[2] as f64 - 99.0];
+            let q = [(cos * q[0] - sin * q[2]) / 5.5, (q[1] + 8.0) / 4.5, (sin * q[0] + cos * q[2] - 3.0) / 15.0];
+            let out = (q.iter().map(|x| x * x).sum::<f64>().sqrt() - 1.0) * 5.5;
+            assert!(out < 4.0, "{p:?} moved, {out} mm off the tool, with cells of {cell} mm");
+        }
+        assert!(same as f64 > 0.9 * before.positions.len() as f64, "{same} of {}", before.positions.len());
+    }
+}
+
+#[test]
+fn a_blend_with_no_room_for_its_ball_is_named() {
+    let plate = "Field(shape: Box(center: (0, 0, -20), size: (50, 50, 10)))";
+    let disc = |blend: i32| format!("Intersect(blend: {blend}, nodes: [Field(shape: Sphere(center: (0, 0, 0), radius: 20)), Field(shape: Box(center: (0, 0, 0), size: (60, 7, 60)))])");
+    let spike = |blend: i32| format!("Intersect(blend: {blend}, nodes: [Field(shape: Capsule(a: (0, 0, -15), b: (0, 0, 30), radius: 9, end_radius: 1)), Field(shape: Box(center: (0, 3, 0), size: (60, 7, 60)))])");
+    let said = |define: &str, node: &str| {
+        let ron = format!("(name: \"T\", marker: 0, features: [], scene: Some((cell: 0.5, define: [{define}], root: Union(blend: 1, nodes: [{plate}, {node}]))))");
+        let file = std::env::temp_dir().join(format!("fission-tight-{}.stl", std::process::id()));
+        let said = crate::worker::Worker::new(Default::default()).export(&ron, &[], &file, false, &Default::default()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(said.contains(", closed, 1 piece, genus 0"), "{said}");
+        said
+    };
+    // 7 mm thick, for a ball of 8: the blend at fault, not the one round it.
+    let line = said("", &spike(4));
+    assert!(line.contains("no room for the 4 mm blend of Union > node 2: Intersect near (") && line.contains("a smaller blend would fit"), "{line}");
+    let line = said(&format!("(name: \"Disc\", node: {})", disc(4)), "Use(\"Disc\")");
+    assert!(line.contains("no room for the 4 mm blend of Use \"Disc\" > Intersect near ("), "{line}");
+    assert!(!line.contains("the 1 mm blend"), "{line}");
+    // With a ball that fits there is nothing to say.
+    let line = said("", &disc(3));
+    assert!(!line.contains("no room"), "{line}");
+}

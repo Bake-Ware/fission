@@ -67,6 +67,10 @@ pub struct MeshReport {
     pub scraps: usize,
     /// Its surface runs through itself, or pieces run into each other.
     pub crossing: bool,
+    /// It only touches itself, or goes this far through itself, in mm: no
+    /// more than rounding a file's numbers can do ([`MeshReport::GRAZE`]).
+    #[serde(default)]
+    pub grazing: Option<f64>,
     /// Pieces after what crosses was joined.
     pub solids: usize,
     /// In mm³ and mm², once mended.
@@ -81,6 +85,10 @@ pub struct MeshReport {
 
 impl MeshReport {
     pub const HOLES_KEPT: usize = 20;
+    /// Shells that go no further than this through each other, in mm, only
+    /// touch. A corner in an STL a metre from the origin is off by up to
+    /// 0.00003, and two sheets a hair apart may be made to touch.
+    pub const GRAZE: f64 = 0.01;
 
     pub fn size(&self) -> Vec3 {
         std::array::from_fn(|k| self.max[k] - self.min[k])
@@ -93,7 +101,7 @@ impl MeshReport {
 
     /// Nothing about it needed mending.
     pub fn clean(&self) -> bool {
-        self.trusted() && self.hole_count == 0 && self.flipped == 0 && self.useless == 0 && self.scraps == 0 && !self.crossing && self.reskinned.is_none()
+        self.trusted() && self.hole_count == 0 && self.flipped == 0 && self.useless == 0 && self.scraps == 0 && !self.crossing && self.grazing.is_none() && self.reskinned.is_none()
     }
 
     /// Size, pieces, what is wrong, and whether to trust it, in a line.
@@ -113,6 +121,9 @@ impl MeshReport {
         }
         if self.crossing {
             out.push("shells that cross".into());
+        }
+        if let Some(deep) = self.grazing {
+            out.push(if deep < 1e-4 { "shells that touch".into() } else { format!("shells that touch (by {deep:.4} mm at most)") });
         }
         if self.useless > 0 {
             out.push(count(self.useless, "useless triangle", "useless triangles"));

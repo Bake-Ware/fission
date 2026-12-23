@@ -9,7 +9,7 @@
 //! tessellation cuts, joins or trims it exactly, so holes keep the B-rep's
 //! precision whatever the field's cell size.
 
-use fission_kernel::{BooleanOp, FaceHint, Isometry, Kernel, KernelError, Mesh, Meshing, Near, Result, SceneReport, SculptFate, Soup, Tree, Vec3};
+use fission_kernel::{BooleanOp, FaceHint, Isometry, Kernel, KernelError, Mesh, Meshing, Near, Result, SceneReport, SculptFate, Soup, TightSeam, Tree, Vec3};
 
 use crate::fields::{finer, FieldSolid, Fields};
 use crate::hybrid::{Hybrid, Solid};
@@ -386,7 +386,14 @@ impl<K: Kernel> Scene<'_, K> {
         match part {
             Part::Exact(solid) => Ok(solid),
             Part::Field(f) => {
-                let ((positions, triangles), cell) = f.surface(self.how.tolerance, (self.how.coarser, self.widest), self.how.stop)?;
+                let ((positions, triangles), steps, cell) = f.surface(self.how.tolerance, (self.how.coarser, self.widest), self.how.stop)?;
+                for [p, q] in steps {
+                    if let Some((op, radius)) = f.field().jumps_at(p, q) {
+                        if !self.report.tight.iter().any(|t| t.op == op && (t.radius - radius).abs() < 1e-9) {
+                            self.report.tight.push(TightSeam { op, radius, at: p, node: String::new() });
+                        }
+                    }
+                }
                 self.report.fields_meshed += 1;
                 self.report.cell = if self.report.cell > 0.0 { self.report.cell.min(cell) } else { cell };
                 MeshSolid::from_surface(&positions, &triangles).or_else(|e| {

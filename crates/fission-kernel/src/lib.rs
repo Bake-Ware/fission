@@ -12,7 +12,7 @@ use std::path::Path;
 pub mod scene;
 mod sculpt;
 pub use sculpt::{MeshHole, MeshReport, Soup};
-pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, SculptFate, Shape, Shared, Tree};
+pub use scene::{Column, End, Isometry, Meshing, Near, Outline, SceneReport, SculptFate, Shape, Shared, TightSeam, Tree};
 
 pub type Vec3 = [f64; 3];
 
@@ -164,7 +164,7 @@ pub fn rounded_rect([lo, hi]: [[f64; 2]; 2], round: f64) -> Vec<Seg2> {
     ring
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BooleanOp {
     Union,
     Subtract,
