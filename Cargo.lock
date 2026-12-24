@@ -1070,7 +1070,7 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 
 [[package]]
 name = "fission-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "fission-f3d"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "thiserror 2.0.21",
  "zip",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "fission-field"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fission-kernel",
  "fission-model",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "fission-kernel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "fission-model"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fission-f3d",
  "fission-kernel",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "fission-occt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "fission-parts"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ron",
  "serde",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "fission-sketch"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
 ]
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-lab"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fission-kernel",
  "fission-model",
